@@ -236,4 +236,20 @@ config HOMECORE_DRIVER_MQ135
 
 endmenu
 
+config HOMECORE_LOG_LEVEL
+    int "Console log level for HomecoreOS components (0=none 1=error 2=warn 3=info 4=debug 5=verbose)"
+    range 0 5
+    default 3
+    help
+        Level applied to every HomecoreOS log tag at boot. A line above this
+        level is discarded by ESP-IDF before its arguments are formatted, so a
+        production image that runs at WARN (2) pays no formatting cost for the
+        ESP_LOGI/ESP_LOGD calls it never prints. Raising it to DEBUG (4) shows
+        the per-command and per-reconnect detail used for bench debugging.
+
+        The per-board Log is unaffected: it is built from the bounded RAM fact
+        ring and travels inside the heartbeat, not over the serial console.
+
+endmenu
+
 endmenu

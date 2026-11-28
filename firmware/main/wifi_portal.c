@@ -20,21 +20,13 @@ static const char *TAG = "hc_wifi";
 #if !HOMECORE_HAS_WIFI
 
 void hc_wifi_get_mac_uid(char *out_buf, size_t out_len) {
+    /* 8 bytes, not 6: ESP_MAC_IEEE802154 can report an 8-byte EUI-64 form on
+     * some targets, and the buffer must hold whatever esp_read_mac() writes. */
     uint8_t mac[8] = {0};
     if (esp_read_mac(mac, ESP_MAC_BT) != ESP_OK) {
         esp_read_mac(mac, ESP_MAC_IEEE802154);
     }
-    snprintf(
-        out_buf,
-        out_len,
-        "%02X:%02X:%02X:%02X:%02X:%02X",
-        mac[0],
-        mac[1],
-        mac[2],
-        mac[3],
-        mac[4],
-        mac[5]
-    );
+    hc_format_mac(mac, out_buf, out_len);
 }
 
 bool hc_wifi_is_connected(void) {
@@ -99,17 +91,7 @@ static esp_timer_handle_t s_retry_timer = NULL;
 void hc_wifi_get_mac_uid(char *out_buf, size_t out_len) {
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
-    snprintf(
-        out_buf,
-        out_len,
-        "%02X:%02X:%02X:%02X:%02X:%02X",
-        mac[0],
-        mac[1],
-        mac[2],
-        mac[3],
-        mac[4],
-        mac[5]
-    );
+    hc_format_mac(mac, out_buf, out_len);
 }
 
 bool hc_wifi_is_connected(void) {
@@ -228,10 +210,26 @@ void hc_wifi_stop_portal_ap(void) {
     ESP_LOGI(TAG, "Closed local setup AP; reconnecting the station to saved Wi-Fi");
 }
 
+/**
+ * Number of automatic reconnect attempts that get a serial line.
+ *
+ * A board that lost its router retries forever with a 2s…60s backoff. Printing
+ * every attempt costs a line per retry for hours and tells an operator nothing
+ * new after the first failures; the maintained `s_last_wifi_error` (reported in
+ * the heartbeat, the recovery snapshot and the per-board Log) already carries
+ * the live state. The first few attempts stay at INFO/DEBUG so a bench setup
+ * still shows the retry loop, and the transition back online is always logged.
+ */
+#define HC_WIFI_RETRY_LOG_LIMIT 3
+
 static void retry_timer_cb(void *arg) {
     (void)arg;
     if (!s_connected && s_sta_started && s_cfg_ref && strlen(s_cfg_ref->wifi_ssid) > 0) {
-        ESP_LOGI(TAG, "Attempting automatic Wi-Fi reconnect (attempt #%d)...", s_retry_num + 1);
+        if (s_retry_num < HC_WIFI_RETRY_LOG_LIMIT) {
+            ESP_LOGI(TAG, "Attempting automatic Wi-Fi reconnect (attempt #%d)", s_retry_num + 1);
+        } else {
+            ESP_LOGD(TAG, "Wi-Fi reconnect attempt #%d", s_retry_num + 1);
+        }
         esp_wifi_connect();
     }
 }
@@ -464,13 +462,13 @@ static esp_err_t portal_recovery_get_handler(httpd_req_t *req) {
 
 static esp_err_t portal_recovery_post_handler(httpd_req_t *req) {
     char buf[HC_RECOVERY_LINE_MAX + 64];
-    if (req->content_len <= 0 || req->content_len >= sizeof(buf)) {
+    if (req->content_len == 0 || req->content_len >= sizeof(buf)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid recovery request size");
         return ESP_FAIL;
     }
-    int total = 0;
+    size_t total = 0;
     while (total < req->content_len) {
-        int received = httpd_req_recv(req, buf + total, (size_t)(req->content_len - total));
+        int received = httpd_req_recv(req, buf + total, req->content_len - total);
         if (received <= 0) {
             if (received == HTTPD_SOCK_ERR_TIMEOUT) {
                 continue;
@@ -579,7 +577,14 @@ static void wifi_event_handler(
             s_retry_num++;
             esp_timer_stop(s_retry_timer);
             esp_timer_start_once(s_retry_timer, (uint64_t)delay_ms * 1000ULL);
-            ESP_LOGW(TAG, "%s; retrying in %ums", s_last_wifi_error, (unsigned)delay_ms);
+            /* The error string itself is reported through the heartbeat and the
+             * recovery snapshot; repeating it on every backoff step would be a
+             * line per retry for the whole outage. */
+            if (s_retry_num <= HC_WIFI_RETRY_LOG_LIMIT) {
+                ESP_LOGW(TAG, "%s; retrying in %ums", s_last_wifi_error, (unsigned)delay_ms);
+            } else {
+                ESP_LOGD(TAG, "%s; retry #%d in %ums", s_last_wifi_error, s_retry_num, (unsigned)delay_ms);
+            }
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
@@ -658,6 +663,9 @@ esp_err_t hc_wifi_start_portal_ap(homecore_config_t *cfg) {
     }
 
     start_http_portal_server();
+    /* One line, once per AP bring-up. It is logged at WARN so the browser's
+     * post-flash serial reader sees it even when the user lowered the console
+     * log level to ERROR-only during a flash. */
     ESP_LOGW(
         TAG,
         "[HC_SETUP] BOARD=%s AP_SSID=%s URL=http://192.168.4.1 RECOVERY_API=/api/recovery",

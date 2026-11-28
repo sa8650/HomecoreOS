@@ -12,6 +12,7 @@
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -52,6 +53,27 @@ static void note_backend_result(esp_err_t err) {
     s_hb_attempted = true;
     if (s_backend_ok) {
         s_last_hb_ok_ms = (uint32_t)(esp_timer_get_time() / 1000LL);
+    }
+}
+
+/**
+ * Maps the chip's reset reason to the short token used both by the serial boot
+ * banner and by the boot fact of the per-board Log, so the two can never
+ * disagree about why the board restarted.
+ */
+static const char *reset_reason_token(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON: return "power_on";
+        case ESP_RST_EXT: return "external";
+        case ESP_RST_SW: return "software";
+        case ESP_RST_PANIC: return "panic";
+        case ESP_RST_INT_WDT: return "interrupt_wdt";
+        case ESP_RST_TASK_WDT: return "task_wdt";
+        case ESP_RST_WDT: return "watchdog";
+        case ESP_RST_BROWNOUT: return "brownout";
+        case ESP_RST_DEEPSLEEP: return "deep_sleep";
+        case ESP_RST_SDIO: return "sdio";
+        default: return "unknown";
     }
 }
 
@@ -432,6 +454,32 @@ static void publish_recovery_snapshot(
     hc_recovery_publish_snapshot(&snap);
 }
 
+/**
+ * Serial log policy
+ * -----------------
+ * The serial console is a debug aid, not a telemetry channel, and every byte
+ * written to it costs CPU time and blocks the logging task. `ESP_LOGI` is
+ * therefore reserved for the few lifecycle lines an operator really reads on a
+ * fresh boot (version banner, role, temporary interfaces, recovery progress);
+ * periodic progress such as every heartbeat or every MQTT reconnect is demoted
+ * to `ESP_LOGD` and is dropped at the default INFO log level. Transitions an
+ * operator must not miss stay at WARN/ERROR. The per-board Log is not affected:
+ * it travels inside the heartbeat that already exists (board_log.c).
+ */
+static void log_boot_summary(void) {
+    ESP_LOGI(
+        TAG,
+        "Boot summary: reset=%s role=%s paired=%s wifi=%s ble=%s mode=%s slot=%s",
+        reset_reason_token(esp_reset_reason()),
+        hc_role_name((hc_role_t)s_config.board_role),
+        s_config.paired ? "yes" : "no",
+        HOMECORE_HAS_WIFI ? "yes" : "no",
+        HOMECORE_HAS_BLE ? "yes" : "no",
+        s_prov_state.mode == HC_PROV_MODE_RECOVERY ? "recovery" : "normal",
+        s_config.recovery_boot_req ? "recovery" : "normal"
+    );
+}
+
 static void sync_cloud_and_report_state(char *telem_buf, size_t telem_cap, bool fetch_http_config) {
     if (!s_config.paired) return;
     // A Node keeps no independent EMQX session while its ESP-NOW link is healthy;
@@ -686,6 +734,7 @@ static void controller_supervision_task(void *pvParam) {
                 } else if (!hc_mqtt_is_connected()) {
                     hc_mqtt_trigger_reconnect();
                 }
+                /* Re-announced on every 500 ms tick while MQTT comes up: DEBUG. */
                 hc_ble_prov_update_status("wifi_connected", true, true, hc_mqtt_is_connected(), ip_str, NULL);
             }
             s_ble_mqtt_verify_ms += 500U;
@@ -832,7 +881,7 @@ static void controller_supervision_task(void *pvParam) {
         if (!prev_wifi_connected || explicit_sync) {
             prev_wifi_connected = true;
             if (s_config.paired) {
-                ESP_LOGI(TAG, "Connectivity restored / sync requested -> checking rev=%u", (unsigned)s_config.config_revision);
+                ESP_LOGD(TAG, "Connectivity restored / sync requested -> checking rev=%u", (unsigned)s_config.config_revision);
                 sync_cloud_and_report_state(telem_buf, telem_cap, explicit_sync);
                 hb_elapsed_ms = 0;
             }
@@ -887,6 +936,12 @@ static void controller_supervision_task(void *pvParam) {
 void app_main(void) {
     const esp_app_desc_t *app_desc = esp_app_get_description();
     const char *runtime_ver = hc_get_runtime_fw_version();
+#ifdef HOMECORE_LOG_LEVEL
+    /* A production image can run the console at WARN: every ESP_LOGI/ESP_LOGD
+     * below is then discarded before its arguments are formatted, so the quiet
+     * level costs the board nothing instead of just hiding the output. */
+    esp_log_level_set("*", (esp_log_level_t)HOMECORE_LOG_LEVEL);
+#endif
     ESP_LOGI(
         TAG,
         "Booting HomecoreOS ESP-IDF Firmware v%s (app_desc=%s kconfig=%s board=%s target=%s partition=%s flash=%dMB psram=%dMB boot_gpio=%d i2c=%d/%d drv_mask=0x%02lx wifi=%s ble=%s)",
@@ -914,30 +969,15 @@ void app_main(void) {
      * the chip reports. It rides along with the first heartbeat, so a restart
      * is visible in the board's own Log even when the uptime counter cannot be
      * compared (a board that was never seen online before, or a fresh pair). */
-    {
-        const char *reset_reason = "unknown";
-        switch (esp_reset_reason()) {
-            case ESP_RST_POWERON: reset_reason = "power_on"; break;
-            case ESP_RST_EXT: reset_reason = "external"; break;
-            case ESP_RST_SW: reset_reason = "software"; break;
-            case ESP_RST_PANIC: reset_reason = "panic"; break;
-            case ESP_RST_INT_WDT: reset_reason = "interrupt_wdt"; break;
-            case ESP_RST_TASK_WDT: reset_reason = "task_wdt"; break;
-            case ESP_RST_WDT: reset_reason = "watchdog"; break;
-            case ESP_RST_BROWNOUT: reset_reason = "brownout"; break;
-            case ESP_RST_DEEPSLEEP: reset_reason = "deep_sleep"; break;
-            case ESP_RST_SDIO: reset_reason = "sdio"; break;
-            default: break;
-        }
-        hc_board_log_record(
-            HC_BOARD_LOG_KIND_SYSTEM,
-            HC_BOARD_LOG_STATUS_BOOT,
-            NULL,
-            NULL,
-            reset_reason,
-            NULL
-        );
-    }
+    const char *boot_reset_reason = reset_reason_token(esp_reset_reason());
+    hc_board_log_record(
+        HC_BOARD_LOG_KIND_SYSTEM,
+        HC_BOARD_LOG_STATUS_BOOT,
+        NULL,
+        NULL,
+        boot_reset_reason,
+        NULL
+    );
 
     ESP_ERROR_CHECK(hc_nvs_init());
     ESP_ERROR_CHECK(hc_nvs_load_config(&s_config));
@@ -991,6 +1031,11 @@ void app_main(void) {
         hc_nvs_save_config(&s_config);
     }
 
+    log_boot_summary();
+
+    /* One rule decides whether BLE opens at boot: the provisioning mode. A
+     * NORMAL boot reclaims the controller memory instead, which is what keeps
+     * the radio free for Wi-Fi/ESP-NOW on a board that is already set up. */
     if (s_prov_state.mode == HC_PROV_MODE_NORMAL) {
         hc_ble_prov_release_unused_at_boot();
     } else if (hc_prov_should_ble_be_active(&s_prov_state)) {

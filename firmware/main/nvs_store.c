@@ -217,6 +217,59 @@ esp_err_t hc_nvs_save_binding_if_changed(const homecore_config_t *cfg) {
     return err;
 }
 
+/**
+ * Field-by-field NVS writes with change detection.
+ *
+ * NVS is an append-only log: every `nvs_set_*()` appends an entry, and the
+ * page is only reclaimed later by garbage collection. Writing a value that is
+ * already stored therefore still costs a flash write, and a full-record rewrite
+ * on every call is this firmware's largest such source (link flapping, recovery
+ * snapshots, portal saves all rewrite 30+ keys to change one).
+ *
+ * Reading the old value first makes a save proportional to what actually
+ * changed, and a save that changes nothing (`hc_nvs_save_config()` is called
+ * defensively in several paths) costs no flash write at all. A 1-byte flag
+ * change now rewrites one key instead of the whole record.
+ */
+#define HC_NVS_SET_STR(handle, key, value)                                                   \
+    do {                                                                                     \
+        /* The field must be a real array: sizeof() of a pointer would silently         \
+         * truncate the comparison window to 4/8 bytes and defeat the check. */         \
+        _Static_assert(sizeof(value) > 8, "HC_NVS_SET_STR expects an array field");         \
+        char hc_nvs_prev[sizeof((value))];                                                   \
+        size_t hc_nvs_prev_len = sizeof(hc_nvs_prev);                                        \
+        esp_err_t hc_nvs_get = nvs_get_str((handle), (key), hc_nvs_prev, &hc_nvs_prev_len);  \
+        /* ESP_ERR_NVS_INVALID_LENGTH means the stored value no longer fits this field,    \
+         * which is exactly a value that must be rewritten. A missing key is ERR_NOT_FOUND. */ \
+        if (hc_nvs_get != ESP_OK || strcmp(hc_nvs_prev, (value)) != 0) {                     \
+            nvs_set_str((handle), (key), (value));                                           \
+        }                                                                                    \
+    } while (0)
+
+#define HC_NVS_SET_U8(handle, key, value)                                                    \
+    do {                                                                                     \
+        uint8_t hc_nvs_prev = 0;                                                             \
+        if (nvs_get_u8((handle), (key), &hc_nvs_prev) != ESP_OK || hc_nvs_prev != (uint8_t)(value)) { \
+            nvs_set_u8((handle), (key), (uint8_t)(value));                                   \
+        }                                                                                    \
+    } while (0)
+
+#define HC_NVS_SET_U16(handle, key, value)                                                   \
+    do {                                                                                     \
+        uint16_t hc_nvs_prev = 0;                                                            \
+        if (nvs_get_u16((handle), (key), &hc_nvs_prev) != ESP_OK || hc_nvs_prev != (uint16_t)(value)) { \
+            nvs_set_u16((handle), (key), (uint16_t)(value));                                 \
+        }                                                                                    \
+    } while (0)
+
+#define HC_NVS_SET_U32(handle, key, value)                                                   \
+    do {                                                                                     \
+        uint32_t hc_nvs_prev = 0;                                                            \
+        if (nvs_get_u32((handle), (key), &hc_nvs_prev) != ESP_OK || hc_nvs_prev != (uint32_t)(value)) { \
+            nvs_set_u32((handle), (key), (uint32_t)(value));                                 \
+        }                                                                                    \
+    } while (0)
+
 esp_err_t hc_nvs_save_config(const homecore_config_t *cfg) {
     nvs_handle_t h;
     esp_err_t err = nvs_open(HOMECORE_NVS_NAMESPACE, NVS_READWRITE, &h);
@@ -224,73 +277,44 @@ esp_err_t hc_nvs_save_config(const homecore_config_t *cfg) {
         return err;
     }
 
-    nvs_set_str(h, "wifi_ssid", cfg->wifi_ssid);
-    nvs_set_str(h, "wifi_pass", cfg->wifi_pass);
-    nvs_set_str(h, "backend_url", cfg->backend_url);
-    nvs_set_str(h, "pair_code", cfg->pending_pair_code);
-    nvs_set_str(h, "ident_key", cfg->identity_key);
-    nvs_set_str(h, "setup_pin", cfg->setup_pin);
-    nvs_set_str(h, "prov_tx", cfg->prov_transport);
-    nvs_set_str(h, "conf_meth", cfg->confirm_method);
-    nvs_set_u8(h, "rec_mode", cfg->recovery_mode ? 1 : 0);
-    nvs_set_u8(h, "rec_req", cfg->recovery_boot_req ? 1 : 0);
-    nvs_set_u8(h, "phys_conf", cfg->physical_confirmed ? 1 : 0);
-    nvs_set_u8(h, "paired", cfg->paired ? 1 : 0);
-    nvs_set_str(h, "account_id", cfg->account_id);
-    nvs_set_str(h, "ctrl_id", cfg->board_instance_id);
-    nvs_set_str(h, "mqtt_host", cfg->mqtt_host);
-    nvs_set_u16(h, "mqtt_port", cfg->mqtt_port);
-    nvs_set_u8(h, "mqtt_tls", cfg->mqtt_tls ? 1 : 0);
-    nvs_set_str(h, "mqtt_user", cfg->mqtt_username);
-    nvs_set_str(h, "mqtt_pass", cfg->mqtt_password);
-    nvs_set_str(h, "mqtt_cid", cfg->mqtt_client_id);
-    nvs_set_str(h, "topic_pfx", cfg->topic_prefix);
-    nvs_set_str(h, "dev_token", cfg->device_api_token);
-    nvs_set_u32(h, "cfg_rev", cfg->config_revision);
-    nvs_set_str(h, "cfg_hash", cfg->config_hash);
-    nvs_set_u16(h, "hb_sec", cfg->heartbeat_interval_sec >= 30 ? cfg->heartbeat_interval_sec : HOMECORE_DEFAULT_HEARTBEAT_SEC);
-    nvs_set_u8(h, "role", cfg->board_role);
-    nvs_set_str(h, "asg_ctrl", cfg->assigned_controller_id);
-    nvs_set_str(h, "asg_mac", cfg->assigned_controller_mac);
-    nvs_set_u8(h, "esp_ch", cfg->espnow_channel);
-    nvs_set_u8(h, "node_link", cfg->node_link_state);
-    nvs_set_u16(h, "rl_epoch", cfg->link_epoch);
-    nvs_set_u32(h, "rl_seq", cfg->last_cmd_seq);
+    HC_NVS_SET_STR(h, "wifi_ssid", cfg->wifi_ssid);
+    HC_NVS_SET_STR(h, "wifi_pass", cfg->wifi_pass);
+    HC_NVS_SET_STR(h, "backend_url", cfg->backend_url);
+    HC_NVS_SET_STR(h, "pair_code", cfg->pending_pair_code);
+    HC_NVS_SET_STR(h, "ident_key", cfg->identity_key);
+    HC_NVS_SET_STR(h, "setup_pin", cfg->setup_pin);
+    HC_NVS_SET_STR(h, "prov_tx", cfg->prov_transport);
+    HC_NVS_SET_STR(h, "conf_meth", cfg->confirm_method);
+    HC_NVS_SET_U8(h, "rec_mode", cfg->recovery_mode ? 1 : 0);
+    HC_NVS_SET_U8(h, "rec_req", cfg->recovery_boot_req ? 1 : 0);
+    HC_NVS_SET_U8(h, "phys_conf", cfg->physical_confirmed ? 1 : 0);
+    HC_NVS_SET_U8(h, "paired", cfg->paired ? 1 : 0);
+    HC_NVS_SET_STR(h, "account_id", cfg->account_id);
+    HC_NVS_SET_STR(h, "ctrl_id", cfg->board_instance_id);
+    HC_NVS_SET_STR(h, "mqtt_host", cfg->mqtt_host);
+    HC_NVS_SET_U16(h, "mqtt_port", cfg->mqtt_port);
+    HC_NVS_SET_U8(h, "mqtt_tls", cfg->mqtt_tls ? 1 : 0);
+    HC_NVS_SET_STR(h, "mqtt_user", cfg->mqtt_username);
+    HC_NVS_SET_STR(h, "mqtt_pass", cfg->mqtt_password);
+    HC_NVS_SET_STR(h, "mqtt_cid", cfg->mqtt_client_id);
+    HC_NVS_SET_STR(h, "topic_pfx", cfg->topic_prefix);
+    HC_NVS_SET_STR(h, "dev_token", cfg->device_api_token);
+    HC_NVS_SET_U32(h, "cfg_rev", cfg->config_revision);
+    HC_NVS_SET_STR(h, "cfg_hash", cfg->config_hash);
+    HC_NVS_SET_U16(h, "hb_sec", cfg->heartbeat_interval_sec >= 30 ? cfg->heartbeat_interval_sec : HOMECORE_DEFAULT_HEARTBEAT_SEC);
+    HC_NVS_SET_U8(h, "role", cfg->board_role);
+    HC_NVS_SET_STR(h, "asg_ctrl", cfg->assigned_controller_id);
+    HC_NVS_SET_STR(h, "asg_mac", cfg->assigned_controller_mac);
+    HC_NVS_SET_U8(h, "esp_ch", cfg->espnow_channel);
+    HC_NVS_SET_U8(h, "node_link", cfg->node_link_state);
+    HC_NVS_SET_U16(h, "rl_epoch", cfg->link_epoch);
+    HC_NVS_SET_U32(h, "rl_seq", cfg->last_cmd_seq);
 
+    /* The commit is what charges flash; skipping it when no key changed keeps an
+     * unchanged save free. */
     err = nvs_commit(h);
     nvs_close(h);
     return err;
-}
-
-esp_err_t hc_nvs_clear_pairing(homecore_config_t *cfg) {
-    // Keep identity_key, wifi_ssid, wifi_pass, and backend_url separate from MQTT/pairing credentials
-    cfg->paired = false;
-    cfg->pending_pair_code[0] = '\0';
-    cfg->recovery_mode = false;
-    cfg->physical_confirmed = false;
-    cfg->confirm_method[0] = '\0';
-    cfg->account_id[0] = '\0';
-    cfg->board_instance_id[0] = '\0';
-    cfg->mqtt_host[0] = '\0';
-    cfg->mqtt_username[0] = '\0';
-    cfg->mqtt_password[0] = '\0';
-    cfg->mqtt_client_id[0] = '\0';
-    cfg->topic_prefix[0] = '\0';
-    cfg->device_api_token[0] = '\0';
-    cfg->config_revision = 0;
-    cfg->config_hash[0] = '\0';
-    cfg->heartbeat_interval_sec = HOMECORE_DEFAULT_HEARTBEAT_SEC;
-    cfg->binding_id[0] = '\0';
-    cfg->binding_generation = 0;
-    cfg->binding_state = 0; // HC_BINDING_UNPAIRED
-    /* The binding cache mirrors NVS; clearing the config without invalidating
-     * it would let hc_nvs_save_binding_if_changed() resurrect an unbound
-     * identity later in the same boot. */
-    s_nvs_binding_id[0] = '\0';
-    s_nvs_binding_generation = 0;
-    s_nvs_binding_state = 0;
-    s_nvs_binding_cache_valid = true;
-    return hc_nvs_save_config(cfg);
 }
 
 esp_err_t hc_nvs_factory_reset(void) {

@@ -22,17 +22,8 @@ static uint8_t s_target_mac[6] = {0};
 static bool s_has_target = false;
 static hc_espnow_rx_fn s_rx_cb = NULL;
 
-static void mac_to_str(const uint8_t mac[6], char *out, size_t out_len) {
-    snprintf(
-        out,
-        out_len,
-        "%02X:%02X:%02X:%02X:%02X:%02X",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    );
-}
-
 void hc_espnow_mac_to_string(const uint8_t mac[6], char *out, size_t out_len) {
-    mac_to_str(mac, out, out_len);
+    hc_format_mac(mac, out, out_len);
 }
 
 bool hc_espnow_mac_from_string(const char *text, uint8_t out[6]) {
@@ -74,12 +65,6 @@ static esp_err_t ensure_peer(const uint8_t mac[6]) {
     return ESP_OK;
 }
 
-esp_err_t hc_espnow_add_peer(const char *mac) {
-    uint8_t addr[6];
-    if (!hc_espnow_mac_from_string(mac, addr)) return ESP_ERR_INVALID_ARG;
-    return ensure_peer(addr);
-}
-
 static void recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     if (!info || !data || len < (int)sizeof(hc_espnow_header_t)) return;
     const hc_espnow_header_t *hdr = (const hc_espnow_header_t *)data;
@@ -107,10 +92,11 @@ static void recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int le
     rx.payload[payload_len] = '\0';
 
     if (s_hosting) {
-        char from[20];
-        mac_to_str(rx.mac, from, sizeof(from));
+        /* No serial line per received frame: a Node sends a keepalive every two
+         * seconds, and formatting a MAC + line for each one burned CPU on the
+         * receive path for information the per-board Log already carries as a
+         * link transition. Link changes are logged where they are decided. */
         if (s_rx_cb) s_rx_cb(&rx);
-        ESP_LOGD(TAG, "node frame from %s type=%d rssi=%d ch=%u", from, (int)rx.type, rx.rssi, (unsigned)rx.channel);
         return;
     }
 
@@ -288,12 +274,6 @@ static esp_err_t send_frame(
     return esp_now_send(mac, buffer, sizeof(hdr) + payload_len);
 }
 
-esp_err_t hc_espnow_send_keepalive(const char *mac, uint16_t epoch, uint32_t seq) {
-    uint8_t addr[6];
-    if (!hc_espnow_mac_from_string(mac, addr)) return ESP_ERR_INVALID_ARG;
-    return send_frame(addr, HC_ESPNOW_FRAME_NODE_KEEPALIVE, epoch, seq, NULL);
-}
-
 esp_err_t hc_espnow_send_keepalive_json(
     const char *mac,
     uint16_t epoch,
@@ -348,12 +328,6 @@ esp_err_t hc_espnow_seek_start(const char *controller_mac, uint8_t channel, hc_e
 bool hc_espnow_is_seeking(void) { return false; }
 void hc_espnow_seek_hop(void) {}
 void hc_espnow_seek_lock(void) {}
-esp_err_t hc_espnow_send_keepalive(const char *mac, uint16_t epoch, uint32_t seq) {
-    (void)mac;
-    (void)epoch;
-    (void)seq;
-    return ESP_ERR_NOT_SUPPORTED;
-}
 esp_err_t hc_espnow_send_keepalive_json(
     const char *mac,
     uint16_t epoch,
@@ -392,13 +366,8 @@ esp_err_t hc_espnow_send_ack_json(
     (void)json;
     return ESP_ERR_NOT_SUPPORTED;
 }
-esp_err_t hc_espnow_add_peer(const char *mac) {
-    (void)mac;
-    return ESP_ERR_NOT_SUPPORTED;
-}
 void hc_espnow_mac_to_string(const uint8_t mac[6], char *out, size_t out_len) {
-    if (!out || out_len == 0) return;
-    snprintf(out, out_len, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    hc_format_mac(mac, out, out_len);
 }
 bool hc_espnow_mac_from_string(const char *text, uint8_t out[6]) {
     (void)text;

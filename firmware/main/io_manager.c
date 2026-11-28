@@ -439,23 +439,6 @@ esp_err_t hc_io_init(const char *initial_json) {
     return hc_io_apply_config_json(initial_json, NULL);
 }
 
-esp_err_t hc_io_set_output(const char *target_id, bool state) {
-    if (!target_id || !s_io_mutex) return ESP_ERR_INVALID_ARG;
-    esp_err_t res = ESP_ERR_NOT_FOUND;
-
-    xSemaphoreTake(s_io_mutex, portMAX_DELAY);
-    for (size_t i = 0; i < s_entry_count; i++) {
-        if (strcmp(s_entries[i].id, target_id) == 0 && s_entries[i].kind != HC_IO_KIND_SENSOR) {
-            s_entries[i].state = state;
-            apply_hardware_level(&s_entries[i]);
-            res = ESP_OK;
-            break;
-        }
-    }
-    xSemaphoreGive(s_io_mutex);
-    return res;
-}
-
 esp_err_t hc_io_drive_pin(
     const char *target_id,
     hc_io_kind_t kind,

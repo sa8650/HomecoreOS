@@ -43,6 +43,30 @@ extern "C" {
 /** Maximum size of a single serialized fact (all fields at their limit). */
 #define HC_BOARD_LOG_FACT_JSON_MAX 384
 
+/**
+ * Upper bound of bounds-checked work `hc_board_log_write_json()` may do for one
+ * batch. The ring is bounded and so is every fact, so the serializer never walks
+ * more than this many fact slots even when the caller's buffer is tiny. It is a
+ * constant on purpose: the cost of building a batch is known at compile time and
+ * never depends on how much the board has logged.
+ */
+#define HC_BOARD_LOG_MAX_BATCH HC_BOARD_LOG_RING_SIZE
+
+/**
+ * What bounds the Log on the device
+ * ---------------------------------
+ * Memory, CPU and the report size are all bounded by construction, so no
+ * counter or quota can silently switch the Log off:
+ *   - the ring is a fixed array of HC_BOARD_LOG_RING_SIZE slots (bounded RAM);
+ *   - each slot is a fixed set of fixed-size fields (bounded copy per call);
+ *   - a report serializes at most one ring's worth of facts (bounded batch);
+ *   - facts leave the ring only when a heartbeat carrying them succeeded, so a
+ *     board that is offline accumulates at most one ring of facts and then
+ *     keeps the newest / highest-priority ones.
+ * A busy board therefore costs a fixed, small amount of RAM and a memcpy per
+ * recorded fact, no matter how long it runs or how many events it sees.
+ */
+
 /* Field limits. Short on purpose: the payload travels over a slow link. */
 #define HC_BOARD_LOG_KIND_LEN 8
 #define HC_BOARD_LOG_STATUS_LEN 20
@@ -125,6 +149,13 @@ uint32_t hc_board_log_session_id(void);
  * Records one fact. Any argument may be NULL or empty; empty fields are
  * omitted from the serialized output. The ring never grows: when it is full
  * the oldest fact of the lowest priority is dropped.
+ *
+ * The call is cheap by design: it copies at most
+ * KIND+STATUS+METHOD+TARGET+DETAIL+COMMAND bytes into a preallocated slot
+ * (never allocates, never formats JSON, never touches flash) and returns in a
+ * handful of microseconds inside a short critical section. Callers should use
+ * it for *transitions*, never for periodic events: a keepalive that repeats
+ * every two seconds is not a log fact.
  */
 void hc_board_log_record(const char *kind,
                          const char *status,

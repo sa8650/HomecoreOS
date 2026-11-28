@@ -19,6 +19,13 @@
 
 static const char *TAG = "hc_ota";
 
+/**
+ * True once an OTA progress report has failed during the current download.
+ * Progress is posted per 10 % step; the failure would otherwise repeat a WARN
+ * for every step that follows.
+ */
+static bool s_ota_progress_failed = false;
+
 #define HC_OTA_MIN_HEALTH_HEAP_BYTES 24576U
 #define HC_OTA_MIN_UPTIME_US         5000000LL
 #define HC_OTA_WAIT_LOG_INTERVAL_US  10000000LL
@@ -150,9 +157,18 @@ static esp_err_t post_ota_progress(
     cJSON_free(body);
 
     if (err != ESP_OK || code < 200 || code >= 300) {
-        ESP_LOGW(TAG, "OTA progress HTTP %s failed (err=%s, status=%d)", status, esp_err_to_name(err), code);
+        /* Progress is reported per 10 % during a download and each failure is
+         * retried implicitly on the next step; log the first one per download
+         * instead of a WARN per step. */
+        if (!s_ota_progress_failed) {
+            s_ota_progress_failed = true;
+            ESP_LOGW(TAG, "OTA progress HTTP %s failed (err=%s, status=%d)", status, esp_err_to_name(err), code);
+        } else {
+            ESP_LOGD(TAG, "OTA progress HTTP %s failed (err=%s, status=%d)", status, esp_err_to_name(err), code);
+        }
         return ESP_FAIL;
     }
+    s_ota_progress_failed = false;
     return ESP_OK;
 }
 

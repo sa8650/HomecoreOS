@@ -45,7 +45,6 @@ void hc_role_fill_heartbeat(const homecore_config_t *cfg, cJSON *root);
 hc_role_t hc_role_current(void);
 hc_node_link_t hc_role_link_state(void);
 bool hc_role_is_node(void);
-uint16_t hc_role_epoch(void);
 
 /**
  * True when the device should hold an EMQX session right now. A Controller

@@ -138,6 +138,27 @@ retried by the next report instead of being suppressed forever.
 The capture can be switched off per deployment with `BOARD_LOG_ENABLED=false`;
 the console keeps reading the history that was already stored.
 
+### Serial console load
+
+The per-board Log is not the only thing a board writes: the UART console costs
+CPU time (ESP-IDF formats each line) and blocks the logging task while it drains
+at 115200 baud. The firmware keeps that cost bounded as well, so logging never
+becomes the reason a board misses a keepalive:
+
+| Rule | Where |
+| --- | --- |
+| `ESP_LOGI` is reserved for lifecycle lines (boot summary, role, interfaces, recovery transitions, outages and their recovery) | `firmware/main/*.c` |
+| Per-command and per-reconnect detail is `ESP_LOGD`, compiled out at the default INFO level | `mqtt_manager.c`, `wifi_portal.c` |
+| A repeated failure is logged once per outage, and its recovery once, instead of once per attempt | `pairing_client.c`, `mqtt_manager.c`, `ota_manager.c`, `wifi_portal.c`, `role_runtime.c` |
+| The serial level is a Kconfig value (`CONFIG_HOMECORE_LOG_LEVEL`, default INFO); a production image can run at WARN, and ESP-IDF then discards the call before formatting its arguments, so it costs nothing | `firmware/main/Kconfig.projbuild`, applied in `app_main` |
+| No per-frame line on the ESP-NOW receive path — a Node sends a keepalive every two seconds | `espnow_link.c` |
+| No format, allocation or flash write when recording a fact; the ring is a fixed array | `board_log.c` |
+
+The interesting consequence: the board's *own* Log is unaffected by the console
+level. It is built in RAM and travels inside the heartbeat that already exists,
+so turning the UART down changes what an operator sees on a cable, never what
+the dashboard records.
+
 ## API
 
 | Endpoint | Purpose |
