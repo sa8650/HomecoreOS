@@ -110,7 +110,6 @@ typedef struct {
 } hc_command_dedupe_t;
 
 const char *hc_binding_state_name(hc_binding_state_t state);
-const char *hc_espnow_state_name(hc_espnow_state_t state);
 const char *hc_cloud_route_name(hc_cloud_route_t route);
 
 /** Unknown or missing capabilities disable every network feature. */

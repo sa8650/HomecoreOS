@@ -382,6 +382,46 @@ int main(void) {
     assert(written_count == 1);
     assert(strstr(json, "\"s\":\"link_established\"") != NULL);
 
+    /* ---------------------------------------------------------------- */
+    /* Log pressure: recording far more facts than the ring holds must   */
+    /* never grow RAM or the report. A board in a crash loop records one */
+    /* boot fact per restart; after any number of restarts the pending   */
+    /* set and the serialized batch stay exactly one ring long.          */
+    /* ---------------------------------------------------------------- */
+    hc_board_log_reset();
+    hc_board_log_init(15);
+    for (int i = 0; i < HC_BOARD_LOG_RING_SIZE * 20; i++) {
+        hc_board_log_record(HC_BOARD_LOG_KIND_SYSTEM, "boot", NULL, NULL, "loop", NULL);
+    }
+    assert(hc_board_log_pending() == HC_BOARD_LOG_RING_SIZE);
+    written = hc_board_log_write_json(json, sizeof(json), &written_count);
+    assert(written > 0 && written < (int)sizeof(json));
+    assert(written_count == HC_BOARD_LOG_RING_SIZE);
+    assert(json_is_balanced(json));
+
+    /* A new boot starts empty and records normally: nothing is latched off. */
+    hc_board_log_init(16);
+    assert(hc_board_log_pending() == 0);
+    hc_board_log_record(HC_BOARD_LOG_KIND_SYSTEM, HC_BOARD_LOG_STATUS_BOOT, NULL, NULL, "power_on", NULL);
+    assert(hc_board_log_pending() == 1);
+
+    /* ---------------------------------------------------------------- */
+    /* Serialization is bounded by the caller's buffer even for a batch  */
+    /* far smaller than the ring: a truncated JSON object is never       */
+    /* emitted, and no more facts are consumed than fit.                 */
+    /* ---------------------------------------------------------------- */
+    hc_board_log_reset();
+    hc_board_log_init(17);
+    for (int i = 0; i < HC_BOARD_LOG_RING_SIZE; i++) {
+        hc_board_log_record(HC_BOARD_LOG_KIND_COMM, "sent", "espnow", "peer", "detail", NULL);
+    }
+    char tiny[64];
+    written = hc_board_log_write_json(tiny, sizeof(tiny), &written_count);
+    assert(written == 0);
+    assert(written_count == 0);
+    /* Nothing was consumed, so the full ring is still available. */
+    assert(hc_board_log_pending() == HC_BOARD_LOG_RING_SIZE);
+
     printf("test_board_log: all assertions passed.\n");
     return 0;
 }

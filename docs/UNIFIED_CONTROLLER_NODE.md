@@ -250,7 +250,7 @@ commands for a Node therefore go through one shared resolver
 | Node with a live MQTT session (standalone fallback) | straight to its own topic |
 | Node linked over ESP-NOW (no MQTT session) | `{action:"relay_to_node", node_id, kind, payload}` on the **Controller's** `…/cmd/system`, relayed as a compact `{cmd:"exec",…}` ESP-NOW frame |
 
-The Node executes the relayed payload through `hc_command_apply()`, the same function its own MQTT
+The Node executes the relayed payload through `hc_command_apply_outcome()`, the same function its own MQTT
 handlers use, so there is exactly one GPIO implementation. Commands carry the Controller's epoch and
 sequence number, so a replay after a link transition is rejected. The epoch is bumped on every
 Controller boot and on promotion to Controller, because the transmit sequence is RAM-only.
@@ -301,7 +301,7 @@ item below is fixed and covered by a test where a test can reach it.
 |---|---|---|
 | 1 | A paired Node started its own EMQX session at boot and kept it while the ESP-NOW link was healthy, because `main.c` started MQTT for every paired device and `role_runtime` only stopped sessions it had started itself. | `hc_role_wants_mqtt()` is now the single owner of the decision (Controller: always; Node: only standalone / unassigned / OTA window). `main.c` gates boot, cloud sync, BLE Wi-Fi recovery and the OTA retry loop on it, and `role_runtime` closes any stray session when the link is healthy. |
 | 2 | ESP-NOW keepalives carried no identity, so the Controller's roster had no Node ids. The console could not name hosted Nodes and `relay_node` / `ota_relay` could never find a peer. | Keepalives now carry `{"id":"<device id>"}` (`hc_espnow_send_keepalive_json`); the Controller roster and the relay lookup use it. |
-| 3 | Switch/device commands (dashboard, automation, Action Button) were published to a linked Node's own MQTT topic — accepted by EMQX, delivered to nobody. | New `device-command-delivery.ts` resolver plus `relay_to_node` → compact `exec` frame over ESP-NOW, executed by `hc_command_apply()` (the same GPIO code path as MQTT). |
+| 3 | Switch/device commands (dashboard, automation, Action Button) were published to a linked Node's own MQTT topic — accepted by EMQX, delivered to nobody. | New `device-command-delivery.ts` resolver plus `relay_to_node` → compact `exec` frame over ESP-NOW, executed by `hc_command_apply_outcome()` (the same GPIO code path as MQTT). |
 | 4 | A Controller reporting an **empty** roster sent no `nodes` field at all, so its assigned Nodes stayed "linked" indefinitely after the link died. | The roster array is always present; the Worker reconciles when `nodes` is defined, marking stale Nodes `controller_lost`. |
 | 5 | Config/role changes for a linked Node were published to EMQX (accepted, unsubscribed) and reported as delivered, so a role change could sit unseen until the next manual sync. | The heartbeat reports `sync_published:false` when the device has no MQTT session, and the firmware fetches the snapshot over HTTPS whenever it is not MQTT-connected. |
 | 6 | A device could change its own `board_role` (and write Node uplink columns) through a heartbeat. | The persisted role is authoritative: mismatching reports are logged and ignored, and `comm_mode`/`node_link_state` are only applied to rows that are actually Nodes. |

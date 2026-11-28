@@ -58,6 +58,16 @@ typedef enum {
 #ifndef HC_ROLE_NODE_STALE_MS
 #define HC_ROLE_NODE_STALE_MS 20000u
 #endif
+/*
+ * A Controller rewrites its own NVS record whenever the set of linked Nodes
+ * changes. A Node that reboots, or a router blip, would otherwise rewrite the
+ * whole record (30+ keys) within seconds; 30 s keeps that churn to at most two
+ * writes a minute and is short enough that a power cut loses at most one link
+ * count, which the next keepalive corrects anyway.
+ */
+#ifndef HC_ROLE_LINK_PERSIST_DEBOUNCE_MS
+#define HC_ROLE_LINK_PERSIST_DEBOUNCE_MS 30000u
+#endif
 
 typedef struct {
     hc_role_t role;

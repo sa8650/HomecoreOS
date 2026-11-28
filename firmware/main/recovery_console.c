@@ -52,10 +52,6 @@ void hc_recovery_get_snapshot(hc_recovery_snapshot_t *out) {
     *out = s_snap;
 }
 
-bool hc_recovery_console_busy(void) {
-    return s_console_busy;
-}
-
 bool hc_recovery_restart_pending(void) {
     return s_restart_pending;
 }

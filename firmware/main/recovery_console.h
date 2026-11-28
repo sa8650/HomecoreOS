@@ -48,7 +48,6 @@ void hc_recovery_get_snapshot(hc_recovery_snapshot_t *out);
 int hc_recovery_handle_line(const char *line, char *out, size_t out_cap);
 
 /** True while a serial/USB recovery console command is being applied. */
-bool hc_recovery_console_busy(void);
 
 /** True when the last repair asked for a clean restart. */
 bool hc_recovery_restart_pending(void);

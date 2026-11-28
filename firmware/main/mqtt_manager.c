@@ -20,6 +20,8 @@ static const char *TAG = "hc_mqtt";
 static esp_mqtt_client_handle_t s_client = NULL;
 static homecore_config_t *s_cfg = NULL;
 static bool s_mqtt_connected = false;
+/** True while the broker is unreachable, so an outage is logged once. */
+static bool s_mqtt_link_down = false;
 static bool s_sync_requested = false;
 static char s_last_mqtt_error[128] = {0};
 
@@ -101,7 +103,7 @@ static hc_cmd_outcome_t apply_switch_command(const char *data, int len) {
             inv,
             on
         ) == ESP_OK ? HC_CMD_APPLIED : HC_CMD_FAILED;
-        ESP_LOGI(TAG, "Switch %s (GPIO %d) -> %s", id_j->valuestring, pin_j->valueint, on ? "ON" : "OFF");
+        ESP_LOGD(TAG, "Switch %s (GPIO %d) -> %s", id_j->valuestring, pin_j->valueint, on ? "ON" : "OFF");
     }
     cJSON_Delete(root);
     return outcome;
@@ -130,7 +132,7 @@ static hc_cmd_outcome_t apply_device_command(const char *data, int len) {
             false,
             active
         ) == ESP_OK ? HC_CMD_APPLIED : HC_CMD_FAILED;
-        ESP_LOGI(TAG, "Device %s (GPIO %d) -> %s (%s)",
+        ESP_LOGD(TAG, "Device %s (GPIO %d) -> %s (%s)",
             id_j->valuestring,
             pin_j->valueint,
             cJSON_IsString(state_j) ? state_j->valuestring : (active ? "active" : "inactive"),
@@ -200,10 +202,6 @@ hc_cmd_outcome_t hc_command_apply_outcome(const char *kind, const char *json) {
     return HC_CMD_REJECTED;
 }
 
-bool hc_command_apply(const char *kind, const char *json) {
-    return hc_command_apply_outcome(kind, json) == HC_CMD_APPLIED;
-}
-
 static void handle_system_cmd(const char *data, int len) {
     cJSON *root = cJSON_ParseWithLength(data, (size_t)len);
     if (!root) return;
@@ -254,7 +252,11 @@ static void handle_system_cmd(const char *data, int len) {
                 // them out of the JSON leaves room for the payload.
                 static const char cmd[] = "{\"cmd\":\"relink\"}";
                 esp_err_t relay = hc_role_relay_command_to_node(s_cfg, node_j->valuestring, cmd);
-                ESP_LOGI(TAG, "Relayed re-link to Node %s: %s", node_j->valuestring, esp_err_to_name(relay));
+                if (relay == ESP_OK) {
+                    ESP_LOGI(TAG, "Relayed re-link to Node %s", node_j->valuestring);
+                } else {
+                    ESP_LOGW(TAG, "Re-link relay to Node %s failed: %s", node_j->valuestring, esp_err_to_name(relay));
+                }
             }
         } else if (strcmp(action, "ota_relay") == 0 && s_cfg) {
             // EMQX-only OTA for a Node that has no MQTT session of its own: the
@@ -279,7 +281,11 @@ static void handle_system_cmd(const char *data, int len) {
                     ESP_LOGW(TAG, "OTA instruction for Node %s does not fit an ESP-NOW frame", node_j->valuestring);
                 } else {
                     esp_err_t relay = hc_role_relay_command_to_node(s_cfg, node_j->valuestring, cmd);
-                    ESP_LOGI(TAG, "Relayed OTA to Node %s: %s", node_j->valuestring, esp_err_to_name(relay));
+                    if (relay == ESP_OK) {
+                        ESP_LOGI(TAG, "Relayed OTA to Node %s", node_j->valuestring);
+                    } else {
+                        ESP_LOGW(TAG, "OTA relay to Node %s failed: %s", node_j->valuestring, esp_err_to_name(relay));
+                    }
                 }
             }
         } else if (strcmp(action, "binding_challenge") == 0 && s_cfg) {
@@ -407,7 +413,27 @@ static void handle_system_cmd(const char *data, int len) {
                                 (unsigned)command_gen
                             );
                         cJSON_free(payload_str);
-                        if (n > 0 && (size_t)n <= HC_ESPNOW_MAX_PAYLOAD) {
+                        if (n >= (int)sizeof(frame)) {
+                            /* snprintf() truncated the frame: relaying it would
+                             * send a broken command the Controller would still
+                             * report as sent. Refuse it and say so. */
+                            ESP_LOGW(
+                                TAG,
+                                "Relayed %s command to Node %s does not fit an ESP-NOW frame (%d > %u bytes)",
+                                kind,
+                                node_j->valuestring,
+                                n,
+                                (unsigned)HC_ESPNOW_MAX_PAYLOAD
+                            );
+                            hc_board_log_record(
+                                HC_BOARD_LOG_KIND_COMMAND,
+                                HC_BOARD_LOG_STATUS_FAILED,
+                                HC_BOARD_LOG_METHOD_ESPNOW,
+                                node_j->valuestring,
+                                "relay frame too large",
+                                cid[0] ? cid : NULL
+                            );
+                        } else if (n > 0) {
                             esp_err_t relay =
                                 hc_role_relay_command_to_node(s_cfg, node_j->valuestring, frame);
                             if (relay != ESP_OK) {
@@ -419,7 +445,7 @@ static void handle_system_cmd(const char *data, int len) {
                                     esp_err_to_name(relay)
                                 );
                             } else {
-                                ESP_LOGI(TAG, "Relayed %s command to Node %s", kind, node_j->valuestring);
+                                ESP_LOGD(TAG, "Relayed %s command to Node %s", kind, node_j->valuestring);
                             }
                         } else {
                             ESP_LOGW(TAG, "Relayed %s command does not fit an ESP-NOW frame", kind);
@@ -507,7 +533,8 @@ static void mqtt_event_handler(
             if (s_cfg && s_cfg->config_revision == 0) {
                 s_sync_requested = true;
             }
-            ESP_LOGI(TAG, "Connected to EMQX TLS broker (session_present=%d)", event->session_present);
+            s_mqtt_link_down = false;
+            ESP_LOGI(TAG, "MQTT connected (session_present=%d)", event->session_present);
 
             if (!event->session_present) {
                 char sub_topic[224];
@@ -526,7 +553,15 @@ static void mqtt_event_handler(
         }
         case MQTT_EVENT_DISCONNECTED:
             s_mqtt_connected = false;
-            ESP_LOGW(TAG, "Disconnected from EMQX broker");
+            /* The reconnect loop can cycle every few seconds while the broker
+             * is unreachable. One WARN per outage (plus the recovery line in
+             * MQTT_EVENT_CONNECTED) describes it; the repeat is DEBUG. */
+            if (!s_mqtt_link_down) {
+                s_mqtt_link_down = true;
+                ESP_LOGW(TAG, "Disconnected from EMQX broker; reconnecting until it returns");
+            } else {
+                ESP_LOGD(TAG, "Still disconnected from EMQX broker");
+            }
             break;
         case MQTT_EVENT_ERROR:
             s_mqtt_connected = false;
@@ -543,7 +578,12 @@ static void mqtt_event_handler(
             } else {
                 hc_copy_str(s_last_mqtt_error, sizeof(s_last_mqtt_error), "MQTT broker connection failed");
             }
-            ESP_LOGW(TAG, "%s", s_last_mqtt_error);
+            if (!s_mqtt_link_down) {
+                s_mqtt_link_down = true;
+                ESP_LOGW(TAG, "%s", s_last_mqtt_error);
+            } else {
+                ESP_LOGD(TAG, "%s", s_last_mqtt_error);
+            }
             break;
         case MQTT_EVENT_DATA: {
             if (!event->topic || event->topic_len <= 0) break;

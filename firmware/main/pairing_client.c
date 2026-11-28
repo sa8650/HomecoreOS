@@ -64,6 +64,17 @@ static void get_sta_ip_str(char *out, size_t max_len) {
     hc_net_get_sta_ip(out, max_len);
 }
 
+/**
+ * Whether the last HTTP call to the Worker failed.
+ *
+ * A board whose router or uplink is down retries on every heartbeat. The first
+ * failure is a real WARN an operator needs; the two-hundredth, an hour later,
+ * is noise that costs a UART line a minute and buries everything else. So an
+ * outage is logged once when it starts and once when it ends, and the
+ * per-attempt detail is DEBUG.
+ */
+static bool s_http_failing = false;
+
 static esp_err_t perform_http_json(
     const homecore_config_t *cfg,
     esp_http_client_method_t method,
@@ -114,9 +125,27 @@ static esp_err_t perform_http_json(
     esp_http_client_cleanup(client);
 
     if (err != ESP_OK || status < 200 || status >= 300) {
-        ESP_LOGW(TAG, "HTTP %s failed (err=%s, status=%d)", path, esp_err_to_name(err), status);
+        /* One line per outage, not one per attempt. A board whose router is
+         * down retries this path on every heartbeat; printing a WARN each time
+         * costs a UART line a minute for hours and hides the transition that
+         * matters (the first failure and the recovery). The failure itself is
+         * already reported to the Worker on the next successful heartbeat and
+         * surfaces in the Local Recovery Console snapshot. */
+        if (!s_http_failing) {
+            s_http_failing = true;
+            ESP_LOGW(TAG, "HTTP %s failed (err=%s, status=%d); further failures stay silent until it recovers",
+                     path, esp_err_to_name(err), status);
+        } else {
+            ESP_LOGD(TAG, "HTTP %s failed (err=%s, status=%d)", path, esp_err_to_name(err), status);
+        }
         free(acc.buf);
         return ESP_FAIL;
+    }
+    if (s_http_failing) {
+        /* The link came back: say so once, so an outage has a clear end in the
+         * serial record instead of trailing off into silence. */
+        s_http_failing = false;
+        ESP_LOGI(TAG, "HTTP %s recovered (status=%d)", path, status);
     }
 
     if (out_resp_buf) {

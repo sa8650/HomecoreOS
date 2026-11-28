@@ -70,6 +70,29 @@ class TestVerifyFirmwareImage(unittest.TestCase):
             check=False,
         )
 
+    def test_verify_kconfig_accepts_the_project_fragment(self) -> None:
+        kconfig = os.path.join(FIRMWARE_DIR, "main", "Kconfig.projbuild")
+        res = self.run_cli("--verify-kconfig", kconfig)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("balanced menu tree", res.stdout)
+        self.assertIn("HOMECORE_LOG_LEVEL", res.stdout)
+
+    def test_verify_kconfig_rejects_an_unbalanced_menu(self) -> None:
+        # The exact shape of a real regression: an `endmenu` left behind after a
+        # config block was moved into a nested menu. It aborts every board build.
+        src = os.path.join(FIRMWARE_DIR, "main", "Kconfig.projbuild")
+        with open(src, "r", encoding="utf-8") as fh:
+            body = fh.read().rstrip("\n")
+        with tempfile.NamedTemporaryFile("w", suffix=".projbuild", delete=False, encoding="utf-8") as tmp:
+            tmp.write(body + "\n\nendmenu\n")
+            broken = tmp.name
+        try:
+            res = self.run_cli("--verify-kconfig", broken)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("without a matching 'menu'", res.stderr)
+        finally:
+            os.unlink(broken)
+
     def test_verify_all_21_board_overlays(self) -> None:
         boards_dir = os.path.join(FIRMWARE_DIR, "boards")
         res = self.run_cli("--verify-board-overlays", boards_dir)

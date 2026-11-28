@@ -121,10 +121,6 @@ hc_node_link_t hc_role_link_state(void) {
     return s_state.link;
 }
 
-uint16_t hc_role_epoch(void) {
-    return s_state.epoch;
-}
-
 uint8_t hc_role_node_count(void) {
     if (!s_cfg || s_cfg->board_role != HC_ROLE_CONTROLLER) return 0;
     return s_node_count;
@@ -335,15 +331,22 @@ static void on_controller_frame(const hc_espnow_rx_t *frame) {
                 s_cfg->assigned_controller_id,
                 ack_ctrl_id
             )) {
-            ESP_LOGW(
-                TAG,
-                "Rejected Controller ACK (epoch=%u/%u seq=%lu/%lu id=%s)",
-                (unsigned)frame->epoch,
-                (unsigned)s_state.epoch,
-                (unsigned long)frame->seq,
-                (unsigned long)s_tx_seq,
-                ack_ctrl_id[0] ? ack_ctrl_id : "-"
-            );
+            /* A misconfigured peer answers every keepalive with a stale ACK.
+             * Log the first rejection of a link, then stay quiet: the same
+             * condition repeating every two seconds must not flood the UART. */
+            static bool ack_reject_logged = false;
+            if (!ack_reject_logged) {
+                ack_reject_logged = true;
+                ESP_LOGW(
+                    TAG,
+                    "Rejected Controller ACK (epoch=%u/%u seq=%lu/%lu id=%s)",
+                    (unsigned)frame->epoch,
+                    (unsigned)s_state.epoch,
+                    (unsigned long)frame->seq,
+                    (unsigned long)s_tx_seq,
+                    ack_ctrl_id[0] ? ack_ctrl_id : "-"
+                );
+            }
             return;
         }
 
@@ -501,6 +504,25 @@ static void on_controller_frame(const hc_espnow_rx_t *frame) {
     }
 }
 
+/** Last moment a role/link record was written to NVS (debounce clock). */
+static uint32_t s_last_persist_ms = 0;
+/** A link-state change is waiting out the debounce window. Never lost: the tick
+ *  flush below writes it once the window elapses, even if nothing changes again. */
+static bool s_persist_pending = false;
+
+/**
+ * Writes the small role/link part of the record, debounced.
+ *
+ * A Controller's linked-node count moves every time a Node drops off and comes
+ * back (a Node reboots, a router blips), and a Node's link state follows its
+ * Controller. `hc_nvs_save_config()` writes the whole record — 30+ NVS keys,
+ * credentials included — so persisting on every flap burns flash sectors and
+ * holds the calling task while it writes. The RAM state in `s_state` is what the
+ * runtime, the heartbeat and the Worker use; only the durable copy is deferred.
+ *
+ * `force` is for anything that must survive an immediate power cut (binding,
+ * role change, explicit config): it is written at once.
+ */
 static void persist_role(homecore_config_t *cfg, bool force) {
     if (!cfg) return;
     bool changed = force;
@@ -513,9 +535,21 @@ static void persist_role(homecore_config_t *cfg, bool force) {
         cfg->link_epoch = s_state.epoch;
         changed = true;
     }
-    if (changed) {
-        hc_nvs_save_config(cfg);
+    if (changed) s_persist_pending = true;
+    if (!s_persist_pending) return;
+
+    if (!force && (uint32_t)(s_now_ms - s_last_persist_ms) < HC_ROLE_LINK_PERSIST_DEBOUNCE_MS) {
+        return; /* still inside the window; hc_role_tick() flushes it */
     }
+    s_persist_pending = false;
+    s_last_persist_ms = s_now_ms;
+    hc_nvs_save_config(cfg);
+}
+
+/** Flushes a debounced role/link write once its window has elapsed. */
+static void persist_role_flush(homecore_config_t *cfg) {
+    if (!s_persist_pending) return;
+    persist_role(cfg, false);
 }
 
 static void reset_node_session_counters(void) {
@@ -857,6 +891,8 @@ static void node_tick(homecore_config_t *cfg, uint32_t elapsed_ms) {
         }
     } else if (hc_mqtt_is_started()) {
         hc_mqtt_stop();
+        /* One line per teardown, not per tick: the branch only runs when a
+         * session actually existed. */
         ESP_LOGI(TAG, "Node operating over ESP-NOW: closed independent MQTT session");
     }
 }
@@ -924,6 +960,9 @@ void hc_role_tick(homecore_config_t *cfg, uint32_t elapsed_ms) {
     } else {
         controller_tick(cfg, elapsed_ms);
     }
+    /* Runs after the role ticks so a flap noticed this tick is still held back,
+     * and a pending write from an earlier tick lands as soon as its window ends. */
+    persist_role_flush(cfg);
 }
 
 static bool evict_unassigned_roster_nodes(cJSON *node_ids_j) {

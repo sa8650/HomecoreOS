@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include "board_log.h"
 #include "esp_err.h"
@@ -20,6 +21,23 @@ static inline void hc_copy_str(char *dst, size_t dst_cap, const char *src) {
     if (len >= dst_cap) len = dst_cap - 1;
     memcpy(dst, src, len);
     dst[len] = '\0';
+}
+
+/**
+ * Formats a 6-byte MAC as "AA:BB:CC:DD:EE:FF".
+ *
+ * One copy for the whole firmware: the board UID, the ESP-NOW peer id, the AP
+ * name suffix and the Log's device ids must all render the same MAC the same
+ * way, or the Worker sees two identities for one radio.
+ */
+static inline void hc_format_mac(const uint8_t mac[6], char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    if (!mac) {
+        out[0] = '\0';
+        return;
+    }
+    snprintf(out, out_len, "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
 #ifdef CONFIG_HOMECORE_FW_VERSION
@@ -101,6 +119,19 @@ static inline void hc_copy_str(char *dst, size_t dst_cap, const char *src) {
 #define HOMECORE_MAX_IO_ITEMS 32
 #define HOMECORE_MAX_LOCAL_RULES 16
 #define HOMECORE_DEFAULT_HEARTBEAT_SEC 60
+
+/**
+ * Console log level this image runs with, when the build sets one.
+ *
+ * A debug-level line is only formatted on the device when the level allows it,
+ * so a production board that runs at WARN pays nothing for the ESP_LOGD/ESP_LOGI
+ * calls it never prints. Boards keep the ESP-IDF default (INFO) unless their
+ * sdkconfig overlay sets CONFIG_HOMECORE_LOG_LEVEL; a value below that is what
+ * "no pressure on the board for logs" means in practice.
+ */
+#ifdef CONFIG_HOMECORE_LOG_LEVEL
+#define HOMECORE_LOG_LEVEL ((int)CONFIG_HOMECORE_LOG_LEVEL)
+#endif
 #define HOMECORE_RECOVERY_HOLD_MS 3000
 #define HOMECORE_FACTORY_RESET_HOLD_MS 10000
 
@@ -200,7 +231,6 @@ esp_err_t hc_nvs_save_config(const homecore_config_t *cfg);
 void hc_nvs_ensure_identity_key(homecore_config_t *cfg);
 void hc_nvs_ensure_setup_pin(homecore_config_t *cfg);
 esp_err_t hc_nvs_set_recovery_boot_req(bool req);
-esp_err_t hc_nvs_clear_pairing(homecore_config_t *cfg);
 esp_err_t hc_nvs_factory_reset(void);
 /** Writes binding credentials only when the authoritative values change. */
 esp_err_t hc_nvs_save_binding_if_changed(const homecore_config_t *cfg);
@@ -238,7 +268,6 @@ esp_err_t hc_io_apply_config_json(const char *json, bool *out_changed);
 uint32_t hc_io_get_config_revision(void);
 const char *hc_io_get_config_hash(void);
 uint16_t hc_io_get_heartbeat_interval_sec(void);
-esp_err_t hc_io_set_output(const char *target_id, bool state);
 esp_err_t hc_io_drive_pin(const char *target_id, hc_io_kind_t kind, uint8_t gpio_pin, bool inverted, bool state);
 bool hc_io_is_safe_gpio(uint8_t pin);
 void hc_io_build_telemetry_json(char *out_buf, size_t out_len);
@@ -311,10 +340,10 @@ bool hc_mqtt_consume_sync_request(void);
  * Applies a switch/device command JSON payload. `kind` is "switch" or "device".
  * The MQTT handlers and the ESP-NOW relay path share this, so a command executed
  * locally and one relayed through a Controller behave identically.
+ *
+ * It reports *why* a command did not run, so the board's Log can distinguish a
+ * rejected command from a failed one.
  */
-bool hc_command_apply(const char *kind, const char *json);
-/* Same as hc_command_apply, but reports *why* a command did not run, so the
- * board's Log can distinguish a rejected command from a failed one. */
 hc_cmd_outcome_t hc_command_apply_outcome(const char *kind, const char *json);
 void hc_mqtt_publish_status(const char *status_str);
 void hc_mqtt_publish_telemetry(const char *json_payload);

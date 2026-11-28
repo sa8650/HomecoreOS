@@ -317,8 +317,9 @@ size_t hc_board_log_write_json(char *out, size_t out_len, uint8_t *written_count
     uint8_t written = 0;
 
     /* The facts are walked in true insertion order (oldest first), so the
-     * Worker sees them in the order the board produced them. */
-    for (uint8_t i = 0; i < s_count; ++i) {
+     * Worker sees them in the order the board produced them. The loop is
+     * bounded by the ring size, which is a compile-time constant. */
+    for (uint8_t i = 0; i < s_count && i < HC_BOARD_LOG_MAX_BATCH; ++i) {
         char fact_json[HC_BOARD_LOG_FACT_JSON_MAX];
         size_t fact_len = serialize_fact(&s_facts[i], fact_json, sizeof(fact_json));
         if (fact_len == 0) break;
