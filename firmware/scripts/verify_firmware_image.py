@@ -806,6 +806,49 @@ def cmd_verify_package(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_verify_kconfig(kconfig_path: str) -> None:
+    """Structural check of the project's Kconfig fragment.
+
+    ESP-IDF parses this file inside every one of the 21 board builds, and a
+    single unbalanced `menu`/`endmenu` (or an `endmenu` moved inside a nested
+    menu) aborts the build before a byte is compiled. Catching it here turns a
+    21-job matrix failure into a few-second gate.
+    """
+    if not os.path.isfile(kconfig_path):
+        fail(f"Kconfig not found: {kconfig_path}")
+
+    depth = 0
+    symbols: set[str] = set()
+    with open(kconfig_path, "r", encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line == "menu" or line.startswith("menu "):
+                depth += 1
+            elif line == "endmenu":
+                depth -= 1
+                if depth < 0:
+                    fail(f"{kconfig_path}:{lineno}: 'endmenu' without a matching 'menu'")
+            elif line.startswith("config ") or line.startswith("menuconfig "):
+                if depth < 1:
+                    fail(f"{kconfig_path}:{lineno}: symbol declared outside any menu")
+                symbols.add(line.split(None, 1)[1].strip())
+
+    if depth != 0:
+        fail(f"{kconfig_path}: {depth} unclosed 'menu' block(s)")
+
+    # The console-level knob the firmware reads through HOMECORE_LOG_LEVEL.
+    for required in ("HOMECORE_LOG_LEVEL", "HOMECORE_BOARD_SLUG"):
+        if required not in symbols:
+            fail(f"{kconfig_path}: missing required symbol {required}")
+
+    print(
+        f"Kconfig OK: {len(symbols)} symbols, balanced menu tree ({kconfig_path}); "
+        f"HOMECORE_LOG_LEVEL and HOMECORE_BOARD_SLUG present."
+    )
+
+
 def cmd_verify_board_overlays(boards_dir: str) -> None:
     if not os.path.isdir(boards_dir):
         fail(f"Boards directory not found: {boards_dir}")
@@ -886,6 +929,7 @@ def main() -> None:
     parser.add_argument("--build-release-manifest", action="store_true", help="Build release manifest.json with driver manifest")
     parser.add_argument("--verify-package", action="store_true", help="Verify packaged USB, OTA, and manifest artifacts")
     parser.add_argument("--verify-board-overlays", help="Verify all .sdkconfig board overlays in directory")
+    parser.add_argument("--verify-kconfig", help="Verify the project Kconfig fragment parses")
     parser.add_argument("--verify-esp8266-profile", help="Verify isolated ESP8266 board-profile.json")
     parser.add_argument("--version", default="", help="Requested firmware version")
     parser.add_argument("--channel", default="stable", help="Release channel")
@@ -923,6 +967,9 @@ def main() -> None:
         cmd_verify_package(args)
     elif args.verify_board_overlays:
         cmd_verify_board_overlays(args.verify_board_overlays)
+        cmd_verify_kconfig(os.path.join(os.path.dirname(os.path.abspath(args.verify_board_overlays)), "main", "Kconfig.projbuild"))
+    elif args.verify_kconfig:
+        cmd_verify_kconfig(args.verify_kconfig)
     elif args.verify_esp8266_profile:
         cmd_verify_esp8266_profile(args.verify_esp8266_profile)
     else:
