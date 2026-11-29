@@ -277,7 +277,7 @@ void app_main(void) {
         hc_ble_apply_kind_t ble_act = hc_ble_prov_consume_pending_apply();
         if (ble_act != HC_BLE_APPLY_NONE) {
             if (ble_act == HC_BLE_APPLY_WIFI_ONLY || ble_act == HC_BLE_APPLY_WIFI_AND_PAIR) {
-                hc_wifi_apply_new_credentials(&s_config, s_config.wifi_ssid, s_config.wifi_password);
+                hc_wifi_apply_new_credentials(&s_config, s_config.wifi_ssid, s_config.wifi_pass);
             }
             last_pair_try_ms = 0;
         }
