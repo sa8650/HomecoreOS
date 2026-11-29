@@ -23,6 +23,7 @@ import {
 } from "@remixicon/react";
 import {
   buildProjectBoardWiringPlan,
+  normalizeProjectPinConfig,
   validateProjectPinAssignments,
   type ProjectPinConfig,
 } from "@homecoreos/shared";
@@ -167,7 +168,7 @@ export function AttendlyWorkspacePage({
       setEmployees(empRes.employees ?? []);
       setCards(cardRes.cards ?? []);
       setScanEvents(recRes.events ?? ov.recentScans ?? []);
-      setEditPinConfig(det.project.pin_config ?? {});
+      setEditPinConfig(normalizeProjectPinConfig(det.project.pin_config, det.template));
       setRenameValue(det.project.name ?? "Attendly");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to load Attendly workspace.");
@@ -408,7 +409,9 @@ export function AttendlyWorkspacePage({
 
   // Settings handlers
   function handleSettingsPinChange(fieldKey: ProjectPinFieldKey, pin: number | null) {
-    setEditPinConfig((prev) => ({ ...prev, [fieldKey]: pin }));
+    setEditPinConfig((prev) =>
+      normalizeProjectPinConfig({ ...prev, [fieldKey]: pin }, detail?.template)
+    );
   }
 
   async function handleSavePins() {
@@ -418,9 +421,10 @@ export function AttendlyWorkspacePage({
     }
     setSavingPins(true);
     try {
-      await apiFetch(`/api/projects/${projectId}/setup`, {
+      const canonicalPins = normalizeProjectPinConfig(editPinConfig, detail?.template);
+      await apiFetch(`/api/projects/${projectId}`, {
         method: "PATCH",
-        body: JSON.stringify({ pinConfig: editPinConfig }),
+        body: JSON.stringify({ pinConfig: canonicalPins }),
       });
       toast.success("Wiring and pin configuration saved.");
       await loadWorkspace();
@@ -1361,6 +1365,7 @@ export function AttendlyWorkspacePage({
           boardSpec={detail.boardSpec}
           field={editingPinField}
           pinConfig={editPinConfig}
+          displayType={detail.project.display_type}
           onSavePin={handleSettingsPinChange}
         />
       )}

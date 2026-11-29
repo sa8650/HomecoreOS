@@ -4,6 +4,7 @@ import {
   buildProjectBoardWiringPlan,
   evaluateBoardForProjectTemplate,
   getProjectTemplateBySlug,
+  normalizeProjectPinConfig,
   normalizeRfidUid,
   resolveDefaultProjectPinMap,
   resolveLocalWallTime,
@@ -636,9 +637,14 @@ export function createProjectRoutes(): Hono<AppEnv> {
       const checkedOutToday = projRecs.filter((r) => r.status === "checked_out").length;
       const totalStaff = activeEmpCountByProj.get(pid) ?? 0;
 
+      const template = getProjectTemplateBySlug(String(p.template_slug || "attendly"));
       return {
         ...p,
-        template: getProjectTemplateBySlug(String(p.template_slug || "attendly")),
+        pin_config: normalizeProjectPinConfig(
+          (p.pin_config as ProjectPinConfig | null) ?? null,
+          template
+        ),
+        template,
         board: p.board_instance_id
           ? boardMap.get(String(p.board_instance_id)) ?? null
           : null,
@@ -926,7 +932,10 @@ export function createProjectRoutes(): Hono<AppEnv> {
       p.display_type === "ssd1306_oled" || p.display_type === "hd44780_i2c"
         ? p.display_type
         : "none";
-    const pinConfig = ((p.pin_config as ProjectPinConfig | null) ?? {}) as ProjectPinConfig;
+    const pinConfig = normalizeProjectPinConfig(
+      (p.pin_config as ProjectPinConfig | null) ?? null,
+      template
+    );
 
     const pinValidation = activeSpec
       ? validateProjectPinAssignments(activeSpec, template, pinConfig, displayType)
@@ -942,6 +951,7 @@ export function createProjectRoutes(): Hono<AppEnv> {
     return c.json({
       project: {
         ...p,
+        pin_config: pinConfig,
         settings: settingsObj,
       },
       template,
@@ -1007,6 +1017,17 @@ export function createProjectRoutes(): Hono<AppEnv> {
         input.boardProfileId ??
         (existing.selected_board_profile_id as string | null) ??
         null;
+      const nextStep = input.setupStep ?? input.wizardStep;
+      if (nextStep !== undefined && nextStep >= 3 && !nextBoardProfileId) {
+        return c.json(
+          {
+            error:
+              "Select and save a compatible ESP32 board before continuing to wiring.",
+          },
+          400
+        );
+      }
+
       let nextBoardSlug = (existing.selected_board_slug as string | null) ?? null;
       let nextBoardInstanceId = (existing.board_instance_id as string | null) ?? null;
       const existingDisplay: AttendlyDisplayType =
@@ -1015,9 +1036,16 @@ export function createProjectRoutes(): Hono<AppEnv> {
           ? existing.display_type
           : "none";
       const nextDisplayType: AttendlyDisplayType = input.displayType ?? existingDisplay;
+      const existingNormalizedPins = normalizeProjectPinConfig(
+        (existing.pin_config as ProjectPinConfig | null) ?? null,
+        template
+      );
+      const incomingNormalizedPins =
+        input.pinConfig !== undefined
+          ? normalizeProjectPinConfig(input.pinConfig as ProjectPinConfig, template)
+          : null;
       let nextPinConfig: ProjectPinConfig =
-        (input.pinConfig as ProjectPinConfig | undefined) ??
-        ((existing.pin_config as ProjectPinConfig | null) ?? {});
+        incomingNormalizedPins ?? existingNormalizedPins;
 
       let activeSpec: BoardProfileSpec | null = null;
       if (nextBoardProfileId) {
@@ -1046,30 +1074,34 @@ export function createProjectRoutes(): Hono<AppEnv> {
           Boolean(input.boardProfileId) &&
           input.boardProfileId !== existing.selected_board_profile_id;
 
-        if (boardChanged || Object.keys(nextPinConfig).length === 0) {
-          if (!input.pinConfig) {
-            nextPinConfig = resolveDefaultProjectPinMap(chosen.spec, template, {
-              includeOptionalDisplay: nextDisplayType !== "none",
-            });
-          }
+        const hasAssignedRequiredPin = template.pinRoles
+          .filter((r) => r.required)
+          .some((r) => typeof nextPinConfig[r.role] === "number");
+
+        if ((boardChanged && !incomingNormalizedPins) || !hasAssignedRequiredPin) {
+          nextPinConfig = resolveDefaultProjectPinMap(chosen.spec, template, {
+            includeOptionalDisplay: nextDisplayType !== "none",
+          });
+        } else if (nextDisplayType === "none") {
+          nextPinConfig = {
+            ...nextPinConfig,
+            display_sda: null,
+            display_scl: null,
+          };
         } else if (
-          input.displayType &&
-          input.displayType !== existing.display_type &&
-          !input.pinConfig
+          !incomingNormalizedPins &&
+          (nextPinConfig.display_sda === undefined ||
+            nextPinConfig.display_sda === null ||
+            nextPinConfig.display_scl === undefined ||
+            nextPinConfig.display_scl === null)
         ) {
           const defaults = resolveDefaultProjectPinMap(chosen.spec, template, {
-            includeOptionalDisplay: nextDisplayType !== "none",
+            includeOptionalDisplay: true,
           });
           nextPinConfig = {
             ...nextPinConfig,
-            display_sda:
-              nextDisplayType === "none"
-                ? null
-                : (nextPinConfig.display_sda ?? defaults.display_sda ?? null),
-            display_scl:
-              nextDisplayType === "none"
-                ? null
-                : (nextPinConfig.display_scl ?? defaults.display_scl ?? null),
+            display_sda: nextPinConfig.display_sda ?? defaults.display_sda ?? null,
+            display_scl: nextPinConfig.display_scl ?? defaults.display_scl ?? null,
           };
         }
 
@@ -1128,23 +1160,33 @@ export function createProjectRoutes(): Hono<AppEnv> {
             assigned_by: auth.userId,
           });
         } else if (boardChanged) {
-          await db
-            .from("board_instances")
-            .update({
-              board_profile_id: chosen.id,
-              board_model: `${chosen.spec.manufacturer} ${chosen.spec.model}`,
-              chip_variant: chosen.spec.chip_variant,
-              flash_size_mb: chosen.spec.flash_size_mb,
-              psram_size_mb: chosen.spec.psram_size_mb,
-              name: `${projectName} Reader`,
-            })
-            .eq("id", nextBoardInstanceId)
-            .eq("account_id", auth.accountId);
+          await Promise.all([
+            db
+              .from("board_instances")
+              .update({
+                board_profile_id: chosen.id,
+                board_model: `${chosen.spec.manufacturer} ${chosen.spec.model}`,
+                chip_variant: chosen.spec.chip_variant,
+                flash_size_mb: chosen.spec.flash_size_mb,
+                psram_size_mb: chosen.spec.psram_size_mb,
+                name: `${projectName} Reader`,
+              })
+              .eq("id", nextBoardInstanceId)
+              .eq("account_id", auth.accountId),
+            db
+              .from("project_board_assignments")
+              .update({
+                board_profile_id: chosen.id,
+                board_slug: chosen.spec.slug,
+              })
+              .eq("project_id", projectId)
+              .eq("board_instance_id", nextBoardInstanceId)
+              .eq("status", "provisioning"),
+          ]);
         }
       }
 
       const nowIso = new Date().toISOString();
-      const nextStep = input.setupStep ?? input.wizardStep;
       const settingsPatch: Record<string, unknown> = { ...(input.settings ?? {}) };
       if (input.description !== undefined) settingsPatch.description = input.description;
       if (input.locationLabel !== undefined) {
@@ -1232,6 +1274,7 @@ export function createProjectRoutes(): Hono<AppEnv> {
 
       return c.json({
         project: updated,
+        boardSpec: activeSpec,
         pinValidation: activeSpec
           ? validateProjectPinAssignments(
               activeSpec,
@@ -1602,9 +1645,16 @@ export function createProjectRoutes(): Hono<AppEnv> {
           ? existing.display_type
           : "none";
       const nextDisplayType: AttendlyDisplayType = input.displayType ?? existingDisplay;
+      const existingNormalizedPins = normalizeProjectPinConfig(
+        (existing.pin_config as ProjectPinConfig | null) ?? null,
+        template
+      );
+      const incomingNormalizedPins =
+        input.pinConfig !== undefined
+          ? normalizeProjectPinConfig(input.pinConfig as ProjectPinConfig, template)
+          : null;
       let nextPinConfig: ProjectPinConfig =
-        (input.pinConfig as ProjectPinConfig | undefined) ??
-        ((existing.pin_config as ProjectPinConfig | null) ?? {});
+        incomingNormalizedPins ?? existingNormalizedPins;
 
       let needsDeviceConfigSync = false;
 
@@ -1617,24 +1667,24 @@ export function createProjectRoutes(): Hono<AppEnv> {
         ]);
         const spec = specs[0]?.spec;
         if (spec) {
-          if (
+          if (nextDisplayType === "none") {
+            nextPinConfig = {
+              ...nextPinConfig,
+              display_sda: null,
+              display_scl: null,
+            };
+          } else if (
             input.displayType &&
             input.displayType !== existing.display_type &&
-            !input.pinConfig
+            !incomingNormalizedPins
           ) {
             const defaults = resolveDefaultProjectPinMap(spec, template, {
-              includeOptionalDisplay: nextDisplayType !== "none",
+              includeOptionalDisplay: true,
             });
             nextPinConfig = {
               ...nextPinConfig,
-              display_sda:
-                nextDisplayType === "none"
-                  ? null
-                  : (nextPinConfig.display_sda ?? defaults.display_sda ?? null),
-              display_scl:
-                nextDisplayType === "none"
-                  ? null
-                  : (nextPinConfig.display_scl ?? defaults.display_scl ?? null),
+              display_sda: nextPinConfig.display_sda ?? defaults.display_sda ?? null,
+              display_scl: nextPinConfig.display_scl ?? defaults.display_scl ?? null,
             };
           }
           const validation = validateProjectPinAssignments(
@@ -1680,13 +1730,20 @@ export function createProjectRoutes(): Hono<AppEnv> {
         if (input.settings !== undefined) needsDeviceConfigSync = true;
       }
 
-      const { data: updated } = await db
+      const { data: updated, error: updateErr } = await db
         .from("projects")
         .update(updates)
         .eq("id", projectId)
         .eq("account_id", auth.accountId)
         .select("*")
         .single();
+
+      if (updateErr || !updated) {
+        return c.json(
+          { error: updateErr?.message ?? "Failed to update project." },
+          500
+        );
+      }
 
       if (needsDeviceConfigSync && existing.board_instance_id) {
         await syncControllerConfigSnapshot(db, c.env ?? {}, deps, {

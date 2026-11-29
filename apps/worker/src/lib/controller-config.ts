@@ -4,6 +4,7 @@ import {
   getSensorDriverForMeasurement,
   normalizeConditionGroups,
   normalizeBoardRole,
+  normalizeProjectPinConfig,
   normalizeTriggerList,
   type AutomationActionItem,
   type AutomationConditionsConfig,
@@ -528,7 +529,7 @@ export async function buildConsolidatedControllerConfig(
         slug: p.template_slug || "attendly",
         displayType: p.display_type || "none",
         scanDebounceMs: Math.min(60_000, Math.max(1_000, Math.round(debounceSec * 1000))),
-        pins: p.pin_config ?? {},
+        pins: normalizeProjectPinConfig(p.pin_config),
       };
     }
   }

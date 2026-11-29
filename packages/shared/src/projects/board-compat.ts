@@ -10,6 +10,7 @@ import {
 import { readBoardLayoutFacts } from "../planner/board-capability";
 import type {
   AttendlyDisplayType,
+  AttendlyPinRole,
   ProjectBoardCompatibilityResult,
   ProjectBoardWiringPlan,
   ProjectPinConfig,
@@ -18,6 +19,71 @@ import type {
   ProjectResolvedWireConnection,
   ProjectTemplateDefinition,
 } from "./types";
+
+/**
+ * Maps obsolete UI pin keys to canonical Attendly template pin role keys.
+ * Used to migrate previously saved configurations without losing GPIO selections.
+ */
+export const LEGACY_ATTENDLY_PIN_KEY_ALIASES: Readonly<Record<string, AttendlyPinRole>> = {
+  rfidSck: "rc522_sck",
+  rfidMosi: "rc522_mosi",
+  rfidMiso: "rc522_miso",
+  rfidSda: "rc522_cs",
+  rfidRst: "rc522_rst",
+  buzzerPin: "buzzer",
+  i2cSda: "display_sda",
+  i2cScl: "display_scl",
+};
+
+function isValidGpioNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 54;
+}
+
+/**
+ * Normalizes a saved or incoming project pin map onto canonical template pin role keys.
+ * - Preserves valid canonical assignments.
+ * - Migrates legacy UI alias keys into their canonical counterparts when the canonical
+ *   key is absent or null.
+ * - Strips obsolete legacy alias keys so they are never persisted again.
+ */
+export function normalizeProjectPinConfig(
+  pinConfigInput?: ProjectPinConfig | Record<string, unknown> | null,
+  template?: Pick<ProjectTemplateDefinition, "pinRoles"> | null
+): ProjectPinConfig {
+  if (!pinConfigInput || typeof pinConfigInput !== "object") {
+    return {};
+  }
+
+  const normalized: ProjectPinConfig = {};
+  const allowedRoles = template ? new Set(template.pinRoles.map((r) => r.role)) : null;
+
+  // 1. Copy canonical / non-legacy keys first
+  for (const [key, rawValue] of Object.entries(pinConfigInput)) {
+    if (key in LEGACY_ATTENDLY_PIN_KEY_ALIASES) continue;
+    if (allowedRoles && !allowedRoles.has(key)) continue;
+    if (isValidGpioNumber(rawValue)) {
+      normalized[key] = rawValue;
+    } else if (rawValue === null) {
+      normalized[key] = null;
+    }
+  }
+
+  // 2. Migrate legacy aliases into canonical keys when canonical key is unset or null
+  for (const [legacyKey, canonicalKey] of Object.entries(LEGACY_ATTENDLY_PIN_KEY_ALIASES)) {
+    if (!(legacyKey in pinConfigInput)) continue;
+    if (allowedRoles && !allowedRoles.has(canonicalKey)) continue;
+    const legacyValue = pinConfigInput[legacyKey];
+    const existingCanonical = normalized[canonicalKey];
+    if (typeof existingCanonical === "number") continue;
+    if (isValidGpioNumber(legacyValue)) {
+      normalized[canonicalKey] = legacyValue;
+    } else if (legacyValue === null && !(canonicalKey in normalized)) {
+      normalized[canonicalKey] = null;
+    }
+  }
+
+  return normalized;
+}
 
 interface LocatedHeaderPin {
   hp: BoardHeaderPin;
@@ -420,6 +486,7 @@ export function validateProjectPinAssignments(
   errors: ProjectPinValidationIssue[];
   warnings: ProjectPinValidationIssue[];
 } {
+  const normalizedPinConfig = normalizeProjectPinConfig(pinConfig, template);
   const errors: ProjectPinValidationIssue[] = [];
   const warnings: ProjectPinValidationIssue[] = [];
   const includeDisplay = displayType !== "none";
@@ -433,7 +500,7 @@ export function validateProjectPinAssignments(
 
   const assignedRolesByPin = new Map<number, ProjectPinRoleSpec[]>();
   for (const roleSpec of activeRoles) {
-    const raw = pinConfig[roleSpec.role];
+    const raw = normalizedPinConfig[roleSpec.role];
     if (typeof raw !== "number" || !Number.isInteger(raw)) {
       errors.push({
         role: roleSpec.role,
@@ -449,7 +516,7 @@ export function validateProjectPinAssignments(
   }
 
   for (const roleSpec of activeRoles) {
-    const pin = pinConfig[roleSpec.role];
+    const pin = normalizedPinConfig[roleSpec.role];
     if (typeof pin !== "number" || !Number.isInteger(pin)) continue;
 
     const claimants = assignedRolesByPin.get(pin) ?? [];
@@ -557,11 +624,12 @@ export function buildProjectBoardWiringPlan(
     includeOptionalDisplay: includeDisplay,
   });
 
+  const normalizedInput = normalizeProjectPinConfig(pinConfigInput, template);
   const mergedPins: ProjectPinConfig = { ...defaults };
   if (pinConfigInput) {
     for (const roleSpec of template.pinRoles) {
-      if (roleSpec.role in pinConfigInput && pinConfigInput[roleSpec.role] !== undefined) {
-        mergedPins[roleSpec.role] = pinConfigInput[roleSpec.role] ?? null;
+      if (roleSpec.role in normalizedInput && normalizedInput[roleSpec.role] !== undefined) {
+        mergedPins[roleSpec.role] = normalizedInput[roleSpec.role] ?? null;
       }
     }
   }
