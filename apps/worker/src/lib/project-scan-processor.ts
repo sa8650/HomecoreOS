@@ -809,7 +809,7 @@ export async function processDeviceProjectScan(params: {
       (evalResult.eventType === "check_in" || evalResult.eventType === "late_check_in") &&
       !existingDaily
     ) {
-      const { data: createdRec } = await db
+      const { data: createdRec, error: createError } = await db
         .from("project_attendance_records")
         .insert({
           account_id: accountId,
@@ -828,8 +828,11 @@ export async function processDeviceProjectScan(params: {
         .select("id")
         .single();
       attendanceRecordId = (createdRec as { id?: string } | null)?.id ?? null;
+      if (createError || !attendanceRecordId) {
+        return { status: 503, body: { error: "Attendance could not be saved. Please try again." } };
+      }
     } else if (evalResult.eventType === "check_out" && existingDaily) {
-      await db
+      const { error: updateError } = await db
         .from("project_attendance_records")
         .update({
           status: "checked_out",
@@ -841,6 +844,9 @@ export async function processDeviceProjectScan(params: {
           scan_count: existingDaily.scanCount + 1,
         })
         .eq("id", existingDaily.id);
+      if (updateError) {
+        return { status: 503, body: { error: "Attendance could not be saved. Please try again." } };
+      }
     }
   }
 

@@ -530,6 +530,25 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
       WHERE project_id = '${projectId}';
     `);
 
+    // A database write failure must never be reported to the reader as a successful scan.
+    await dbHarness.pg.exec(`
+      CREATE FUNCTION public.test_reject_attendance_write() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'simulated attendance write failure'; END $$;
+      CREATE TRIGGER test_reject_attendance_write BEFORE INSERT ON public.project_attendance_records
+      FOR EACH ROW EXECUTE FUNCTION public.test_reject_attendance_write();
+    `);
+    try {
+      const failedSave = await req("/api/device/project/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${primaryDeviceToken}` },
+        body: JSON.stringify({ eventId: "scan-write-failure", cardUid: "04:A1:B2:C3", firmwareFamily: "homecoreos-access" }),
+      });
+      expect(failedSave.status).toBe(503);
+      expect((await failedSave.json()) as { accepted?: boolean }).not.toHaveProperty("accepted", true);
+    } finally {
+      await dbHarness.pg.exec(`DROP TRIGGER test_reject_attendance_write ON public.project_attendance_records; DROP FUNCTION public.test_reject_attendance_write();`);
+    }
+
     // 2. Alice checks in!
     const checkInRes = await req("/api/device/project/scan", {
       method: "POST",
