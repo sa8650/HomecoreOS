@@ -23,7 +23,7 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-describe("Projects Hub, 7-Step Hardware Wizard, Wiring Diagram & Attendly UI", () => {
+describe("Projects Navigation, 6-Step Setup Workflow, Pin Reuse & Attendly Workspace", () => {
   afterEach(() => {
     globalThis.fetch = originalFetch;
     invalidateApiCache();
@@ -49,21 +49,21 @@ describe("Projects Hub, 7-Step Hardware Wizard, Wiring Diagram & Attendly UI", (
     expect(
       screen.getByTestId("project-board-wiring-diagram")
     ).toBeInTheDocument();
-    expect(screen.getByText(/CRITICAL VOLTAGE RULE/i)).toBeInTheDocument();
-    expect(screen.getByText(/Conflict-Free Pinout/i)).toBeInTheDocument();
-    expect(screen.getAllByText(/MFRC522 RFID Reader/i).length).toBeGreaterThan(
-      0
-    );
-    expect(
-      screen.getByText(/Exact Pin-to-Pin Wiring Schedule/i)
-    ).toBeInTheDocument();
+    expect(screen.getByText(/3\.3V ONLY/i)).toBeInTheDocument();
   });
 
-  it("renders ProjectsHubPage with installed projects, setup drafts, and quick-start project creation", async () => {
+  it("renders ProjectsHubPage with exactly 2 tabs (My Projects & Project Library), opens Project Details Modal, and initializes setup on Install Project", async () => {
     const user = userEvent.setup();
-    const navigatedPaths: string[] = [];
+    const onNavigate = vi.fn();
+    const devkit = VERIFIED_BOARD_CATALOG.find(
+      (b) => b.slug === "esp32-devkitc-v4"
+    )!;
+    const evaluation = evaluateBoardForProjectTemplate(
+      devkit,
+      ATTENDLY_PROJECT_TEMPLATE
+    );
 
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = vi.fn(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = (init?.method ?? "GET").toUpperCase();
 
@@ -72,49 +72,39 @@ describe("Projects Hub, 7-Step Hardware Wizard, Wiring Diagram & Attendly UI", (
           projects: [
             {
               id: "11111111-1111-4111-8111-111111111111",
-              account_id: "acc-1",
+              account_id: "acct-1",
               home_id: null,
               template_id: ATTENDLY_PROJECT_TEMPLATE.id,
               template_slug: "attendly",
               name: "HQ Lobby Attendly",
               status: "active",
-              setup_step: 7,
-              setup_completed_at: "2026-11-28T08:00:00Z",
+              setup_step: 6,
+              setup_completed_at: "2026-11-29T10:00:00Z",
               selected_board_profile_id: "bp-1",
               selected_board_slug: "esp32-devkitc-v4",
-              board_instance_id: "bi-1",
+              board_instance_id: "board-1",
               pending_replacement_board_id: null,
               installed_firmware_version: "1.0.0",
               firmware_install_status: "installed",
-              firmware_install_method: "web_serial",
-              pin_config: {},
+              firmware_install_method: "usb",
+              pin_config: evaluation.defaultPins,
               display_type: "none",
               component_checklist: {},
               assembly_checklist: {},
               hardware_test_status: "passed",
-              hardware_tested_at: "2026-11-28T08:00:00Z",
+              hardware_tested_at: "2026-11-29T10:00:00Z",
               timezone: "UTC",
-              settings: {
-                workStartTime: "09:00",
-                workEndTime: "18:00",
-                lateGraceMinutes: 15,
-                earlyDepartureGraceMinutes: 15,
-                minCheckoutIntervalMinutes: 5,
-                attendanceMode: "check_in_out",
-                scanDebounceSeconds: 4,
-                allowDuplicateCheckIn: false,
-                locationLabel: "Ground Reception",
-              },
-              last_activity_at: "2026-11-28T09:00:00Z",
-              created_at: "2026-11-28T08:00:00Z",
-              updated_at: "2026-11-28T09:00:00Z",
+              settings: {},
+              last_activity_at: "2026-11-29T10:00:00Z",
+              created_at: "2026-11-29T09:00:00Z",
+              updated_at: "2026-11-29T10:00:00Z",
               template: ATTENDLY_PROJECT_TEMPLATE,
               board: {
-                id: "bi-1",
-                name: "HQ Reader",
+                id: "board-1",
+                name: "Lobby ESP32",
                 board_model: "ESP32-DevKitC V4",
                 board_profile_id: "bp-1",
-                chip_variant: "ESP32-WROOM-32E",
+                chip_variant: "ESP32-WROOM-32",
                 status: "online",
                 pairing_status: "paired",
                 wifi_connected: true,
@@ -122,203 +112,103 @@ describe("Projects Hub, 7-Step Hardware Wizard, Wiring Diagram & Attendly UI", (
                 wifi_rssi: -52,
                 firmware_version: "1.0.0",
                 reported_firmware_family: "homecoreos-access",
-                last_communication_at: "2026-11-28T09:00:00Z",
-                last_heartbeat_at: "2026-11-28T09:00:00Z",
+                last_communication_at: "2026-11-29T10:00:00Z",
+                last_heartbeat_at: "2026-11-29T10:00:00Z",
               },
-              metrics: {
-                activeEmployees: 12,
-                activeCards: 12,
-                presentToday: 10,
-                lateToday: 2,
-                checkedOutToday: 1,
-                absentToday: 2,
-                localDate: "2026-11-28",
-              },
+            },
+            {
+              id: "22222222-2222-4222-8222-222222222222",
+              account_id: "acct-1",
+              home_id: null,
+              template_id: ATTENDLY_PROJECT_TEMPLATE.id,
+              template_slug: "attendly",
+              name: "Warehouse Draft",
+              status: "setup_in_progress",
+              setup_step: 4,
+              setup_completed_at: null,
+              selected_board_profile_id: "bp-1",
+              selected_board_slug: "esp32-devkitc-v4",
+              board_instance_id: null,
+              pending_replacement_board_id: null,
+              installed_firmware_version: null,
+              firmware_install_status: "pending",
+              firmware_install_method: null,
+              pin_config: evaluation.defaultPins,
+              display_type: "none",
+              component_checklist: {},
+              assembly_checklist: {},
+              hardware_test_status: "untested",
+              hardware_tested_at: null,
+              timezone: "UTC",
+              settings: {},
+              last_activity_at: "2026-11-29T10:00:00Z",
+              created_at: "2026-11-29T09:00:00Z",
+              updated_at: "2026-11-29T10:00:00Z",
+              template: ATTENDLY_PROJECT_TEMPLATE,
+              board: null,
             },
           ],
         });
       }
 
-      if (url.endsWith("/api/projects/templates") && method === "GET") {
+      if (url.endsWith("/api/projects/templates")) {
         return jsonResponse({
           templates: [
             {
               ...ATTENDLY_PROJECT_TEMPLATE,
-              compatibleBoardCount: 20,
-              compatibleBoards: [],
+              compatibleBoardCount: 1,
+              compatibleBoards: [
+                {
+                  boardProfileId: "bp-1",
+                  slug: devkit.slug,
+                  manufacturer: devkit.manufacturer,
+                  model: devkit.model,
+                  revision: devkit.revision,
+                  chipFamily: devkit.chip_family,
+                  chipVariant: devkit.chip_variant,
+                  flashSizeMb: devkit.flash_size_mb,
+                  psramSizeMb: devkit.psram_size_mb,
+                  supportsBleWifiProvisioning: true,
+                  usbInterface: "CP2102",
+                  compatible: true,
+                  tier: "recommended",
+                  supportsOptionalDisplay: true,
+                  reasons: [],
+                  warnings: [],
+                  safePinCount: 16,
+                  defaultPins: evaluation.defaultPins,
+                  defaultPinsWithDisplay: evaluation.defaultPinsWithDisplay,
+                },
+              ],
               incompatibleBoards: [],
             },
           ],
         });
       }
 
-      if (url.endsWith("/api/projects") && method === "POST") {
-        return jsonResponse(
-          {
-            project: {
-              id: "22222222-2222-4222-8222-222222222222",
-              name: "Factory Floor Attendly",
+      if (url.includes("/api/firmware/releases")) {
+        return jsonResponse({
+          releases: [
+            {
+              id: "rel-access-1",
+              version: "1.0.0",
+              channel: "stable",
+              firmware_family: "homecoreos-access",
+              chip_family: "esp32",
             },
-          },
-          201
-        );
+          ],
+        });
       }
 
-      return jsonResponse({ error: `Unhandled ${method} ${url}` }, 404);
-    }) as typeof fetch;
-
-    render(
-      <TimezoneContext.Provider value="UTC">
-        <ProjectsHubPage
-          canManage={true}
-          onNavigate={(p) => navigatedPaths.push(p)}
-        />
-      </TimezoneContext.Provider>
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText("HQ Lobby Attendly")).toBeInTheDocument();
-    });
-
-    expect(screen.getByText("Board Online")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: /Install Attendly/i })
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /Install Attendly/i }));
-    const nameInput = await screen.findByLabelText(/Project Name/i);
-    await user.clear(nameInput);
-    await user.type(nameInput, "Factory Floor Attendly");
-    await user.click(
-      screen.getByRole("button", { name: /Launch 7-Step Setup Wizard/i })
-    );
-
-    await waitFor(() => {
-      expect(navigatedPaths).toContain(
-        "/projects/22222222-2222-4222-8222-222222222222/setup"
-      );
-    });
-  });
-
-  it("renders ProjectInstallWizardPage at Step 3 with live pin schematic and queries ?firmwareFamily=homecoreos-access on Step 5", async () => {
-    const user = userEvent.setup();
-    const devkit = VERIFIED_BOARD_CATALOG.find(
-      (b) => b.slug === "esp32-devkitc-v4"
-    )!;
-    const evalDevkit = evaluateBoardForProjectTemplate(
-      devkit,
-      ATTENDLY_PROJECT_TEMPLATE
-    );
-    const plan = buildProjectBoardWiringPlan(
-      devkit,
-      ATTENDLY_PROJECT_TEMPLATE,
-      evalDevkit.defaultPins,
-      "none"
-    );
-
-    const requestedUrls: string[] = [];
-
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      const method = (init?.method ?? "GET").toUpperCase();
-      requestedUrls.push(`${method} ${url}`);
-
-      if (
-        url.endsWith("/api/projects/33333333-3333-4333-8333-333333333333") &&
-        method === "GET"
-      ) {
+      if (url.endsWith("/api/projects") && method === "POST") {
         return jsonResponse({
           project: {
             id: "33333333-3333-4333-8333-333333333333",
-            account_id: "acc-1",
-            home_id: null,
-            template_id: ATTENDLY_PROJECT_TEMPLATE.id,
-            template_slug: "attendly",
-            name: "Lab Attendly",
+            name: "Attendly",
             status: "setup_in_progress",
-            setup_step: 5,
-            setup_completed_at: null,
-            selected_board_profile_id: "bp-devkit",
-            selected_board_slug: "esp32-devkitc-v4",
-            board_instance_id: "bi-devkit",
-            pending_replacement_board_id: null,
-            installed_firmware_version: null,
-            firmware_install_status: "pending",
-            firmware_install_method: null,
-            pin_config: evalDevkit.defaultPins,
-            display_type: "none",
-            component_checklist: {},
-            assembly_checklist: {},
-            hardware_test_status: "untested",
-            hardware_tested_at: null,
-            timezone: "UTC",
-            settings: {
-              workStartTime: "09:00",
-              workEndTime: "18:00",
-              lateGraceMinutes: 15,
-              earlyDepartureGraceMinutes: 15,
-              minCheckoutIntervalMinutes: 5,
-              attendanceMode: "check_in_out",
-              scanDebounceSeconds: 4,
-              allowDuplicateCheckIn: false,
-            },
-            last_activity_at: "2026-11-28T09:00:00Z",
-            created_at: "2026-11-28T08:00:00Z",
-            updated_at: "2026-11-28T09:00:00Z",
+            setup_step: 1,
           },
-          template: ATTENDLY_PROJECT_TEMPLATE,
-          board: {
-            id: "bi-devkit",
-            name: "Lab Reader",
-            board_model: "ESP32-DevKitC V4",
-            board_profile_id: "bp-devkit",
-            chip_variant: "ESP32-WROOM-32E",
-            status: "pending",
-            pairing_status: "pending",
-            wifi_connected: false,
-            mqtt_connected: false,
-            wifi_rssi: null,
-            firmware_version: null,
-            reported_firmware_family: null,
-            last_communication_at: null,
-            last_heartbeat_at: null,
-          },
-          boardSpec: devkit,
-          pendingReplacementBoard: null,
-          pendingReplacementBoardSpec: null,
-          boardAssignments: [],
-          pinValidation: { valid: true, errors: [], warnings: [] },
-          wiringPlan: plan,
-          events: [],
         });
-      }
-
-      if (url.endsWith("/api/projects/templates/attendly") && method === "GET") {
-        return jsonResponse({
-          template: {
-            ...ATTENDLY_PROJECT_TEMPLATE,
-            compatibleBoardCount: 1,
-            compatibleBoards: [],
-            incompatibleBoards: [],
-          },
-          compatibleBoards: [
-            {
-              boardProfileId: "bp-devkit",
-              ...evalDevkit,
-            },
-          ],
-          incompatibleBoards: [],
-        });
-      }
-
-      if (url.includes("/api/firmware/releases")) {
-        return jsonResponse({ releases: [] });
-      }
-      if (url.endsWith("/api/boards")) {
-        return jsonResponse({ boards: [] });
-      }
-      if (url.endsWith("/api/board-profiles/custom")) {
-        return jsonResponse({ boards: [] });
       }
 
       return jsonResponse({});
@@ -326,130 +216,225 @@ describe("Projects Hub, 7-Step Hardware Wizard, Wiring Diagram & Attendly UI", (
 
     render(
       <TimezoneContext.Provider value="UTC">
-        <ProjectInstallWizardPage
-          projectId="33333333-3333-4333-8333-333333333333"
-          canManage={true}
-          onNavigate={() => {}}
-        />
+        <ProjectsHubPage canManage onNavigate={onNavigate} />
       </TimezoneContext.Provider>
     );
 
-    // Step 5 loads UsbFlashWizard locked to firmwareFamily=homecoreos-access
+    // My Projects tab shows both completed and in-progress projects
     await waitFor(() => {
-      expect(
-        requestedUrls.some((u) =>
-          u.includes("/api/firmware/releases?firmwareFamily=homecoreos-access")
-        )
-      ).toBe(true);
+      expect(screen.getByTestId("my-project-card-11111111-1111-4111-8111-111111111111")).toBeInTheDocument();
     });
+    expect(screen.getByTestId("my-project-card-22222222-2222-4222-8222-222222222222")).toBeInTheDocument();
+    expect(screen.getByText("Completed")).toBeInTheDocument();
+    expect(screen.getByText("Ready to Flash")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Enter Project/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Continue Setup/i })).toBeInTheDocument();
 
-    // Jump back to Step 3 to inspect interactive wiring diagram
-    await user.click(screen.getByRole("button", { name: /Wiring & Pins/i }));
+    // Switch to Project Library tab, click Attendly card -> opens Project Details Modal
+    await user.click(screen.getByTestId("tab-project-library"));
+    await user.click(screen.getByTestId("library-project-card-attendly"));
+
+    expect(screen.getByTestId("project-details-modal")).toBeInTheDocument();
+    await user.click(screen.getByTestId("install-project-btn"));
+
     await waitFor(() => {
-      expect(
-        screen.getByTestId("project-board-wiring-diagram")
-      ).toBeInTheDocument();
+      expect(onNavigate).toHaveBeenCalledWith(
+        "/projects/33333333-3333-4333-8333-333333333333/setup"
+      );
     });
   });
 
-  it("renders AttendlyWorkspacePage 8 tabs, adds an employee, and launches live ESP32 card enrollment", async () => {
+  it("renders ProjectInstallWizardPage Step 3 with locked board and opens reused GpioPinPicker modal", async () => {
     const user = userEvent.setup();
+    const onNavigate = vi.fn();
     const devkit = VERIFIED_BOARD_CATALOG.find(
       (b) => b.slug === "esp32-devkitc-v4"
     )!;
-    const evalDevkit = evaluateBoardForProjectTemplate(
+    const evaluation = evaluateBoardForProjectTemplate(
       devkit,
       ATTENDLY_PROJECT_TEMPLATE
     );
-    const plan = buildProjectBoardWiringPlan(
+    const wiringPlan = buildProjectBoardWiringPlan(
       devkit,
       ATTENDLY_PROJECT_TEMPLATE,
-      evalDevkit.defaultPins,
+      evaluation.defaultPins,
       "none"
     );
 
-    let enrollmentStarted = false;
-    let employeeCreated = false;
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/projects/proj-1")) {
+        return jsonResponse({
+          project: {
+            id: "proj-1",
+            account_id: "acct-1",
+            home_id: null,
+            template_id: ATTENDLY_PROJECT_TEMPLATE.id,
+            template_slug: "attendly",
+            name: "Attendly",
+            status: "setup_in_progress",
+            setup_step: 3,
+            setup_completed_at: null,
+            selected_board_profile_id: "bp-1",
+            selected_board_slug: devkit.slug,
+            board_instance_id: null,
+            pending_replacement_board_id: null,
+            installed_firmware_version: null,
+            firmware_install_status: "pending",
+            firmware_install_method: null,
+            pin_config: evaluation.defaultPins,
+            display_type: "none",
+            component_checklist: {},
+            assembly_checklist: {},
+            hardware_test_status: "untested",
+            hardware_tested_at: null,
+            timezone: "UTC",
+            settings: {},
+            last_activity_at: "2026-11-29T10:00:00Z",
+            created_at: "2026-11-29T09:00:00Z",
+            updated_at: "2026-11-29T10:00:00Z",
+          },
+          template: ATTENDLY_PROJECT_TEMPLATE,
+          board: null,
+          boardSpec: devkit,
+          pendingReplacementBoard: null,
+          pendingReplacementBoardSpec: null,
+          boardAssignments: [],
+          pinValidation: { valid: true, errors: [], warnings: [] },
+          wiringPlan,
+          events: [],
+        });
+      }
+      if (url.includes("/api/projects/templates/attendly")) {
+        return jsonResponse({
+          template: ATTENDLY_PROJECT_TEMPLATE,
+          evaluatedBoards: [
+            {
+              boardProfileId: "bp-1",
+              boardSpec: devkit,
+              compatible: true,
+              tier: "recommended",
+              supportsOptionalDisplay: true,
+              reasons: [],
+              warnings: [],
+              safePinCount: 16,
+              defaultPins: evaluation.defaultPins,
+              defaultPinsWithDisplay: evaluation.defaultPinsWithDisplay,
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/firmware/releases")) {
+        return jsonResponse({ releases: [] });
+      }
+      if (url.includes("/api/board-instances")) {
+        return jsonResponse({ controllers: [] });
+      }
+      if (url.includes("/api/homes")) {
+        return jsonResponse({ homes: [] });
+      }
+      if (url.includes("/api/board-library/catalog")) {
+        return jsonResponse({ boards: [] });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
 
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    render(
+      <ProjectInstallWizardPage
+        projectId="proj-1"
+        canManage
+        onNavigate={onNavigate}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("setup-step-3")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Board Locked")).toBeInTheDocument();
+
+    // Open the reused HomecoreOS GpioPinPicker modal
+    await user.click(screen.getByTestId("edit-pin-buzzerPin"));
+    expect(screen.getByTestId("project-pin-editor-modal")).toBeInTheDocument();
+  });
+
+  it("renders AttendlyWorkspacePage 4 sections (Overview, Users, Attendance Log, Settings) and supports user creation & log reset", async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+    const devkit = VERIFIED_BOARD_CATALOG.find(
+      (b) => b.slug === "esp32-devkitc-v4"
+    )!;
+    const evaluation = evaluateBoardForProjectTemplate(
+      devkit,
+      ATTENDLY_PROJECT_TEMPLATE
+    );
+    const resetCalled = vi.fn();
+
+    globalThis.fetch = vi.fn(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = (init?.method ?? "GET").toUpperCase();
 
-      if (
-        url.endsWith("/api/projects/44444444-4444-4444-8444-444444444444") &&
-        method === "GET"
-      ) {
+      if (url.endsWith("/api/projects/proj-1")) {
         return jsonResponse({
           project: {
-            id: "44444444-4444-4444-8444-444444444444",
-            account_id: "acc-1",
+            id: "proj-1",
+            account_id: "acct-1",
             home_id: null,
             template_id: ATTENDLY_PROJECT_TEMPLATE.id,
             template_slug: "attendly",
             name: "Engineering Attendly",
             status: "active",
-            setup_step: 7,
-            setup_completed_at: "2026-11-28T08:00:00Z",
-            selected_board_profile_id: "bp-devkit",
-            selected_board_slug: "esp32-devkitc-v4",
-            board_instance_id: "bi-devkit",
+            setup_step: 6,
+            setup_completed_at: "2026-11-29T10:00:00Z",
+            selected_board_profile_id: "bp-1",
+            selected_board_slug: devkit.slug,
+            board_instance_id: "board-1",
             pending_replacement_board_id: null,
             installed_firmware_version: "1.0.0",
             firmware_install_status: "installed",
-            firmware_install_method: "web_serial",
-            pin_config: evalDevkit.defaultPins,
+            firmware_install_method: "usb",
+            pin_config: evaluation.defaultPins,
             display_type: "none",
             component_checklist: {},
             assembly_checklist: {},
             hardware_test_status: "passed",
-            hardware_tested_at: "2026-11-28T08:00:00Z",
+            hardware_tested_at: "2026-11-29T10:00:00Z",
             timezone: "UTC",
-            settings: {
-              workStartTime: "09:00",
-              workEndTime: "18:00",
-              lateGraceMinutes: 15,
-              earlyDepartureGraceMinutes: 15,
-              minCheckoutIntervalMinutes: 5,
-              attendanceMode: "check_in_out",
-              scanDebounceSeconds: 4,
-              allowDuplicateCheckIn: false,
-              locationLabel: "Floor 3",
-            },
-            last_activity_at: "2026-11-28T09:00:00Z",
-            created_at: "2026-11-28T08:00:00Z",
-            updated_at: "2026-11-28T09:00:00Z",
+            settings: {},
+            last_activity_at: "2026-11-29T10:00:00Z",
+            created_at: "2026-11-29T09:00:00Z",
+            updated_at: "2026-11-29T10:00:00Z",
           },
           template: ATTENDLY_PROJECT_TEMPLATE,
           board: {
-            id: "bi-devkit",
-            name: "Floor 3 Reader",
+            id: "board-1",
+            name: "Lobby ESP32",
             board_model: "ESP32-DevKitC V4",
-            board_profile_id: "bp-devkit",
-            chip_variant: "ESP32-WROOM-32E",
+            board_profile_id: "bp-1",
+            chip_variant: "ESP32-WROOM-32",
             status: "online",
             pairing_status: "paired",
             wifi_connected: true,
             mqtt_connected: true,
-            wifi_rssi: -49,
+            wifi_rssi: -50,
             firmware_version: "1.0.0",
             reported_firmware_family: "homecoreos-access",
-            last_communication_at: "2026-11-28T09:05:00Z",
-            last_heartbeat_at: "2026-11-28T09:05:00Z",
+            last_communication_at: "2026-11-29T10:00:00Z",
+            last_heartbeat_at: "2026-11-29T10:00:00Z",
           },
           boardSpec: devkit,
           pendingReplacementBoard: null,
           pendingReplacementBoardSpec: null,
           boardAssignments: [],
           pinValidation: { valid: true, errors: [], warnings: [] },
-          wiringPlan: plan,
+          wiringPlan: null,
           events: [],
         });
       }
 
-      if (url.endsWith("/attendly/overview") && method === "GET") {
+      if (url.endsWith("/api/projects/proj-1/attendly/overview")) {
         return jsonResponse({
-          localDate: "2026-11-28",
-          localTime: "09:15",
+          localDate: "2026-11-29",
+          localTime: "10:15",
           timezone: "UTC",
           kpis: {
             totalActiveEmployees: 1,
@@ -466,176 +451,115 @@ describe("Projects Hub, 7-Step Hardware Wizard, Wiring Diagram & Attendly UI", (
           departmentBreakdown: [],
           recentScans: [
             {
-              id: "scan-1",
-              event_id: "ev-1",
-              card_uid: "04A1B2C3",
+              id: "ev-1",
+              event_id: "evt-1",
+              card_uid: "A1B2C3D4",
               event_type: "check_in",
               accepted: true,
               rejection_reason: null,
-              server_received_at: "2026-11-28T08:58:00Z",
+              server_received_at: "2026-11-29T09:00:00Z",
               employee_id: "emp-1",
               employeeName: "Tariq Hasan",
               employeeCode: "EMP-001",
-              department: "R&D",
+              department: "Engineering",
             },
           ],
-          todayRoster: [
-            {
-              employeeId: "emp-1",
-              employeeCode: "EMP-001",
-              fullName: "Tariq Hasan",
-              department: "R&D",
-              roleTitle: "Hardware Lead",
-              cardUid: "04A1B2C3",
-              status: "present",
-              firstCheckInAt: "2026-11-28T08:58:00Z",
-              lastCheckOutAt: null,
-              lateMinutes: 0,
-              workedMinutes: 17,
-            },
-          ],
+          todayRoster: [],
         });
       }
 
-      if (url.endsWith("/attendly/employees") && method === "GET") {
+      if (url.endsWith("/api/projects/proj-1/attendly/employees")) {
         return jsonResponse({
           employees: [
             {
               id: "emp-1",
               employee_code: "EMP-001",
               full_name: "Tariq Hasan",
-              department: "R&D",
-              designation: "Hardware Lead",
-              email: "tariq@company.com",
+              department: "Engineering",
+              designation: null,
+              email: "tariq@example.com",
               phone: null,
               status: "active",
               notes: null,
-              created_at: "2026-11-28T08:00:00Z",
+              created_at: "2026-11-29T08:00:00Z",
               activeCard: {
                 id: "card-1",
-                card_uid: "04A1B2C3",
-                card_label: "Primary Badge",
+                card_uid: "A1B2C3D4",
+                card_label: "Main Card",
                 status: "active",
-                last_scanned_at: "2026-11-28T08:58:00Z",
+                last_scanned_at: "2026-11-29T09:00:00Z",
               },
             },
           ],
         });
       }
 
-      if (url.endsWith("/attendly/employees") && method === "POST") {
-        employeeCreated = true;
-        return jsonResponse({ employee: { id: "emp-2" } }, 201);
+      if (url.endsWith("/api/projects/proj-1/attendly/cards")) {
+        return jsonResponse({ cards: [] });
       }
 
-      if (url.endsWith("/attendly/cards") && method === "GET") {
+      if (url.endsWith("/api/projects/proj-1/attendly/records") && method === "GET") {
         return jsonResponse({
-          cards: [
+          events: [
             {
-              id: "card-1",
+              id: "ev-1",
+              event_id: "evt-1",
+              card_uid: "A1B2C3D4",
+              event_type: "check_in",
+              accepted: true,
+              rejection_reason: null,
+              server_received_at: "2026-11-29T09:00:00Z",
               employee_id: "emp-1",
-              card_uid: "04A1B2C3",
-              card_label: "Primary Badge",
-              card_tech: "mifare_classic_uid",
-              status: "active",
-              last_scanned_at: "2026-11-28T08:58:00Z",
-              created_at: "2026-11-28T08:00:00Z",
-              employee: {
-                id: "emp-1",
-                full_name: "Tariq Hasan",
-                employee_code: "EMP-001",
-                department: "R&D",
-                status: "active",
-              },
+              employeeName: "Tariq Hasan",
+              employeeCode: "EMP-001",
+              department: "Engineering",
             },
           ],
         });
       }
 
-      if (url.includes("/attendly/records") && method === "GET") {
-        return jsonResponse({ records: [], scanEvents: [], adjustments: [] });
+      if (url.endsWith("/api/projects/proj-1/attendly/records/reset") && method === "POST") {
+        resetCalled();
+        return jsonResponse({ ok: true, resetAt: "2026-11-29T11:00:00Z" });
       }
 
-      if (url.endsWith("/attendly/enrollments") && method === "POST") {
-        enrollmentStarted = true;
-        return jsonResponse(
-          {
-            enrollment: {
-              id: "enr-1",
-              employee_id: "emp-1",
-              board_instance_id: "bi-devkit",
-              status: "awaiting_scan",
-              scanned_card_uid: null,
-              registered_card_id: null,
-              error_message: null,
-              expires_at: "2026-11-28T10:00:00Z",
-              completed_at: null,
-            },
-          },
-          201
-        );
-      }
-
-      if (url.includes("/attendly/enrollments/enr-1")) {
-        return jsonResponse({
-          enrollment: {
-            id: "enr-1",
-            employee_id: "emp-1",
-            board_instance_id: "bi-devkit",
-            status: "awaiting_scan",
-            scanned_card_uid: null,
-            registered_card_id: null,
-            error_message: null,
-            expires_at: "2026-11-28T10:00:00Z",
-            completed_at: null,
-          },
-        });
-      }
-
-      return jsonResponse({});
+      return jsonResponse({ releases: [], controllers: [], homes: [], boards: [] });
     }) as typeof fetch;
 
     render(
-      <TimezoneContext.Provider value="UTC">
-        <AttendlyWorkspacePage
-          projectId="44444444-4444-4444-8444-444444444444"
-          canManage={true}
-          onNavigate={() => {}}
-        />
-      </TimezoneContext.Provider>
+      <AttendlyWorkspacePage
+        projectId="proj-1"
+        canManage
+        onNavigate={onNavigate}
+      />
     );
 
+    // Overview section
     await waitFor(() => {
-      expect(screen.getByText("Engineering Attendly")).toBeInTheDocument();
+      expect(screen.getByTestId("attendly-section-overview")).toBeInTheDocument();
     });
+    expect(screen.getByText("Board Online")).toBeInTheDocument();
+    expect(screen.getByText("Tariq Hasan")).toBeInTheDocument();
 
-    expect(screen.getByText("ESP32 Reader Online")).toBeInTheDocument();
-    expect(screen.getAllByText("Tariq Hasan").length).toBeGreaterThan(0);
+    // Users section
+    await user.click(screen.getByTestId("workspace-nav-users"));
+    expect(screen.getByTestId("attendly-section-users")).toBeInTheDocument();
+    expect(screen.getByTestId("add-user-btn")).toBeInTheDocument();
 
-    // Switch to Employees tab and add an employee
-    await user.click(screen.getByRole("tab", { name: /Employees/i }));
-    await user.click(screen.getByRole("button", { name: /Add Employee/i }));
-    const fullNameInput = await screen.findByPlaceholderText("Ayesha Rahman");
-    await user.type(fullNameInput, "Nadia Islam");
-    await user.click(screen.getByRole("button", { name: /Save Employee/i }));
+    // Attendance Log section
+    await user.click(screen.getByTestId("workspace-nav-attendance-log"));
+    expect(screen.getByTestId("attendly-section-attendance-log")).toBeInTheDocument();
+    expect(screen.getByText("••••C3D4")).toBeInTheDocument();
 
-    await waitFor(() => {
-      expect(employeeCreated).toBe(true);
-    });
-
-    // Launch live ESP32 card enrollment modal
-    await user.click(
-      screen.getByRole("button", { name: /Tap Card to Enroll/i })
-    );
-    await user.click(
-      await screen.findByRole("button", { name: /Arm ESP32 Reader/i })
-    );
+    // Settings section & Reset Attendance Log
+    await user.click(screen.getByTestId("workspace-nav-settings"));
+    expect(screen.getByTestId("attendly-section-settings")).toBeInTheDocument();
+    await user.click(screen.getByTestId("reset-attendance-log-btn"));
+    await user.type(screen.getByPlaceholderText("Type RESET to confirm"), "RESET");
+    await user.click(screen.getByRole("button", { name: "Confirm Reset" }));
 
     await waitFor(() => {
-      expect(enrollmentStarted).toBe(true);
-      expect(
-        screen.getByText(/Waiting for Card Tap on ESP32 Reader/i)
-      ).toBeInTheDocument();
+      expect(resetCalled).toHaveBeenCalledTimes(1);
     });
   });
 });

@@ -119,6 +119,10 @@ export const UsbFlashWizard = forwardRef<
     initialBoardSlug?: string;
     /** Dedicated firmware family filter (`homecoreos` default, `homecoreos-access` for Projects). */
     firmwareFamily?: "homecoreos" | "homecoreos-access";
+    /** Optional initial chip erase toggle value (e.g. from project firmware step). */
+    initialEraseAll?: boolean;
+    /** Lock the board selector when the board is already fixed by a project setup flow. */
+    lockBoardSelection?: boolean;
     /** Optional dedicated board instance ID to link USB flash history to. */
     boardInstanceId?: string;
     /** Optional project to mark firmware-installed on success (Access flows). */
@@ -141,6 +145,8 @@ export const UsbFlashWizard = forwardRef<
     initialReleaseId,
     initialBoardSlug,
     firmwareFamily = "homecoreos",
+    initialEraseAll = false,
+    lockBoardSelection = false,
     boardInstanceId,
     projectId,
     onFlashCompleted,
@@ -155,7 +161,7 @@ export const UsbFlashWizard = forwardRef<
   const [usbStep, setUsbStep] = useState(1);
   const [usbReleaseId, setUsbReleaseId] = useState(initialReleaseId ?? "");
   const [usbBoardSlug, setUsbBoardSlug] = useState(initialBoardSlug ?? "");
-  const [eraseAll, setEraseAll] = useState(false);
+  const [eraseAll, setEraseAll] = useState(initialEraseAll);
 
   const {
     flashing,
@@ -489,7 +495,7 @@ export const UsbFlashWizard = forwardRef<
           <Select
             value={usbBoardSlug || "__none__"}
             onValueChange={(v) => setUsbBoardSlug(v === "__none__" ? "" : v)}
-            disabled={usbBoards.length === 0 || flashing}
+            disabled={usbBoards.length === 0 || flashing || lockBoardSelection}
           >
             <SelectTrigger id="usb-board" size="lg" className="flow-trigger">
               <SelectValue placeholder="Select a board from your Board Library" />

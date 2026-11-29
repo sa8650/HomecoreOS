@@ -1,42 +1,39 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   RiAddLine,
+  RiAlertLine,
   RiArrowLeftLine,
-  RiBuilding2Line,
-  RiCalendarCheckLine,
+  RiCheckLine,
   RiCpuLine,
   RiDeleteBinLine,
-  RiDownload2Line,
   RiEditLine,
-  RiFileListLine,
+  RiEyeLine,
+  RiEyeOffLine,
+  RiFileList3Line,
   RiHardDrive2Line,
   RiLoader4Line,
-  RiPlayCircleLine,
-  RiPrinterLine,
   RiRefreshLine,
   RiRfidLine,
   RiSettings3Line,
   RiShieldCheckLine,
-  RiSwapBoxLine,
-  RiTimeLine,
   RiToolsLine,
-  RiUserAddLine,
-  RiUserLine,
+  RiUsbLine,
+  RiUser3Line,
+  RiWifiLine,
 } from "@remixicon/react";
 import {
   buildProjectBoardWiringPlan,
-  type AttendlyCardStatus,
-  type AttendlyCardTech,
-  type AttendlyDailyStatus,
-  type AttendlyDisplayType,
+  validateProjectPinAssignments,
   type ProjectPinConfig,
 } from "@homecoreos/shared";
 import { toast } from "sonner";
 import { apiFetch, invalidateApiCache } from "@/lib/api";
 import { useLiveSync } from "@/lib/realtime/RealtimeProvider";
+import { ControllerSetupModal } from "@/components/controllers/ControllerSetupModal";
 import { StatusAlert } from "@/components/shared/AppUi";
 import { Badge } from "@/components/reui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Dialog,
   DialogContent,
@@ -45,84 +42,33 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import type { FirmwareReleaseItem } from "@/features/types";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { cn } from "cn";
+import type { BoardProfileItem, ControllerItem, FirmwareReleaseItem, HomeItem } from "@/features/types";
 import { ProjectBoardWiringDiagram } from "./ProjectBoardWiringDiagram";
+import {
+  ATTENDLY_PIN_FIELDS,
+  ProjectPinEditorModal,
+  type ProjectPinFieldKey,
+  type ProjectPinFieldMeta,
+} from "./ProjectPinEditorModal";
 import { ReplaceBoardDialog } from "./ReplaceBoardDialog";
 import type {
-  AttendlyAttendanceRecordRow,
   AttendlyCardRow,
   AttendlyEmployeeRow,
-  AttendlyEnrollmentSession,
   AttendlyOverviewResponse,
   AttendlyScanEventRow,
   ProjectDetailResponse,
 } from "./types";
-
-export type AttendlyTabKey =
-  | "overview"
-  | "employees"
-  | "cards"
-  | "records"
-  | "schedules"
-  | "reports"
-  | "hardware"
-  | "settings";
-
-const WORKSPACE_TABS: Array<{
-  key: AttendlyTabKey;
-  label: string;
-  icon: typeof RiRfidLine;
-}> = [
-  { key: "overview", label: "Overview", icon: RiRfidLine },
-  { key: "employees", label: "Employees", icon: RiUserLine },
-  { key: "cards", label: "RFID Cards", icon: RiShieldCheckLine },
-  { key: "records", label: "Attendance Records", icon: RiCalendarCheckLine },
-  { key: "schedules", label: "Schedules & Policy", icon: RiTimeLine },
-  { key: "reports", label: "Reports & Export", icon: RiFileListLine },
-  { key: "hardware", label: "Board & Hardware", icon: RiCpuLine },
-  { key: "settings", label: "Project Settings", icon: RiSettings3Line },
-];
-
-const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
-
-function formatMinutesAsHours(mins: number): string {
-  if (!mins || mins <= 0) return "0h 0m";
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return `${h}h ${m}m`;
-}
-
-function formatShortTime(iso: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-function statusBadgeVariant(
-  status: AttendlyDailyStatus
-): "success" | "warning" | "info" | "outline" {
-  if (status === "present") return "success";
-  if (status === "late") return "warning";
-  if (status === "checked_out") return "info";
-  return "outline";
-}
-
-function scanBadgeVariant(
-  eventType: string
-): "success" | "warning" | "info" | "destructive" | "outline" {
-  if (eventType === "check_in" || eventType === "enrolled") return "success";
-  if (eventType === "late_check_in" || eventType === "duplicate_debounced") {
-    return "warning";
-  }
-  if (eventType === "check_out") return "info";
-  if (eventType.startsWith("rejected_")) {
-    return "destructive";
-  }
-  return "outline";
-}
 
 export interface AttendlyWorkspacePageProps {
   projectId: string;
@@ -130,256 +76,141 @@ export interface AttendlyWorkspacePageProps {
   onNavigate: (path: string) => void;
 }
 
+type WorkspaceSection = "overview" | "users" | "attendance-log" | "settings";
+
+function maskCardUid(uid: string | null | undefined, revealed: boolean): string {
+  if (!uid) return "—";
+  if (revealed || uid.length <= 4) return uid;
+  return `••••${uid.slice(-4)}`;
+}
+
+function formatServerTimestamp(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString();
+}
+
 export function AttendlyWorkspacePage({
   projectId,
   canManage,
   onNavigate,
 }: AttendlyWorkspacePageProps) {
-  const [activeTab, setActiveTab] = useState<AttendlyTabKey>("overview");
+  const [section, setSection] = useState<WorkspaceSection>("overview");
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
   const [overview, setOverview] = useState<AttendlyOverviewResponse | null>(null);
   const [employees, setEmployees] = useState<AttendlyEmployeeRow[]>([]);
   const [cards, setCards] = useState<AttendlyCardRow[]>([]);
-  const [records, setRecords] = useState<AttendlyAttendanceRecordRow[]>([]);
-  const [rawScans, setRawScans] = useState<AttendlyScanEventRow[]>([]);
+  const [scanEvents, setScanEvents] = useState<AttendlyScanEventRow[]>([]);
   const [accessReleases, setAccessReleases] = useState<FirmwareReleaseItem[]>([]);
+  const [controllers, setControllers] = useState<ControllerItem[]>([]);
+  const [homes, setHomes] = useState<HomeItem[]>([]);
+  const [catalogBoards, setCatalogBoards] = useState<BoardProfileItem[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // Filters for Attendance Records & Reports
-  const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
-  const monthStartIso = useMemo(
-    () => `${new Date().toISOString().slice(0, 7)}-01`,
-    []
-  );
-  const [dateFrom, setDateFrom] = useState(todayIso);
-  const [dateTo, setDateTo] = useState(todayIso);
-  const [filterStatus, setFilterStatus] = useState<string>("");
-  const [filterEmployeeId, setFilterEmployeeId] = useState<string>("");
-  const [filterDepartment, setFilterDepartment] = useState<string>("");
-  const [showRawScans, setShowRawScans] = useState(false);
+  // Users section state
+  const [userSearch, setUserSearch] = useState("");
+  const [userDialogOpen, setUserDialogOpen] = useState(false);
+  const [editingUser, setEditingUser] = useState<AttendlyEmployeeRow | null>(null);
+  const [userFullName, setUserFullName] = useState("");
+  const [userCode, setUserCode] = useState("");
+  const [userDepartment, setUserDepartment] = useState("");
+  const [userEmail, setUserEmail] = useState("");
+  const [savingUser, setSavingUser] = useState(false);
+  const [deleteUserTarget, setDeleteUserTarget] = useState<AttendlyEmployeeRow | null>(null);
 
-  // Employee CRUD Dialog state
-  const [employeeModalOpen, setEmployeeModalOpen] = useState(false);
-  const [editingEmployee, setEditingEmployee] =
-    useState<AttendlyEmployeeRow | null>(null);
-  const [empCode, setEmpCode] = useState("");
-  const [empName, setEmpName] = useState("");
-  const [empDept, setEmpDept] = useState("");
-  const [empRole, setEmpRole] = useState("");
-  const [empEmail, setEmpEmail] = useState("");
-  const [empPhone, setEmpPhone] = useState("");
-  const [empStatus, setEmpStatus] = useState<"active" | "inactive">("active");
-  const [empSearch, setEmpSearch] = useState("");
-  const [savingEmployee, setSavingEmployee] = useState(false);
-
-  // Manual Card Registration Dialog state
-  const [manualCardOpen, setManualCardOpen] = useState(false);
+  // RFID Card modal state
+  const [cardTargetUser, setCardTargetUser] = useState<AttendlyEmployeeRow | null>(null);
   const [manualCardUid, setManualCardUid] = useState("");
-  const [manualCardLabel, setManualCardLabel] = useState("");
-  const [manualCardEmpId, setManualCardEmpId] = useState("");
-  const [manualCardTech, setManualCardTech] =
-    useState<AttendlyCardTech>("mifare_classic_uid");
-  const [savingCard, setSavingCard] = useState(false);
+  const [cardLabel, setCardLabel] = useState("");
+  const [enrollingCard, setEnrollingCard] = useState(false);
+  const [liveEnrollActive, setLiveEnrollActive] = useState(false);
 
-  // Live ESP32 RFID Tap Enrollment Modal state
-  const [enrollModalOpen, setEnrollModalOpen] = useState(false);
-  const [enrollEmployeeId, setEnrollEmployeeId] = useState("");
-  const [activeEnrollment, setActiveEnrollment] =
-    useState<AttendlyEnrollmentSession | null>(null);
-  const [startingEnrollment, setStartingEnrollment] = useState(false);
+  // Attendance Log filters & pagination
+  const [logSearch, setLogSearch] = useState("");
+  const [logDateFrom, setLogDateFrom] = useState("");
+  const [logDateTo, setLogDateTo] = useState("");
+  const [revealUids, setRevealUids] = useState(false);
+  const [logPage, setLogPage] = useState(1);
+  const PAGE_SIZE = 15;
 
-  // Manual Attendance Adjustment Modal state
-  const [adjustRecord, setAdjustRecord] =
-    useState<AttendlyAttendanceRecordRow | null>(null);
-  const [adjustStatus, setAdjustStatus] =
-    useState<AttendlyDailyStatus>("present");
-  const [adjustCheckIn, setAdjustCheckIn] = useState("");
-  const [adjustCheckOut, setAdjustCheckOut] = useState("");
-  const [adjustReason, setAdjustReason] = useState("");
-  const [savingAdjustment, setSavingAdjustment] = useState(false);
-
-  // Schedules & Policy state
-  const [workStartTime, setWorkStartTime] = useState("09:00");
-  const [workEndTime, setWorkEndTime] = useState("18:00");
-  const [attendanceMode, setAttendanceMode] = useState<
-    "check_in_out" | "check_in_only"
-  >("check_in_out");
-  const [lateGraceMinutes, setLateGraceMinutes] = useState(15);
-  const [earlyDepartureGraceMinutes, setEarlyDepartureGraceMinutes] =
-    useState(15);
-  const [minCheckoutIntervalMinutes, setMinCheckoutIntervalMinutes] =
-    useState(5);
-  const [scanDebounceSeconds, setScanDebounceSeconds] = useState(4);
-  const [workingDays, setWorkingDays] = useState<number[]>([1, 2, 3, 4, 5]);
-  const [holidays, setHolidays] = useState<
-    Array<{
-      id: string;
-      holidayDate: string;
-      name: string;
-      isRecurringAnnual: boolean;
-    }>
-  >([]);
-  const [newHolidayDate, setNewHolidayDate] = useState("");
-  const [newHolidayName, setNewHolidayName] = useState("");
-  const [savingPolicy, setSavingPolicy] = useState(false);
-
-  // Board & Hardware tab state
-  const [hwDisplayType, setHwDisplayType] = useState<AttendlyDisplayType>("none");
-  const [hwPins, setHwPins] = useState<ProjectPinConfig>({});
-  const [savingHwPins, setSavingHwPins] = useState(false);
-  const [replaceDialogOpen, setReplaceDialogOpen] = useState(false);
-  const [otaBusy, setOtaBusy] = useState(false);
-
-  // Project Settings tab state
-  const [settingsName, setSettingsName] = useState("");
-  const [settingsLocation, setSettingsLocation] = useState("");
-  const [settingsTimezone, setSettingsTimezone] = useState("UTC");
-  const [savingSettings, setSavingSettings] = useState(false);
-  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  // Settings state
+  const [editPinConfig, setEditPinConfig] = useState<ProjectPinConfig>({});
+  const [editingPinField, setEditingPinField] = useState<ProjectPinFieldMeta | null>(null);
+  const [savingPins, setSavingPins] = useState(false);
+  const [replaceBoardOpen, setReplaceBoardOpen] = useState(false);
+  const [setupModalOpen, setSetupModalOpen] = useState(false);
+  const [setupModalView, setSetupModalView] = useState<"flash" | "recover">("flash");
+  const [renameValue, setRenameValue] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [resetLogOpen, setResetLogOpen] = useState(false);
+  const [resetLogConfirm, setResetLogConfirm] = useState("");
+  const [resettingLog, setResettingLog] = useState(false);
+  const [deleteProjectOpen, setDeleteProjectOpen] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
 
-  const loadWorkspaceCore = useCallback(async () => {
+  const loadWorkspace = useCallback(async () => {
     try {
-      const [detRes, ovRes, empRes, cardRes] = await Promise.all([
+      const [det, ov, empRes, cardRes, recRes] = await Promise.all([
         apiFetch<ProjectDetailResponse>(`/api/projects/${projectId}`),
-        apiFetch<AttendlyOverviewResponse>(
-          `/api/projects/${projectId}/attendly/overview`
-        ),
+        apiFetch<AttendlyOverviewResponse>(`/api/projects/${projectId}/attendly/overview`),
         apiFetch<{ employees: AttendlyEmployeeRow[] }>(
           `/api/projects/${projectId}/attendly/employees`
         ),
-        apiFetch<{ cards: AttendlyCardRow[] }>(
-          `/api/projects/${projectId}/attendly/cards`
+        apiFetch<{ cards: AttendlyCardRow[] }>(`/api/projects/${projectId}/attendly/cards`),
+        apiFetch<{ events: AttendlyScanEventRow[] }>(
+          `/api/projects/${projectId}/attendly/records`
         ),
       ]);
-      setDetail(detRes);
-      setOverview(ovRes);
-      setEmployees(empRes.employees);
-      setCards(cardRes.cards);
-
-      const s = detRes.project.settings;
-      setWorkStartTime(s.workStartTime || "09:00");
-      setWorkEndTime(s.workEndTime || "18:00");
-      setAttendanceMode(s.attendanceMode || "check_in_out");
-      setLateGraceMinutes(s.lateGraceMinutes ?? 15);
-      setEarlyDepartureGraceMinutes(s.earlyDepartureGraceMinutes ?? 15);
-      setMinCheckoutIntervalMinutes(s.minCheckoutIntervalMinutes ?? 5);
-      setScanDebounceSeconds(s.scanDebounceSeconds ?? 4);
-      setWorkingDays(
-        Array.isArray(s.workingDays) ? s.workingDays : [1, 2, 3, 4, 5]
-      );
-      setHolidays(Array.isArray(s.holidays) ? s.holidays : []);
-
-      setHwDisplayType(detRes.project.display_type || "none");
-      setHwPins(detRes.project.pin_config || {});
-
-      setSettingsName(detRes.project.name);
-      setSettingsLocation(s.locationLabel ?? "");
-      setSettingsTimezone(detRes.project.timezone || "UTC");
+      setDetail(det);
+      setOverview(ov);
+      setEmployees(empRes.employees ?? []);
+      setCards(cardRes.cards ?? []);
+      setScanEvents(recRes.events ?? ov.recentScans ?? []);
+      setEditPinConfig(det.project.pin_config ?? {});
+      setRenameValue(det.project.name ?? "Attendly");
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to load Attendly workspace."
-      );
+      toast.error(err instanceof Error ? err.message : "Failed to load Attendly workspace.");
     } finally {
       setLoading(false);
     }
   }, [projectId]);
 
-  const loadAttendanceRecords = useCallback(async () => {
-    try {
-      const params = new URLSearchParams();
-      if (dateFrom) params.set("from", dateFrom);
-      if (dateTo) params.set("to", dateTo);
-      if (filterStatus) params.set("status", filterStatus);
-      if (filterEmployeeId) params.set("employeeId", filterEmployeeId);
-      if (filterDepartment) params.set("department", filterDepartment);
-
-      // The records endpoint returns daily rows together with the raw scan
-      // ledger (scanEvents) and the manual-adjustment audit trail. Reuse it
-      // instead of a separate scans endpoint.
-      const recRes = await apiFetch<{
-        records: AttendlyAttendanceRecordRow[];
-        scanEvents: AttendlyScanEventRow[];
-      }>(`/api/projects/${projectId}/attendly/records?${params.toString()}`);
-      setRecords(recRes.records);
-      setRawScans(recRes.scanEvents ?? []);
-    } catch {
-      // non-fatal during background refresh
-    }
-  }, [
-    dateFrom,
-    dateTo,
-    filterDepartment,
-    filterEmployeeId,
-    filterStatus,
-    projectId,
-  ]);
-
   useEffect(() => {
-    void loadWorkspaceCore();
-  }, [loadWorkspaceCore]);
+    void loadWorkspace();
+  }, [loadWorkspace]);
 
+  useLiveSync(loadWorkspace, { kinds: ["project", "board"] });
+
+  // Load firmware/board lists when entering Settings
   useEffect(() => {
-    void loadAttendanceRecords();
-  }, [loadAttendanceRecords]);
+    if (section !== "settings") return;
+    void Promise.all([
+      apiFetch<{ releases: FirmwareReleaseItem[] }>("/api/firmware/releases").catch(() => ({
+        releases: [] as FirmwareReleaseItem[],
+      })),
+      apiFetch<{ controllers: ControllerItem[] }>("/api/board-instances").catch(() => ({
+        controllers: [] as ControllerItem[],
+      })),
+      apiFetch<{ homes: HomeItem[] }>("/api/homes").catch(() => ({
+        homes: [] as HomeItem[],
+      })),
+      apiFetch<{ boards: BoardProfileItem[] }>("/api/board-library/catalog").catch(() => ({
+        boards: [] as BoardProfileItem[],
+      })),
+    ]).then(([fwRes, ctrlRes, homeRes, catRes]) => {
+      setAccessReleases(
+        (fwRes.releases ?? []).filter((r) => r.firmware_family === "homecoreos-access")
+      );
+      setControllers(ctrlRes.controllers ?? []);
+      setHomes(homeRes.homes ?? []);
+      setCatalogBoards(catRes.boards ?? []);
+    });
+  }, [section]);
 
-  useEffect(() => {
-    if (activeTab !== "hardware") return;
-    apiFetch<{ releases: FirmwareReleaseItem[] }>(
-      "/api/firmware/releases?firmwareFamily=homecoreos-access"
-    )
-      .then((res) => setAccessReleases(res.releases ?? []))
-      .catch(() => setAccessReleases([]));
-  }, [activeTab]);
-
-  // Real-time live sync via EMQX WebSocket
-  useLiveSync(
-    async () => {
-      await Promise.all([loadWorkspaceCore(), loadAttendanceRecords()]);
-    },
-    { kinds: ["project", "board"], minIntervalMs: 1_000 }
-  );
-
-  // Poll active RFID enrollment session while awaiting card tap
-  useEffect(() => {
-    if (!enrollModalOpen || !activeEnrollment) return;
-    if (activeEnrollment.status !== "awaiting_scan") return;
-
-    const timer = window.setInterval(async () => {
-      try {
-        const res = await apiFetch<{ enrollment: AttendlyEnrollmentSession }>(
-          `/api/projects/${projectId}/attendly/enrollments/${activeEnrollment.id}`
-        );
-        setActiveEnrollment(res.enrollment);
-        if (res.enrollment.status === "completed") {
-          toast.success(
-            `Enrolled RFID card ${res.enrollment.scanned_card_uid}!`
-          );
-          await loadWorkspaceCore();
-        } else if (res.enrollment.status === "conflict") {
-          toast.error(
-            res.enrollment.error_message ||
-              "This RFID card is already assigned to another employee."
-          );
-        }
-      } catch {
-        // retry on next tick
-      }
-    }, 1800);
-
-    return () => window.clearInterval(timer);
-  }, [activeEnrollment, enrollModalOpen, loadWorkspaceCore, projectId]);
-
-  const departments = useMemo(() => {
-    const set = new Set<string>();
-    for (const e of employees) {
-      if (e.department?.trim()) set.add(e.department.trim());
-    }
-    return Array.from(set).sort();
-  }, [employees]);
-
+  // Filtered users
   const filteredEmployees = useMemo(() => {
-    const q = empSearch.trim().toLowerCase();
+    const q = userSearch.trim().toLowerCase();
     if (!q) return employees;
     return employees.filter(
       (e) =>
@@ -388,440 +219,254 @@ export function AttendlyWorkspacePage({
         (e.department ?? "").toLowerCase().includes(q) ||
         (e.activeCard?.card_uid ?? "").toLowerCase().includes(q)
     );
-  }, [empSearch, employees]);
+  }, [employees, userSearch]);
 
-  // Aggregated per-employee report table for Reports tab
-  const employeeReportSummary = useMemo(() => {
-    const byEmp = new Map<
-      string,
-      {
-        employeeId: string;
-        employeeCode: string;
-        employeeName: string;
-        department: string;
-        presentDays: number;
-        lateDays: number;
-        absentDays: number;
-        workedMinutes: number;
-        lateMinutes: number;
-      }
-    >();
+  // Filtered & paginated attendance logs
+  const filteredLogs = useMemo(() => {
+    const q = logSearch.trim().toLowerCase();
+    return scanEvents.filter((ev) => {
+      if (logDateFrom && ev.server_received_at.slice(0, 10) < logDateFrom) return false;
+      if (logDateTo && ev.server_received_at.slice(0, 10) > logDateTo) return false;
+      if (!q) return true;
+      return (
+        (ev.employeeName ?? "").toLowerCase().includes(q) ||
+        (ev.employeeCode ?? "").toLowerCase().includes(q) ||
+        ev.card_uid.toLowerCase().includes(q) ||
+        ev.event_type.toLowerCase().includes(q)
+      );
+    });
+  }, [logDateFrom, logDateTo, logSearch, scanEvents]);
 
-    for (const r of records) {
-      let agg = byEmp.get(r.employee_id);
-      if (!agg) {
-        agg = {
-          employeeId: r.employee_id,
-          employeeCode: r.employeeCode,
-          employeeName: r.employeeName,
-          department: r.department,
-          presentDays: 0,
-          lateDays: 0,
-          absentDays: 0,
-          workedMinutes: 0,
-          lateMinutes: 0,
-        };
-        byEmp.set(r.employee_id, agg);
-      }
-      if (r.status === "absent") {
-        agg.absentDays += 1;
-      } else {
-        agg.presentDays += 1;
-        if (r.status === "late" || r.late_minutes > 0) agg.lateDays += 1;
-      }
-      agg.workedMinutes += r.worked_minutes || 0;
-      agg.lateMinutes += r.late_minutes || 0;
-    }
-    return Array.from(byEmp.values()).sort((a, b) =>
-      a.employeeName.localeCompare(b.employeeName)
+  const totalLogPages = Math.max(1, Math.ceil(filteredLogs.length / PAGE_SIZE));
+  const paginatedLogs = useMemo(() => {
+    const start = (logPage - 1) * PAGE_SIZE;
+    return filteredLogs.slice(start, start + PAGE_SIZE);
+  }, [filteredLogs, logPage]);
+
+  // Settings pin validation & wiring plan
+  const settingsPinValidation = useMemo(() => {
+    if (!detail?.boardSpec || !detail?.template) return null;
+    return validateProjectPinAssignments(
+      detail.boardSpec,
+      detail.template,
+      editPinConfig,
+      detail.project.display_type
     );
-  }, [records]);
+  }, [detail?.boardSpec, detail?.project.display_type, detail?.template, editPinConfig]);
 
-  // Live hardware wiring diagram for Board & Hardware tab
-  const hwWiringPlan = useMemo(() => {
-    if (!detail?.boardSpec || !detail.template) return detail?.wiringPlan ?? null;
+  const settingsWiringPlan = useMemo(() => {
+    if (!detail?.boardSpec || !detail?.template) return null;
     return buildProjectBoardWiringPlan(
       detail.boardSpec,
       detail.template,
-      hwPins,
-      hwDisplayType
+      editPinConfig,
+      detail.project.display_type
     );
-  }, [detail, hwDisplayType, hwPins]);
+  }, [detail?.boardSpec, detail?.project.display_type, detail?.template, editPinConfig]);
 
-  // --- Handlers ---
-
-  function openAddEmployee() {
-    setEditingEmployee(null);
-    setEmpCode(`EMP-${String(employees.length + 1).padStart(3, "0")}`);
-    setEmpName("");
-    setEmpDept("");
-    setEmpRole("");
-    setEmpEmail("");
-    setEmpPhone("");
-    setEmpStatus("active");
-    setEmployeeModalOpen(true);
+  // User CRUD handlers
+  function openAddUser() {
+    setEditingUser(null);
+    setUserFullName("");
+    setUserCode("");
+    setUserDepartment("");
+    setUserEmail("");
+    setUserDialogOpen(true);
   }
 
-  function openEditEmployee(emp: AttendlyEmployeeRow) {
-    setEditingEmployee(emp);
-    setEmpCode(emp.employee_code);
-    setEmpName(emp.full_name);
-    setEmpDept(emp.department ?? "");
-    setEmpRole(emp.designation ?? emp.role_title ?? "");
-    setEmpEmail(emp.email ?? "");
-    setEmpPhone(emp.phone ?? "");
-    setEmpStatus(emp.status);
-    setEmployeeModalOpen(true);
+  function openEditUser(emp: AttendlyEmployeeRow) {
+    setEditingUser(emp);
+    setUserFullName(emp.full_name);
+    setUserCode(emp.employee_code);
+    setUserDepartment(emp.department ?? "");
+    setUserEmail(emp.email ?? "");
+    setUserDialogOpen(true);
   }
 
-  async function handleSaveEmployee() {
-    if (!empCode.trim() || !empName.trim()) {
-      toast.error("Employee ID and full name are required.");
+  async function handleSaveUser() {
+    if (!userFullName.trim()) {
+      toast.error("Full name is required.");
       return;
     }
-    setSavingEmployee(true);
+    setSavingUser(true);
     try {
-      // The Worker schema requires strings (not null) for department/roleTitle;
-      // omit empty optionals so the server defaults apply.
-      const payload: Record<string, unknown> = {
-        employeeCode: empCode.trim(),
-        fullName: empName.trim(),
-        email: empEmail.trim() || null,
-        phone: empPhone.trim() || null,
-        status: empStatus,
-      };
-      if (empDept.trim()) payload.department = empDept.trim();
-      if (empRole.trim()) payload.roleTitle = empRole.trim();
-      if (editingEmployee) {
+      if (editingUser) {
         await apiFetch(
-          `/api/projects/${projectId}/attendly/employees/${editingEmployee.id}`,
-          { method: "PATCH", body: JSON.stringify(payload) }
+          `/api/projects/${projectId}/attendly/employees/${editingUser.id}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              fullName: userFullName.trim(),
+              employeeCode: userCode.trim() || undefined,
+              department: userDepartment.trim() || undefined,
+              email: userEmail.trim() || undefined,
+            }),
+          }
         );
-        toast.success(`Updated employee ${empName.trim()}.`);
+        toast.success("User updated.");
       } else {
         await apiFetch(`/api/projects/${projectId}/attendly/employees`, {
           method: "POST",
-          body: JSON.stringify(payload),
+          body: JSON.stringify({
+            fullName: userFullName.trim(),
+            employeeCode: userCode.trim() || undefined,
+            department: userDepartment.trim() || undefined,
+            email: userEmail.trim() || undefined,
+          }),
         });
-        toast.success(`Added employee ${empName.trim()}.`);
+        toast.success("User added.");
       }
-      invalidateApiCache("/api/projects");
-      setEmployeeModalOpen(false);
-      await loadWorkspaceCore();
+      setUserDialogOpen(false);
+      await loadWorkspace();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not save employee.");
+      toast.error(err instanceof Error ? err.message : "Could not save user.");
     } finally {
-      setSavingEmployee(false);
+      setSavingUser(false);
     }
   }
 
-  async function handleDeleteEmployee(emp: AttendlyEmployeeRow) {
+  async function handleDeleteUser() {
+    if (!deleteUserTarget) return;
     try {
       await apiFetch(
-        `/api/projects/${projectId}/attendly/employees/${emp.id}`,
+        `/api/projects/${projectId}/attendly/employees/${deleteUserTarget.id}`,
         { method: "DELETE" }
       );
-      invalidateApiCache("/api/projects");
-      toast.success(`Removed ${emp.full_name}.`);
-      await loadWorkspaceCore();
+      toast.success(`Removed ${deleteUserTarget.full_name}.`);
+      setDeleteUserTarget(null);
+      await loadWorkspace();
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not remove employee."
-      );
+      toast.error(err instanceof Error ? err.message : "Could not delete user.");
     }
   }
 
-  function openLiveEnrollModal(preselectedEmployeeId?: string) {
-    const firstActive =
-      preselectedEmployeeId ||
-      employees.find((e) => e.status === "active")?.id ||
-      "";
-    setEnrollEmployeeId(firstActive);
-    setActiveEnrollment(null);
-    setEnrollModalOpen(true);
-  }
-
-  async function handleStartLiveEnrollment() {
-    if (!enrollEmployeeId) {
-      toast.error("Select an employee first.");
-      return;
-    }
-    setStartingEnrollment(true);
+  // RFID Card registration & management
+  async function handleStartLiveEnrollment(emp: AttendlyEmployeeRow) {
+    setLiveEnrollActive(true);
     try {
-      const res = await apiFetch<{ enrollment: AttendlyEnrollmentSession }>(
-        `/api/projects/${projectId}/attendly/enrollments`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            employeeId: enrollEmployeeId,
-          }),
-        }
-      );
-      setActiveEnrollment(res.enrollment);
-      toast.info("Enrollment mode active — tap the RFID card on your ESP32 reader now!");
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not start live enrollment."
-      );
-    } finally {
-      setStartingEnrollment(false);
-    }
-  }
-
-  async function handleCancelLiveEnrollment() {
-    if (activeEnrollment && activeEnrollment.status === "awaiting_scan") {
-      try {
-        await apiFetch(
-          `/api/projects/${projectId}/attendly/enrollments/${activeEnrollment.id}/cancel`,
-          { method: "POST" }
-        );
-      } catch {
-        // ignore
-      }
-    }
-    setActiveEnrollment(null);
-    setEnrollModalOpen(false);
-  }
-
-  async function handleSaveManualCard() {
-    if (!manualCardUid.trim()) {
-      toast.error("Enter a hexadecimal RFID Card UID (e.g., 04A1B2C3).");
-      return;
-    }
-    setSavingCard(true);
-    try {
-      const payload: Record<string, unknown> = {
-        cardUid: manualCardUid.trim(),
-        employeeId: manualCardEmpId || null,
-        cardTech: manualCardTech,
-      };
-      if (manualCardLabel.trim()) {
-        payload.cardLabel = manualCardLabel.trim();
-      }
-      await apiFetch(`/api/projects/${projectId}/attendly/cards/manual`, {
+      await apiFetch(`/api/projects/${projectId}/attendly/enrollments`, {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          employeeId: emp.id,
+          cardLabel: cardLabel.trim() || `${emp.full_name} Card`,
+        }),
       });
-      invalidateApiCache("/api/projects");
-      toast.success("Registered RFID card.");
-      setManualCardOpen(false);
+      toast.success("Live enrollment started! Tap the RFID card on your Attendly reader.");
+      await loadWorkspace();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not start live enrollment.");
+    } finally {
+      setLiveEnrollActive(false);
+    }
+  }
+
+  async function handleRegisterManualCard() {
+    if (!cardTargetUser || !manualCardUid.trim()) return;
+    const normalizedUid = manualCardUid.trim().toUpperCase();
+    // Client-side duplicate check (backend also enforces uniqueness)
+    const duplicate = cards.find(
+      (c) => c.card_uid.toUpperCase() === normalizedUid && c.status === "active"
+    );
+    if (duplicate) {
+      toast.error("This RFID card UID is already assigned to an active user.");
+      return;
+    }
+    setEnrollingCard(true);
+    try {
+      await apiFetch(`/api/projects/${projectId}/attendly/cards`, {
+        method: "POST",
+        body: JSON.stringify({
+          employeeId: cardTargetUser.id,
+          cardUid: normalizedUid,
+          cardLabel: cardLabel.trim() || `${cardTargetUser.full_name} Card`,
+        }),
+      });
+      toast.success("RFID card registered.");
+      setCardTargetUser(null);
       setManualCardUid("");
-      setManualCardLabel("");
-      await loadWorkspaceCore();
+      setCardLabel("");
+      await loadWorkspace();
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not register RFID card."
-      );
+      toast.error(err instanceof Error ? err.message : "Could not register RFID card.");
     } finally {
-      setSavingCard(false);
+      setEnrollingCard(false);
     }
   }
 
-  async function handleUpdateCardStatus(
-    card: AttendlyCardRow,
-    status: AttendlyCardStatus
-  ) {
+  async function handleDeactivateCard(cardId: string) {
     try {
-      await apiFetch(
-        `/api/projects/${projectId}/attendly/cards/${card.id}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({ status }),
-        }
-      );
-      invalidateApiCache("/api/projects");
-      toast.success(`Card ${card.card_uid} marked ${status}.`);
-      await loadWorkspaceCore();
+      await apiFetch(`/api/projects/${projectId}/attendly/cards/${cardId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "inactive" }),
+      });
+      toast.success("RFID card deactivated.");
+      await loadWorkspace();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not update card.");
+      toast.error(err instanceof Error ? err.message : "Could not deactivate card.");
     }
   }
 
-  function openManualAdjustment(row: AttendlyAttendanceRecordRow) {
-    setAdjustRecord(row);
-    setAdjustStatus(row.status);
-    setAdjustCheckIn(
-      row.first_check_in_at
-        ? new Date(row.first_check_in_at).toISOString().slice(0, 16)
-        : `${row.attendance_date}T09:00`
-    );
-    setAdjustCheckOut(
-      row.last_check_out_at
-        ? new Date(row.last_check_out_at).toISOString().slice(0, 16)
-        : ""
-    );
-    setAdjustReason("");
+  // Settings handlers
+  function handleSettingsPinChange(fieldKey: ProjectPinFieldKey, pin: number | null) {
+    setEditPinConfig((prev) => ({ ...prev, [fieldKey]: pin }));
   }
 
-  async function handleSaveManualAdjustment() {
-    if (!adjustRecord) return;
-    if (adjustReason.trim().length < 3) {
-      toast.error("Enter a brief audit reason for this manual correction.");
+  async function handleSavePins() {
+    if (!settingsPinValidation?.valid) {
+      toast.error("Resolve pin validation errors before saving.");
       return;
     }
-    setSavingAdjustment(true);
+    setSavingPins(true);
     try {
-      await apiFetch(`/api/projects/${projectId}/attendly/records/adjust`, {
+      await apiFetch(`/api/projects/${projectId}/setup`, {
+        method: "PATCH",
+        body: JSON.stringify({ pinConfig: editPinConfig }),
+      });
+      toast.success("Wiring and pin configuration saved.");
+      await loadWorkspace();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save pin configuration.");
+    } finally {
+      setSavingPins(false);
+    }
+  }
+
+  async function handleRenameProject() {
+    if (!renameValue.trim()) return;
+    setRenaming(true);
+    try {
+      await apiFetch(`/api/projects/${projectId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name: renameValue.trim() }),
+      });
+      invalidateApiCache("/api/projects");
+      toast.success("Project renamed.");
+      await loadWorkspace();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not rename project.");
+    } finally {
+      setRenaming(false);
+    }
+  }
+
+  async function handleResetAttendanceLog() {
+    if (resetLogConfirm !== "RESET") return;
+    setResettingLog(true);
+    try {
+      await apiFetch(`/api/projects/${projectId}/attendly/records/reset`, {
         method: "POST",
-        body: JSON.stringify({
-          employeeId: adjustRecord.employee_id,
-          attendanceDate: adjustRecord.attendance_date,
-          status: adjustStatus,
-          firstCheckInAt: adjustCheckIn
-            ? new Date(adjustCheckIn).toISOString()
-            : null,
-          lastCheckOutAt: adjustCheckOut
-            ? new Date(adjustCheckOut).toISOString()
-            : null,
-          reason: adjustReason.trim(),
-        }),
+        body: JSON.stringify({ confirm: "RESET" }),
       });
-      invalidateApiCache("/api/projects");
-      toast.success("Attendance record adjusted and logged to audit trail.");
-      setAdjustRecord(null);
-      await Promise.all([loadWorkspaceCore(), loadAttendanceRecords()]);
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not adjust attendance."
-      );
-    } finally {
-      setSavingAdjustment(false);
-    }
-  }
-
-  async function handleSavePolicy() {
-    setSavingPolicy(true);
-    try {
-      // Policy lives in the project's settings JSONB; reuse the existing
-      // project PATCH endpoint instead of a dedicated policy route.
-      await apiFetch(`/api/projects/${projectId}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          settings: {
-            workStartTime,
-            workEndTime,
-            attendanceMode,
-            lateGraceMinutes,
-            earlyDepartureGraceMinutes,
-            minCheckoutIntervalMinutes,
-            scanDebounceSeconds,
-            workingDays,
-            holidays,
-          },
-        }),
-      });
-      invalidateApiCache("/api/projects");
-      toast.success("Saved Attendly schedule, grace rules, and holiday calendar.");
-      await loadWorkspaceCore();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not save policy.");
-    } finally {
-      setSavingPolicy(false);
-    }
-  }
-
-  async function handleDownloadCsv() {
-    try {
-      const params = new URLSearchParams();
-      if (dateFrom) params.set("from", dateFrom);
-      if (dateTo) params.set("to", dateTo);
-      if (filterDepartment) params.set("department", filterDepartment);
-      params.set("format", "csv");
-
-      // apiFetch only parses JSON; the CSV export is text/csv, so fetch it
-      // directly with credentials and surface Worker JSON errors.
-      const response = await fetch(
-        `/api/projects/${projectId}/attendly/reports/export?${params.toString()}`,
-        { credentials: "include" }
-      );
-      if (!response.ok) {
-        const errBody = (await response.json().catch(() => null)) as {
-          error?: string;
-        } | null;
-        throw new Error(errBody?.error ?? `CSV export failed (${response.status})`);
-      }
-      const csvText = await response.text();
-      const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `attendly-${dateFrom}-to-${dateTo}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      toast.success("Downloaded CSV attendance report.");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "CSV export failed.");
-    }
-  }
-
-  async function handleSaveHardwareConfig() {
-    setSavingHwPins(true);
-    try {
-      await apiFetch(`/api/projects/${projectId}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          displayType: hwDisplayType,
-          pinConfig: hwPins,
-        }),
-      });
-      invalidateApiCache("/api/projects");
       toast.success(
-        "Updated pin configuration and pushed new snapshot to ESP32 over MQTT."
+        "Attendance logs cleared. All registered users and RFID cards were preserved."
       );
-      await loadWorkspaceCore();
+      setResetLogOpen(false);
+      setResetLogConfirm("");
+      await loadWorkspace();
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not update hardware pinout."
-      );
+      toast.error(err instanceof Error ? err.message : "Could not reset attendance log.");
     } finally {
-      setSavingHwPins(false);
-    }
-  }
-
-  async function handleTriggerProjectOta(releaseId: string) {
-    if (!detail?.project.board_instance_id) return;
-    setOtaBusy(true);
-    try {
-      await apiFetch("/api/firmware/ota/start", {
-        method: "POST",
-        body: JSON.stringify({
-          boardInstanceId: detail.project.board_instance_id,
-          releaseId,
-        }),
-      });
-      toast.success("Dispatched HomecoreOS-Access OTA update to ESP32 board.");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "OTA update failed.");
-    } finally {
-      setOtaBusy(false);
-    }
-  }
-
-  async function handleSaveProjectSettings(nextStatus?: "active" | "paused") {
-    setSavingSettings(true);
-    try {
-      await apiFetch(`/api/projects/${projectId}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          name: settingsName.trim(),
-          timezone: settingsTimezone.trim() || "UTC",
-          ...(nextStatus ? { status: nextStatus } : {}),
-          settings: {
-            locationLabel: settingsLocation.trim(),
-          },
-        }),
-      });
-      invalidateApiCache("/api/projects");
-      toast.success("Updated project settings.");
-      await loadWorkspaceCore();
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not save project settings."
-      );
-    } finally {
-      setSavingSettings(false);
+      setResettingLog(false);
     }
   }
 
@@ -829,13 +474,11 @@ export function AttendlyWorkspacePage({
     setDeletingProject(true);
     try {
       await apiFetch(`/api/projects/${projectId}`, { method: "DELETE" });
-      invalidateApiCache("/api/projects", "/api/board-instances");
-      toast.success("Project deleted and ESP32 credentials revoked.");
+      invalidateApiCache("/api/projects");
+      toast.success("Project deleted.");
       onNavigate("/projects");
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not delete project."
-      );
+      toast.error(err instanceof Error ? err.message : "Could not delete project.");
     } finally {
       setDeletingProject(false);
     }
@@ -843,1902 +486,916 @@ export function AttendlyWorkspacePage({
 
   if (loading || !detail) {
     return (
-      <div className="flex items-center justify-center gap-2 py-20 text-xs text-muted-foreground">
+      <div className="flex items-center justify-center gap-2 rounded-2xl border border-border bg-card py-16 text-xs text-muted-foreground">
         <RiLoader4Line className="size-4 animate-spin" />
         Loading Attendly workspace...
       </div>
     );
   }
 
-  const { project, template, board, boardSpec } = detail;
-  const boardOnline = board?.status === "online";
+  const boardOnline = detail.board?.status === "online";
+
+  const NAV_ITEMS: Array<{ key: WorkspaceSection; label: string; icon: ReactNode }> = [
+    { key: "overview", label: "Overview", icon: <RiRfidLine className="size-4" /> },
+    { key: "users", label: "Users", icon: <RiUser3Line className="size-4" /> },
+    { key: "attendance-log", label: "Attendance Log", icon: <RiFileList3Line className="size-4" /> },
+    { key: "settings", label: "Settings", icon: <RiSettings3Line className="size-4" /> },
+  ];
+
   return (
-    <div className="space-y-6 pb-14" data-testid="attendly-workspace-page">
-      {/* Workspace Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card p-5 shadow-xs">
-        <div className="flex items-start gap-3">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => onNavigate("/projects")}
-          >
-            <RiArrowLeftLine className="mr-1 size-4" />
+    <div className="space-y-6 pb-12" data-testid="attendly-workspace-page">
+      {/* Dedicated Attendly Project Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-border bg-card px-5 py-4">
+        <div className="flex items-center gap-3">
+          <Button variant="outline" size="sm" onClick={() => onNavigate("/projects")}>
+            <RiArrowLeftLine className="mr-1.5 size-4" />
             Projects
           </Button>
           <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-xl font-bold tracking-tight text-foreground">
-                {project.name}
-              </h1>
-              <Badge
-                variant={project.status === "active" ? "success" : "warning"}
-                size="sm"
-              >
-                {project.status === "active" ? "Active" : project.status}
-              </Badge>
-              <Badge
-                variant={boardOnline ? "success" : "outline"}
-                size="sm"
-              >
+            <div className="flex items-center gap-2">
+              <h1 className="text-lg font-semibold text-foreground">{detail.project.name}</h1>
+              <Badge variant={boardOnline ? "success" : "outline"} size="sm">
                 <span
                   className={cn(
                     "mr-1.5 inline-block size-1.5 rounded-full",
                     boardOnline ? "bg-emerald-500" : "bg-muted-foreground"
                   )}
                 />
-                {boardOnline ? "ESP32 Reader Online" : "ESP32 Reader Offline"}
+                {boardOnline ? "Board Online" : "Board Offline"}
               </Badge>
             </div>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Attendly RFID Attendance System ·{" "}
-              {project.settings?.locationLabel || "Main Entrance"} ·{" "}
-              {board?.board_model ?? "Unassigned Board"} · {project.timezone}
+            <p className="text-xs text-muted-foreground">
+              Attendly — RFID Attendance Management System ·{" "}
+              {detail.board?.board_model ?? "No board assigned"}
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {canManage && (
-            <Button size="sm" onClick={() => openLiveEnrollModal()}>
-              <RiRfidLine className="mr-1.5 size-4" />
-              Tap Card to Enroll
-            </Button>
-          )}
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => onNavigate(`/projects/${project.id}/setup`)}
-          >
-            <RiToolsLine className="mr-1.5 size-3.5" />
-            Setup Guide
-          </Button>
-        </div>
+        {/* Dedicated 4-Section Project Navigation */}
+        <nav
+          aria-label="Attendly workspace navigation"
+          className="flex flex-wrap items-center gap-1 rounded-xl border border-border bg-muted/40 p-1"
+        >
+          {NAV_ITEMS.map((item) => {
+            const active = section === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                data-testid={`workspace-nav-${item.key}`}
+                onClick={() => setSection(item.key)}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors",
+                  active
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {item.icon}
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
       </div>
 
-      {/* 8-Tab Navigation Bar */}
-      <div
-        role="tablist"
-        aria-label="Attendly sections"
-        className="flex gap-1.5 overflow-x-auto rounded-2xl border border-border bg-card p-2"
-      >
-        {WORKSPACE_TABS.map((t) => {
-          const Icon = t.icon;
-          const active = activeTab === t.key;
-          return (
-            <button
-              key={t.key}
-              role="tab"
-              type="button"
-              aria-selected={active}
-              onClick={() => setActiveTab(t.key)}
-              className={cn(
-                "flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors",
-                active
-                  ? "bg-foreground text-background shadow-xs"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
-              )}
-            >
-              <Icon className="size-3.5" />
-              {t.label}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* =====================================================================
-          TAB 1: OVERVIEW
-         ===================================================================== */}
-      {activeTab === "overview" && overview && (
-        <div className="space-y-6">
-          {/* KPI Strip */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-            <div className="rounded-2xl border border-border bg-card p-4">
-              <div className="text-[11px] text-muted-foreground">
-                Present Today
+      {/* SECTION 1: OVERVIEW */}
+      {section === "overview" && overview && (
+        <div className="space-y-6" data-testid="attendly-section-overview">
+          {/* KPI Summary Cards */}
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-2xl border border-border bg-card p-5">
+              <div className="text-xs text-muted-foreground">Total Registered Users</div>
+              <div className="mt-1 font-mono text-2xl font-semibold text-foreground">
+                {overview.kpis.totalActiveEmployees}
               </div>
-              <div className="mt-1 font-mono text-2xl font-bold text-emerald-600 dark:text-emerald-400">
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                {overview.kpis.activeCardsCount} active RFID cards
+              </div>
+            </div>
+            <div className="rounded-2xl border border-border bg-card p-5">
+              <div className="text-xs text-muted-foreground">Present Today</div>
+              <div className="mt-1 font-mono text-2xl font-semibold text-emerald-600 dark:text-emerald-400">
                 {overview.kpis.presentCount}
               </div>
-              <div className="text-[11px] text-muted-foreground">
-                of {overview.kpis.totalActiveEmployees} staff
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                {overview.kpis.lateCount} late · {overview.kpis.checkedOutCount} checked out
               </div>
             </div>
-
-            <div className="rounded-2xl border border-border bg-card p-4">
-              <div className="text-[11px] text-muted-foreground">
-                Currently Checked In
-              </div>
-              <div className="mt-1 font-mono text-2xl font-bold text-foreground">
-                {overview.kpis.currentlyInCount}
-              </div>
-              <div className="text-[11px] text-muted-foreground">On premises</div>
-            </div>
-
-            <div className="rounded-2xl border border-border bg-card p-4">
-              <div className="text-[11px] text-muted-foreground">
-                Late Arrivals
-              </div>
-              <div className="mt-1 font-mono text-2xl font-bold text-amber-600 dark:text-amber-400">
-                {overview.kpis.lateCount}
-              </div>
-              <div className="text-[11px] text-muted-foreground">
-                After {workStartTime} +{lateGraceMinutes}m
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-border bg-card p-4">
-              <div className="text-[11px] text-muted-foreground">
-                Checked Out
-              </div>
-              <div className="mt-1 font-mono text-2xl font-bold text-sky-600 dark:text-sky-400">
-                {overview.kpis.checkedOutCount}
-              </div>
-              <div className="text-[11px] text-muted-foreground">
-                Completed shift
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-border bg-card p-4">
-              <div className="text-[11px] text-muted-foreground">Absent</div>
-              <div className="mt-1 font-mono text-2xl font-bold text-rose-600 dark:text-rose-400">
+            <div className="rounded-2xl border border-border bg-card p-5">
+              <div className="text-xs text-muted-foreground">Absent Today</div>
+              <div className="mt-1 font-mono text-2xl font-semibold text-amber-600 dark:text-amber-400">
                 {overview.kpis.absentCount}
               </div>
-              <div className="text-[11px] text-muted-foreground">
-                No scan today
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                Date: {overview.localDate}
               </div>
             </div>
-
-            <div className="rounded-2xl border border-border bg-card p-4">
-              <div className="text-[11px] text-muted-foreground">
-                Active RFID Cards
+            <div className="rounded-2xl border border-border bg-card p-5">
+              <div className="text-xs text-muted-foreground">Board Connection</div>
+              <div className="mt-1 flex items-center gap-2 text-base font-semibold text-foreground">
+                <RiWifiLine
+                  className={cn(
+                    "size-4",
+                    boardOnline ? "text-emerald-500" : "text-muted-foreground"
+                  )}
+                />
+                {boardOnline ? "Online" : "Offline"}
               </div>
-              <div className="mt-1 font-mono text-2xl font-bold text-foreground">
-                {overview.kpis.activeCardsCount}
-              </div>
-              <div className="text-[11px] text-muted-foreground">
-                {overview.kpis.employeesWithoutCardCount} unassigned staff
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                {detail.board?.firmware_version
+                  ? `HomecoreOS-Access v${detail.board.firmware_version}`
+                  : "HomecoreOS-Access"}
               </div>
             </div>
           </div>
 
-          <div className="grid gap-6 lg:grid-cols-12">
-            {/* Live Scan Stream */}
-            <div className="rounded-2xl border border-border bg-card p-5 lg:col-span-5">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-sm font-semibold text-foreground">
-                    Live ESP32 RFID Scan Stream
-                  </h2>
-                  <p className="text-xs text-muted-foreground">
-                    Real-time check-ins, check-outs, and unauthorized card taps.
-                  </p>
-                </div>
-                <Badge variant="outline" size="sm">
-                  Live MQTT
-                </Badge>
+          {/* Recent RFID Scans */}
+          <div className="rounded-2xl border border-border bg-card p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-foreground">Recent RFID Scans</h2>
+                <p className="text-xs text-muted-foreground">
+                  Live attendance activity verified by the HomecoreOS backend.
+                </p>
               </div>
+              <Button variant="outline" size="sm" onClick={() => setSection("attendance-log")}>
+                View Full Log
+              </Button>
+            </div>
 
-              {overview.recentScans.length === 0 ? (
-                <div className="mt-6 rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
-                  No RFID card scans recorded yet. Add an employee, enroll their card, and tap it on your ESP32 reader!
-                </div>
-              ) : (
-                <div className="mt-4 space-y-2.5">
-                  {overview.recentScans.slice(0, 10).map((scan) => (
-                    <div
-                      key={scan.id}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-border/80 bg-muted/20 px-3.5 py-2.5 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="truncate font-semibold text-foreground">
-                            {scan.employeeName || "Unassigned Card"}
-                          </span>
-                          <Badge
-                            variant={scanBadgeVariant(scan.event_type)}
-                            size="sm"
-                          >
-                            {scan.event_type.replace(/_/g, " ")}
-                          </Badge>
-                        </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-                          UID: {scan.card_uid}
-                          {scan.department ? ` · ${scan.department}` : ""}
-                        </div>
-                      </div>
-                      <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
-                        {formatShortTime(scan.server_received_at)}
+            {overview.recentScans.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-border py-8 text-center text-xs text-muted-foreground">
+                No RFID scans recorded yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-border/70 rounded-xl border border-border">
+                {overview.recentScans.slice(0, 8).map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                  >
+                    <div>
+                      <span className="font-medium text-foreground">
+                        {ev.employeeName ?? "Unregistered Card"}
+                      </span>{" "}
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        ({maskCardUid(ev.card_uid, false)})
                       </span>
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Today's Roster Status */}
-            <div className="rounded-2xl border border-border bg-card p-5 lg:col-span-7">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-semibold text-foreground">
-                    Today&apos;s Roster ({overview.localDate})
-                  </h2>
-                  <p className="text-xs text-muted-foreground">
-                    Live check-in/out status across all active employees.
-                  </p>
-                </div>
-                {canManage && employees.length === 0 && (
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      setActiveTab("employees");
-                      openAddEmployee();
-                    }}
-                  >
-                    <RiUserAddLine className="mr-1.5 size-3.5" />
-                    Add First Employee
-                  </Button>
-                )}
-              </div>
-
-              {overview.todayRoster.length === 0 ? (
-                <div className="mt-6 rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
-                  Add employees in the <strong>Employees</strong> tab to begin tracking daily attendance.
-                </div>
-              ) : (
-                <div className="mt-4 overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-border text-[11px] uppercase text-muted-foreground">
-                        <th className="py-2 pr-3">Employee</th>
-                        <th className="px-3 py-2">Dept</th>
-                        <th className="px-3 py-2">Status</th>
-                        <th className="px-3 py-2">In</th>
-                        <th className="px-3 py-2">Out</th>
-                        <th className="px-3 py-2">Hours</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border">
-                      {overview.todayRoster.map((r) => (
-                        <tr key={r.employeeId}>
-                          <td className="py-2.5 pr-3">
-                            <div className="font-semibold text-foreground">
-                              {r.fullName}
-                            </div>
-                            <div className="font-mono text-[11px] text-muted-foreground">
-                              {r.employeeCode}
-                              {r.cardUid ? ` · ${r.cardUid}` : " · No Card"}
-                            </div>
-                          </td>
-                          <td className="px-3 py-2.5 text-muted-foreground">
-                            {r.department}
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <Badge
-                              variant={statusBadgeVariant(r.status)}
-                              size="sm"
-                            >
-                              {r.status.replace("_", " ")}
-                            </Badge>
-                          </td>
-                          <td className="px-3 py-2.5 font-mono">
-                            {formatShortTime(r.firstCheckInAt)}
-                          </td>
-                          <td className="px-3 py-2.5 font-mono">
-                            {formatShortTime(r.lastCheckOutAt)}
-                          </td>
-                          <td className="px-3 py-2.5 font-mono text-muted-foreground">
-                            {formatMinutesAsHours(r.workedMinutes)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* =====================================================================
-          TAB 2: EMPLOYEES
-         ===================================================================== */}
-      {activeTab === "employees" && (
-        <div className="space-y-4 rounded-2xl border border-border bg-card p-6 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-foreground">
-                Employees ({employees.length})
-              </h2>
-              <p className="text-xs text-muted-foreground">
-                Manage staff profiles, departments, and assigned 13.56 MHz RFID badges.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                value={empSearch}
-                onChange={(e) => setEmpSearch(e.target.value)}
-                placeholder="Search name, ID, dept, UID..."
-                className="h-9 w-56 text-xs"
-              />
-              {canManage && (
-                <Button size="sm" onClick={openAddEmployee}>
-                  <RiUserAddLine className="mr-1.5 size-4" />
-                  Add Employee
-                </Button>
-              )}
-            </div>
-          </div>
-
-          {filteredEmployees.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border py-12 text-center text-xs text-muted-foreground">
-              No employees match your filter. Click <strong>Add Employee</strong> to register staff.
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-border bg-muted/20 text-[11px] uppercase tracking-wider text-muted-foreground">
-                    <th className="px-3.5 py-2.5">ID</th>
-                    <th className="px-3.5 py-2.5">Full Name</th>
-                    <th className="px-3.5 py-2.5">Department / Role</th>
-                    <th className="px-3.5 py-2.5">Assigned RFID Card</th>
-                    <th className="px-3.5 py-2.5">Status</th>
-                    <th className="px-3.5 py-2.5 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {filteredEmployees.map((emp) => (
-                    <tr key={emp.id}>
-                      <td className="px-3.5 py-3 font-mono font-semibold text-foreground">
-                        {emp.employee_code}
-                      </td>
-                      <td className="px-3.5 py-3">
-                        <div className="font-semibold text-foreground">
-                          {emp.full_name}
-                        </div>
-                        {emp.email && (
-                          <div className="text-[11px] text-muted-foreground">
-                            {emp.email}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-3.5 py-3 text-muted-foreground">
-                        <div>{emp.department || "Unassigned"}</div>
-                        {(emp.designation || emp.role_title) && (
-                          <div className="text-[11px]">
-                            {emp.designation ?? emp.role_title}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-3.5 py-3">
-                        {emp.activeCard ? (
-                          <Badge variant="info" size="sm" className="font-mono">
-                            {emp.activeCard.card_uid}
-                          </Badge>
-                        ) : canManage ? (
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            onClick={() => openLiveEnrollModal(emp.id)}
-                          >
-                            <RiRfidLine className="mr-1 size-3" />
-                            Tap Card to Assign
-                          </Button>
-                        ) : (
-                          <span className="text-muted-foreground">Unassigned</span>
-                        )}
-                      </td>
-                      <td className="px-3.5 py-3">
-                        <Badge
-                          variant={
-                            emp.status === "active" ? "success" : "outline"
-                          }
-                          size="sm"
-                        >
-                          {emp.status}
-                        </Badge>
-                      </td>
-                      <td className="px-3.5 py-3 text-right">
-                        {canManage && (
-                          <div className="inline-flex items-center gap-1">
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              onClick={() => openEditEmployee(emp)}
-                            >
-                              <RiEditLine className="size-3.5" />
-                            </Button>
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              onClick={() => void handleDeleteEmployee(emp)}
-                            >
-                              <RiDeleteBinLine className="size-3.5 text-destructive" />
-                            </Button>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* =====================================================================
-          TAB 3: RFID CARDS
-         ===================================================================== */}
-      {activeTab === "cards" && (
-        <div className="space-y-4 rounded-2xl border border-border bg-card p-6 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-foreground">
-                RFID Cards & Keyfobs ({cards.length})
-              </h2>
-              <p className="text-xs text-muted-foreground">
-                Enroll 13.56 MHz MIFARE / NTAG cards live by tapping them on your ESP32 reader, or register hexadecimal UIDs manually.
-              </p>
-            </div>
-
-            {canManage && (
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setManualCardOpen(true)}
-                >
-                  <RiAddLine className="mr-1 size-4" />
-                  Manual Card UID
-                </Button>
-                <Button size="sm" onClick={() => openLiveEnrollModal()}>
-                  <RiRfidLine className="mr-1.5 size-4" />
-                  Scan Card on ESP32 Reader
-                </Button>
+                    <div className="flex items-center gap-2">
+                      <Badge
+                        variant={
+                          ev.event_type === "check_in"
+                            ? "success"
+                            : ev.event_type === "check_out"
+                              ? "info"
+                              : "warning"
+                        }
+                        size="sm"
+                      >
+                        {ev.event_type.replace("_", " ")}
+                      </Badge>
+                      <span className="text-[11px] text-muted-foreground">
+                        {formatServerTimestamp(ev.server_received_at)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
           </div>
-
-          {cards.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border py-12 text-center text-xs text-muted-foreground">
-              No RFID cards registered yet. Click <strong>Scan Card on ESP32 Reader</strong> to tap and assign your first badge!
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-border bg-muted/20 text-[11px] uppercase tracking-wider text-muted-foreground">
-                    <th className="px-3.5 py-2.5">Card UID</th>
-                    <th className="px-3.5 py-2.5">Label / Tech</th>
-                    <th className="px-3.5 py-2.5">Assigned Employee</th>
-                    <th className="px-3.5 py-2.5">Status</th>
-                    <th className="px-3.5 py-2.5">Last Scanned</th>
-                    <th className="px-3.5 py-2.5 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {cards.map((card) => (
-                    <tr key={card.id}>
-                      <td className="px-3.5 py-3 font-mono font-bold text-foreground">
-                        {card.card_uid}
-                      </td>
-                      <td className="px-3.5 py-3 text-muted-foreground">
-                        <div>{card.card_label || "Standard Badge"}</div>
-                        <div className="font-mono text-[10px]">
-                          {card.card_tech}
-                        </div>
-                      </td>
-                      <td className="px-3.5 py-3">
-                        {card.employee ? (
-                          <div>
-                            <div className="font-semibold text-foreground">
-                              {card.employee.full_name}
-                            </div>
-                            <div className="font-mono text-[11px] text-muted-foreground">
-                              {card.employee.employee_code}
-                            </div>
-                          </div>
-                        ) : (
-                          <span className="text-muted-foreground">
-                            Unassigned Spare
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-3.5 py-3">
-                        <Badge
-                          variant={
-                            card.status === "active"
-                              ? "success"
-                              : card.status === "lost"
-                                ? "destructive"
-                                : "outline"
-                          }
-                          size="sm"
-                        >
-                          {card.status}
-                        </Badge>
-                      </td>
-                      <td className="px-3.5 py-3 font-mono text-muted-foreground">
-                        {card.last_scanned_at
-                          ? new Date(card.last_scanned_at).toLocaleString()
-                          : "Never"}
-                      </td>
-                      <td className="px-3.5 py-3 text-right">
-                        {canManage && (
-                          <div className="inline-flex items-center gap-1.5">
-                            {card.status === "active" ? (
-                              <>
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  onClick={() =>
-                                    void handleUpdateCardStatus(card, "lost")
-                                  }
-                                >
-                                  Mark Lost
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  onClick={() =>
-                                    void handleUpdateCardStatus(
-                                      card,
-                                      "deactivated"
-                                    )
-                                  }
-                                >
-                                  Disable
-                                </Button>
-                              </>
-                            ) : (
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                onClick={() =>
-                                  void handleUpdateCardStatus(card, "active")
-                                }
-                              >
-                                Reactivate
-                              </Button>
-                            )}
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
         </div>
       )}
 
-      {/* =====================================================================
-          TAB 4: ATTENDANCE RECORDS & AUDIT ADJUSTMENTS
-         ===================================================================== */}
-      {activeTab === "records" && (
-        <div className="space-y-4 rounded-2xl border border-border bg-card p-6 shadow-xs">
+      {/* SECTION 2: USERS & RFID CARDS */}
+      {section === "users" && (
+        <div className="space-y-4" data-testid="attendly-section-users">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-foreground">
-                Attendance Records & Raw Scan Ledger
-              </h2>
-              <p className="text-xs text-muted-foreground">
-                Filter daily attendance by date, employee, department, or status — or apply audited manual corrections.
-              </p>
+            <Input
+              className="max-w-sm"
+              value={userSearch}
+              onChange={(e) => setUserSearch(e.target.value)}
+              placeholder="Search users by name, ID, department, or card..."
+            />
+            {canManage && (
+              <Button size="sm" onClick={openAddUser} data-testid="add-user-btn">
+                <RiAddLine className="mr-1.5 size-4" />
+                Add User
+              </Button>
+            )}
+          </div>
+
+          <div className="divide-y divide-border/70 rounded-2xl border border-border bg-card">
+            {filteredEmployees.length === 0 ? (
+              <div className="py-12 text-center text-xs text-muted-foreground">
+                No users registered yet. Click &ldquo;Add User&rdquo; to register your first
+                employee or member.
+              </div>
+            ) : (
+              filteredEmployees.map((emp) => (
+                <div
+                  key={emp.id}
+                  className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 text-xs"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-foreground">
+                        {emp.full_name}
+                      </span>
+                      <Badge variant="outline" size="sm" className="font-mono">
+                        {emp.employee_code}
+                      </Badge>
+                      {emp.department && (
+                        <span className="text-muted-foreground">· {emp.department}</span>
+                      )}
+                    </div>
+                    <div className="text-muted-foreground">
+                      {emp.activeCard ? (
+                        <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
+                          <RiRfidLine className="size-3.5" />
+                          RFID Card: <span className="font-mono">{emp.activeCard.card_uid}</span>
+                        </span>
+                      ) : (
+                        <span>No RFID card assigned</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {canManage && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setCardTargetUser(emp);
+                          setManualCardUid("");
+                          setCardLabel(`${emp.full_name} Card`);
+                        }}
+                      >
+                        <RiRfidLine className="mr-1 size-3.5" />
+                        {emp.activeCard ? "Replace Card" : "Register Card"}
+                      </Button>
+                      {emp.activeCard && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void handleDeactivateCard(emp.activeCard!.id)}
+                        >
+                          Deactivate Card
+                        </Button>
+                      )}
+                      <Button size="sm" variant="ghost" onClick={() => openEditUser(emp)}>
+                        <RiEditLine className="size-4" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-destructive hover:text-destructive"
+                        onClick={() => setDeleteUserTarget(emp)}
+                      >
+                        <RiDeleteBinLine className="size-4" />
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 3: ATTENDANCE LOG */}
+      {section === "attendance-log" && (
+        <div className="space-y-4" data-testid="attendly-section-attendance-log">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card p-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                className="w-56"
+                value={logSearch}
+                onChange={(e) => {
+                  setLogSearch(e.target.value);
+                  setLogPage(1);
+                }}
+                placeholder="Search user, ID, or card..."
+              />
+              <Input
+                type="date"
+                className="w-40"
+                value={logDateFrom}
+                onChange={(e) => {
+                  setLogDateFrom(e.target.value);
+                  setLogPage(1);
+                }}
+                aria-label="Filter from date"
+              />
+              <Input
+                type="date"
+                className="w-40"
+                value={logDateTo}
+                onChange={(e) => {
+                  setLogDateTo(e.target.value);
+                  setLogPage(1);
+                }}
+                aria-label="Filter to date"
+              />
             </div>
 
             <div className="flex items-center gap-2">
               <Button
                 size="sm"
-                variant={!showRawScans ? "default" : "outline"}
-                onClick={() => setShowRawScans(false)}
-              >
-                Daily Summary ({records.length})
-              </Button>
-              <Button
-                size="sm"
-                variant={showRawScans ? "default" : "outline"}
-                onClick={() => setShowRawScans(true)}
-              >
-                Raw RFID Scans ({rawScans.length})
-              </Button>
-            </div>
-          </div>
-
-          {/* Filter Bar */}
-          {!showRawScans && (
-            <div className="grid gap-3 rounded-xl border border-border bg-muted/20 p-3.5 sm:grid-cols-5">
-              <div>
-                <label className="text-[11px] font-medium text-muted-foreground">
-                  From Date
-                </label>
-                <Input
-                  type="date"
-                  value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                  className="mt-1 h-8 text-xs"
-                />
-              </div>
-              <div>
-                <label className="text-[11px] font-medium text-muted-foreground">
-                  To Date
-                </label>
-                <Input
-                  type="date"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                  className="mt-1 h-8 text-xs"
-                />
-              </div>
-              <div>
-                <label className="text-[11px] font-medium text-muted-foreground">
-                  Department
-                </label>
-                <select
-                  value={filterDepartment}
-                  onChange={(e) => setFilterDepartment(e.target.value)}
-                  className="mt-1 h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
-                >
-                  <option value="">All Departments</option>
-                  {departments.map((d) => (
-                    <option key={d} value={d}>
-                      {d}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="text-[11px] font-medium text-muted-foreground">
-                  Employee
-                </label>
-                <select
-                  value={filterEmployeeId}
-                  onChange={(e) => setFilterEmployeeId(e.target.value)}
-                  className="mt-1 h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
-                >
-                  <option value="">All Employees</option>
-                  {employees.map((e) => (
-                    <option key={e.id} value={e.id}>
-                      {e.full_name} ({e.employee_code})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="text-[11px] font-medium text-muted-foreground">
-                  Status
-                </label>
-                <select
-                  value={filterStatus}
-                  onChange={(e) => setFilterStatus(e.target.value)}
-                  className="mt-1 h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
-                >
-                  <option value="">All Statuses</option>
-                  <option value="present">Present</option>
-                  <option value="late">Late</option>
-                  <option value="checked_out">Checked Out</option>
-                  <option value="absent">Absent</option>
-                </select>
-              </div>
-            </div>
-          )}
-
-          {!showRawScans ? (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-border bg-muted/20 text-[11px] uppercase tracking-wider text-muted-foreground">
-                    <th className="px-3 py-2.5">Date</th>
-                    <th className="px-3 py-2.5">Employee</th>
-                    <th className="px-3 py-2.5">Dept</th>
-                    <th className="px-3 py-2.5">Status</th>
-                    <th className="px-3 py-2.5">First In</th>
-                    <th className="px-3 py-2.5">Last Out</th>
-                    <th className="px-3 py-2.5">Late</th>
-                    <th className="px-3 py-2.5">Worked</th>
-                    <th className="px-3 py-2.5 text-right">Adjust</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {records.map((rec) => (
-                    <tr key={rec.id}>
-                      <td className="px-3 py-2.5 font-mono">
-                        {rec.attendance_date}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <div className="font-semibold text-foreground">
-                          {rec.employeeName}
-                        </div>
-                        <div className="font-mono text-[11px] text-muted-foreground">
-                          {rec.employeeCode}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 text-muted-foreground">
-                        {rec.department}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <div className="flex items-center gap-1.5">
-                          <Badge
-                            variant={statusBadgeVariant(rec.status)}
-                            size="sm"
-                          >
-                            {rec.status.replace("_", " ")}
-                          </Badge>
-                          {rec.is_manually_adjusted && (
-                            <Badge variant="outline" size="sm">
-                              Adjusted
-                            </Badge>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 font-mono">
-                        {formatShortTime(rec.first_check_in_at)}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono">
-                        {formatShortTime(rec.last_check_out_at)}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-amber-600 dark:text-amber-400">
-                        {rec.late_minutes > 0 ? `${rec.late_minutes}m` : "—"}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono">
-                        {formatMinutesAsHours(rec.worked_minutes)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        {canManage && (
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            onClick={() => openManualAdjustment(rec)}
-                          >
-                            <RiEditLine className="mr-1 size-3" />
-                            Adjust
-                          </Button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-border bg-muted/20 text-[11px] uppercase tracking-wider text-muted-foreground">
-                    <th className="px-3.5 py-2.5">Server Timestamp</th>
-                    <th className="px-3.5 py-2.5">Card UID</th>
-                    <th className="px-3.5 py-2.5">Employee</th>
-                    <th className="px-3.5 py-2.5">Outcome</th>
-                    <th className="px-3.5 py-2.5">Notes</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {rawScans.map((sc) => (
-                    <tr key={sc.id}>
-                      <td className="px-3.5 py-2.5 font-mono">
-                        {new Date(sc.server_received_at).toLocaleString()}
-                      </td>
-                      <td className="px-3.5 py-2.5 font-mono font-semibold">
-                        {sc.card_uid}
-                      </td>
-                      <td className="px-3.5 py-2.5">
-                        {sc.employeeName || "Unknown / Unassigned"}
-                      </td>
-                      <td className="px-3.5 py-2.5">
-                        <Badge
-                          variant={scanBadgeVariant(sc.event_type)}
-                          size="sm"
-                        >
-                          {sc.event_type.replace(/_/g, " ")}
-                        </Badge>
-                      </td>
-                      <td className="px-3.5 py-2.5 text-muted-foreground">
-                        {sc.rejection_reason || "Accepted"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* =====================================================================
-          TAB 5: SCHEDULES, POLICY & HOLIDAYS
-         ===================================================================== */}
-      {activeTab === "schedules" && (
-        <div className="space-y-6 rounded-2xl border border-border bg-card p-6 shadow-xs">
-          <div>
-            <h2 className="text-base font-semibold text-foreground">
-              Attendance Policy, Shift Hours & Holidays
-            </h2>
-            <p className="text-xs text-muted-foreground">
-              Configure how card taps classify on-time check-ins, late arrivals, check-outs, and debounce intervals.
-            </p>
-          </div>
-
-          <div className="grid gap-4 sm:grid-cols-3">
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">
-                Work Start Time
-              </label>
-              <Input
-                type="time"
-                value={workStartTime}
-                onChange={(e) => setWorkStartTime(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">
-                Work End Time
-              </label>
-              <Input
-                type="time"
-                value={workEndTime}
-                onChange={(e) => setWorkEndTime(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">
-                Attendance Scan Mode
-              </label>
-              <select
-                value={attendanceMode}
-                onChange={(e) =>
-                  setAttendanceMode(
-                    e.target.value as "check_in_out" | "check_in_only"
-                  )
-                }
-                className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
-              >
-                <option value="check_in_out">
-                  Check-In + Check-Out (First tap In, later tap Out)
-                </option>
-                <option value="check_in_only">
-                  Check-In Only (Single arrival scan per day)
-                </option>
-              </select>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">
-                Late Arrival Grace Period (Minutes)
-              </label>
-              <Input
-                type="number"
-                min={0}
-                max={240}
-                value={lateGraceMinutes}
-                onChange={(e) => setLateGraceMinutes(Number(e.target.value))}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">
-                Min Check-In → Check-Out Gap (Minutes)
-              </label>
-              <Input
-                type="number"
-                min={1}
-                max={240}
-                value={minCheckoutIntervalMinutes}
-                onChange={(e) =>
-                  setMinCheckoutIntervalMinutes(Number(e.target.value))
-                }
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-foreground">
-                ESP32 Duplicate Tap Cooldown (Seconds)
-              </label>
-              <Input
-                type="number"
-                min={1}
-                max={60}
-                value={scanDebounceSeconds}
-                onChange={(e) => setScanDebounceSeconds(Number(e.target.value))}
-              />
-            </div>
-          </div>
-
-          {/* Working Days */}
-          <div className="space-y-2">
-            <label className="text-xs font-medium text-foreground">
-              Scheduled Working Days
-            </label>
-            <div className="flex flex-wrap gap-2">
-              {DAY_LABELS.map((label, dayIdx) => {
-                const active = workingDays.includes(dayIdx);
-                return (
-                  <Button
-                    key={label}
-                    type="button"
-                    size="sm"
-                    variant={active ? "default" : "outline"}
-                    onClick={() =>
-                      setWorkingDays((prev) =>
-                        prev.includes(dayIdx)
-                          ? prev.filter((d) => d !== dayIdx)
-                          : [...prev, dayIdx].sort()
-                      )
-                    }
-                  >
-                    {label}
-                  </Button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Holidays Calendar */}
-          <div className="space-y-3 rounded-xl border border-border bg-muted/15 p-4">
-            <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-              <RiBuilding2Line className="size-4 text-teal-500" />
-              Company Holidays ({holidays.length})
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                type="date"
-                value={newHolidayDate}
-                onChange={(e) => setNewHolidayDate(e.target.value)}
-                className="h-8 w-40 text-xs"
-              />
-              <Input
-                value={newHolidayName}
-                onChange={(e) => setNewHolidayName(e.target.value)}
-                placeholder="Holiday name (e.g., Independence Day)"
-                className="h-8 w-64 text-xs"
-              />
-              <Button
-                size="sm"
                 variant="outline"
-                onClick={() => {
-                  if (!newHolidayDate || !newHolidayName.trim()) return;
-                  setHolidays((prev) => [
-                    ...prev,
-                    {
-                      id: crypto.randomUUID(),
-                      holidayDate: newHolidayDate,
-                      name: newHolidayName.trim(),
-                      isRecurringAnnual: false,
-                    },
-                  ]);
-                  setNewHolidayDate("");
-                  setNewHolidayName("");
-                }}
+                onClick={() => setRevealUids((prev) => !prev)}
               >
-                Add Holiday
+                {revealUids ? (
+                  <>
+                    <RiEyeOffLine className="mr-1.5 size-3.5" />
+                    Mask Card IDs
+                  </>
+                ) : (
+                  <>
+                    <RiEyeLine className="mr-1.5 size-3.5" />
+                    Reveal Card IDs
+                  </>
+                )}
               </Button>
-            </div>
-            {holidays.length > 0 && (
-              <div className="flex flex-wrap gap-2 pt-1">
-                {holidays.map((h) => (
-                  <span
-                    key={h.id}
-                    className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-2.5 py-1 text-xs"
-                  >
-                    <span className="font-mono">{h.holidayDate}</span>
-                    <span>{h.name}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setHolidays((prev) => prev.filter((x) => x.id !== h.id))
-                      }
-                      className="text-muted-foreground hover:text-destructive"
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {canManage && (
-            <div className="flex justify-end border-t border-border pt-4">
-              <Button
-                disabled={savingPolicy}
-                onClick={() => void handleSavePolicy()}
-              >
-                {savingPolicy ? "Saving Policy..." : "Save Schedules & Policy"}
-              </Button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* =====================================================================
-          TAB 6: REPORTS & EXPORT
-         ===================================================================== */}
-      {activeTab === "reports" && (
-        <div className="space-y-5 rounded-2xl border border-border bg-card p-6 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-foreground">
-                Attendance Analytics & CSV Export
-              </h2>
-              <p className="text-xs text-muted-foreground">
-                Generate daily, weekly, or monthly attendance summaries and export clean spreadsheets.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  setDateFrom(todayIso);
-                  setDateTo(todayIso);
-                }}
-              >
-                Today
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const weekAgo = new Date(
-                    Date.now() - 6 * 24 * 3600 * 1000
-                  )
-                    .toISOString()
-                    .slice(0, 10);
-                  setDateFrom(weekAgo);
-                  setDateTo(todayIso);
-                }}
-              >
-                Last 7 Days
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  setDateFrom(monthStartIso);
-                  setDateTo(todayIso);
-                }}
-              >
-                This Month
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => window.print()}
-              >
-                <RiPrinterLine className="mr-1.5 size-4" />
-                Print
-              </Button>
-              <Button size="sm" onClick={() => void handleDownloadCsv()}>
-                <RiDownload2Line className="mr-1.5 size-4" />
-                Download CSV
+              <Button size="sm" variant="outline" onClick={() => void loadWorkspace()}>
+                <RiRefreshLine className="size-3.5" />
               </Button>
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-3">
-            <div>
-              <label className="text-[11px] font-medium text-muted-foreground">
-                Report Start Date
-              </label>
-              <Input
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-                className="mt-1 h-8 text-xs"
-              />
-            </div>
-            <div>
-              <label className="text-[11px] font-medium text-muted-foreground">
-                Report End Date
-              </label>
-              <Input
-                type="date"
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-                className="mt-1 h-8 text-xs"
-              />
-            </div>
-            <div>
-              <label className="text-[11px] font-medium text-muted-foreground">
-                Department Filter
-              </label>
-              <select
-                value={filterDepartment}
-                onChange={(e) => setFilterDepartment(e.target.value)}
-                className="mt-1 h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
-              >
-                <option value="">All Departments</option>
-                {departments.map((d) => (
-                  <option key={d} value={d}>
-                    {d}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto rounded-2xl border border-border bg-card">
             <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-border bg-muted/20 text-[11px] uppercase tracking-wider text-muted-foreground">
-                  <th className="px-3.5 py-2.5">Employee ID</th>
-                  <th className="px-3.5 py-2.5">Employee Name</th>
-                  <th className="px-3.5 py-2.5">Department</th>
-                  <th className="px-3.5 py-2.5">Days Present</th>
-                  <th className="px-3.5 py-2.5">Days Late</th>
-                  <th className="px-3.5 py-2.5">Days Absent</th>
-                  <th className="px-3.5 py-2.5">Total Late Mins</th>
-                  <th className="px-3.5 py-2.5">Total Worked Hours</th>
+              <thead className="border-b border-border bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground">
+                <tr>
+                  <th className="px-4 py-3">User</th>
+                  <th className="px-4 py-3">Employee ID</th>
+                  <th className="px-4 py-3">RFID Card</th>
+                  <th className="px-4 py-3">Server Timestamp</th>
+                  <th className="px-4 py-3">Result</th>
+                  <th className="px-4 py-3">Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border">
-                {employeeReportSummary.map((s) => (
-                  <tr key={s.employeeId}>
-                    <td className="px-3.5 py-2.5 font-mono font-semibold">
-                      {s.employeeCode}
-                    </td>
-                    <td className="px-3.5 py-2.5 font-semibold text-foreground">
-                      {s.employeeName}
-                    </td>
-                    <td className="px-3.5 py-2.5 text-muted-foreground">
-                      {s.department}
-                    </td>
-                    <td className="px-3.5 py-2.5 font-mono text-emerald-600 dark:text-emerald-400">
-                      {s.presentDays}
-                    </td>
-                    <td className="px-3.5 py-2.5 font-mono text-amber-600 dark:text-amber-400">
-                      {s.lateDays}
-                    </td>
-                    <td className="px-3.5 py-2.5 font-mono text-rose-600 dark:text-rose-400">
-                      {s.absentDays}
-                    </td>
-                    <td className="px-3.5 py-2.5 font-mono">{s.lateMinutes}m</td>
-                    <td className="px-3.5 py-2.5 font-mono font-semibold">
-                      {formatMinutesAsHours(s.workedMinutes)}
+              <tbody className="divide-y divide-border/70">
+                {paginatedLogs.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-10 text-center text-muted-foreground">
+                      No attendance records match the current filters.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  paginatedLogs.map((ev) => (
+                    <tr key={ev.id} className="hover:bg-muted/20">
+                      <td className="px-4 py-3 font-medium text-foreground">
+                        {ev.employeeName ?? "Unknown"}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-muted-foreground">
+                        {ev.employeeCode ?? "—"}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-muted-foreground">
+                        {maskCardUid(ev.card_uid, revealUids)}
+                      </td>
+                      <td className="px-4 py-3 text-muted-foreground">
+                        {formatServerTimestamp(ev.server_received_at)}
+                      </td>
+                      <td className="px-4 py-3 capitalize text-foreground">
+                        {ev.event_type.replace("_", " ")}
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge
+                          variant={ev.accepted ? "success" : "warning"}
+                          size="sm"
+                        >
+                          {ev.accepted ? "Recorded" : "Denied"}
+                        </Badge>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
+
+          {/* Pagination */}
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span>
+              Showing {paginatedLogs.length} of {filteredLogs.length} records
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={logPage <= 1}
+                onClick={() => setLogPage((p) => Math.max(1, p - 1))}
+              >
+                Previous
+              </Button>
+              <span>
+                Page {logPage} of {totalLogPages}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={logPage >= totalLogPages}
+                onClick={() => setLogPage((p) => Math.min(totalLogPages, p + 1))}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
         </div>
       )}
 
-      {/* =====================================================================
-          TAB 7: BOARD & HARDWARE
-         ===================================================================== */}
-      {activeTab === "hardware" && (
-        <div className="space-y-6">
-          {/* Board Telemetry & Lifecycle Actions */}
-          <div className="rounded-2xl border border-border bg-card p-6 shadow-xs">
-            <div className="flex flex-wrap items-start justify-between gap-3">
+      {/* SECTION 4: SETTINGS */}
+      {section === "settings" && (
+        <div className="space-y-6" data-testid="attendly-section-settings">
+          {/* 4.1 Board */}
+          <section className="space-y-3 rounded-2xl border border-border bg-card p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-foreground">
-                  Dedicated ESP32 Reader Hardware
-                </h2>
+                <h2 className="text-sm font-semibold text-foreground">Board</h2>
                 <p className="text-xs text-muted-foreground">
-                  Live telemetry, GPIO pin configuration, OTA firmware updates, and zero-data-loss board replacement.
+                  Assigned ESP32 terminal. Replacing a broken board preserves all users, RFID
+                  cards, and attendance history.
                 </p>
               </div>
+              {canManage && (
+                <Button size="sm" variant="outline" onClick={() => setReplaceBoardOpen(true)}>
+                  <RiCpuLine className="mr-1.5 size-4" />
+                  Replace Board
+                </Button>
+              )}
+            </div>
+            <div className="grid gap-3 rounded-xl border border-border/70 bg-muted/30 p-4 text-xs sm:grid-cols-3">
+              <div>
+                <div className="text-muted-foreground">Assigned Board</div>
+                <div className="font-semibold text-foreground">
+                  {detail.board?.board_model ?? "Unassigned"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Connection Status</div>
+                <Badge variant={boardOnline ? "success" : "outline"} size="sm">
+                  {boardOnline ? "Online" : "Offline"}
+                </Badge>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Chip / IP</div>
+                <div className="font-mono text-foreground">
+                  {detail.board?.chip_variant ?? "—"} · {detail.board?.local_ip ?? "—"}
+                </div>
+              </div>
+            </div>
+          </section>
 
-              <div className="flex flex-wrap items-center gap-2">
+          {/* 4.2 Wiring and Pins */}
+          {detail.boardSpec && (
+            <section className="space-y-4 rounded-2xl border border-border bg-card p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-foreground">Wiring and Pins</h2>
+                  <p className="text-xs text-muted-foreground">
+                    Edit GPIO assignments using the HomecoreOS pin-management modal.
+                  </p>
+                </div>
+                {canManage && (
+                  <Button
+                    size="sm"
+                    disabled={savingPins || !settingsPinValidation?.valid}
+                    onClick={() => void handleSavePins()}
+                  >
+                    <RiCheckLine className="mr-1.5 size-4" />
+                    {savingPins ? "Saving..." : "Save Wiring Changes"}
+                  </Button>
+                )}
+              </div>
+
+              {settingsWiringPlan && (
+                <ProjectBoardWiringDiagram
+                  boardSpec={detail.boardSpec}
+                  wiringPlan={settingsWiringPlan}
+                />
+              )}
+
+              {settingsPinValidation && !settingsPinValidation.valid && (
+                <StatusAlert tone="danger" title="Invalid pin configuration">
+                  <ul className="list-disc pl-4 text-xs">
+                    {settingsPinValidation.errors.map((e, i) => (
+                      <li key={i}>{e.message}</li>
+                    ))}
+                  </ul>
+                </StatusAlert>
+              )}
+
+              <div className="divide-y divide-border/70 rounded-xl border border-border">
+                {ATTENDLY_PIN_FIELDS.filter(
+                  (f) => !f.optional || detail.project.display_type !== "none"
+                ).map((field) => {
+                  const assigned = editPinConfig[field.key];
+                  return (
+                    <div
+                      key={field.key}
+                      className="flex items-center justify-between px-4 py-2.5 text-xs"
+                    >
+                      <span className="font-medium text-foreground">{field.label}</span>
+                      <div className="flex items-center gap-2">
+                        <Badge variant="outline" size="sm" className="font-mono">
+                          {assigned !== null && assigned !== undefined ? `GPIO ${assigned}` : "—"}
+                        </Badge>
+                        {canManage && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setEditingPinField(field)}
+                          >
+                            Change Pin
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* 4.3 Firmware & 4.4 Recovery and Repair */}
+          <div className="grid gap-4 md:grid-cols-2">
+            <section className="space-y-3 rounded-2xl border border-border bg-card p-5">
+              <div className="flex items-center gap-2">
+                <RiHardDrive2Line className="size-4 text-teal-600 dark:text-teal-400" />
+                <h2 className="text-sm font-semibold text-foreground">Firmware</h2>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Current version:{" "}
+                <span className="font-mono font-semibold text-foreground">
+                  HomecoreOS-Access{" "}
+                  {detail.board?.firmware_version ??
+                    detail.project.installed_firmware_version ??
+                    "Unknown"}
+                </span>
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {accessReleases.length > 0
+                  ? `${accessReleases.length} compatible HomecoreOS-Access release(s) available.`
+                  : "Use the HomecoreOS USB flasher to update HomecoreOS-Access."}
+              </p>
+              {canManage && (
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={async () => {
-                    const res = await apiFetch<{
-                      ok: boolean;
-                      dispatchedOverMqtt: boolean;
-                      hardwareTestStatus: string;
-                    }>(`/api/projects/${projectId}/hardware-test`, {
-                      method: "POST",
-                    });
-                    toast.info(
-                      res.dispatchedOverMqtt
-                        ? "Hardware self-test dispatched to the ESP32 reader over MQTT."
-                        : "Hardware self-test queued; the board will run it when it reconnects."
-                    );
+                  onClick={() => {
+                    setSetupModalView("flash");
+                    setSetupModalOpen(true);
                   }}
                 >
-                  <RiPlayCircleLine className="mr-1.5 size-4" />
-                  Hardware Self-Test
+                  <RiUsbLine className="mr-1.5 size-4" />
+                  Update Firmware via USB
                 </Button>
-                {canManage && (
-                  <Button
-                    size="sm"
-                    onClick={() => setReplaceDialogOpen(true)}
-                  >
-                    <RiSwapBoxLine className="mr-1.5 size-4" />
-                    Replace ESP32 Board
-                  </Button>
-                )}
-              </div>
-            </div>
+              )}
+            </section>
 
-            <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-              <div className="rounded-xl border border-border bg-muted/20 p-3.5">
-                <div className="text-[11px] text-muted-foreground">Board Model</div>
-                <div className="mt-1 text-xs font-semibold text-foreground">
-                  {board?.board_model ?? "Unassigned"}
-                </div>
+            <section className="space-y-3 rounded-2xl border border-border bg-card p-5">
+              <div className="flex items-center gap-2">
+                <RiToolsLine className="size-4 text-teal-600 dark:text-teal-400" />
+                <h2 className="text-sm font-semibold text-foreground">Recovery and Repair</h2>
               </div>
-              <div className="rounded-xl border border-border bg-muted/20 p-3.5">
-                <div className="text-[11px] text-muted-foreground">
-                  Firmware Family
-                </div>
-                <div className="mt-1 font-mono text-xs font-semibold text-foreground">
-                  {board?.reported_firmware_family ?? "homecoreos-access"} (v
-                  {board?.firmware_version ??
-                    project.installed_firmware_version ??
-                    "1.0.0"}
-                  )
-                </div>
-              </div>
-              <div className="rounded-xl border border-border bg-muted/20 p-3.5">
-                <div className="text-[11px] text-muted-foreground">
-                  Connection & RSSI
-                </div>
-                <div className="mt-1 text-xs font-semibold text-foreground">
-                  {boardOnline ? "Online" : "Offline"}
-                  {board?.wifi_rssi !== null && board?.wifi_rssi !== undefined
-                    ? ` (${board.wifi_rssi} dBm)`
-                    : ""}
-                </div>
-              </div>
-              <div className="rounded-xl border border-border bg-muted/20 p-3.5">
-                <div className="text-[11px] text-muted-foreground">
-                  Pairing Status
-                </div>
-                <div className="mt-1 text-xs font-semibold text-foreground">
-                  {board?.pairing_status ?? "pending"}
-                </div>
-              </div>
-              <div className="rounded-xl border border-border bg-muted/20 p-3.5">
-                <div className="text-[11px] text-muted-foreground">
-                  Last Heartbeat
-                </div>
-                <div className="mt-1 text-xs font-semibold text-foreground">
-                  {board?.last_communication_at
-                    ? formatShortTime(board.last_communication_at)
-                    : "—"}
-                </div>
-              </div>
-            </div>
-
-            {/* Dedicated HomecoreOS-Access OTA Releases */}
-            {accessReleases.length > 0 && canManage && (
-              <div className="mt-5 rounded-xl border border-border bg-muted/15 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                    <RiHardDrive2Line className="size-4 text-teal-500" />
-                    Available HomecoreOS-Access OTA Releases
-                  </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={otaBusy || !boardOnline}
-                    onClick={() =>
-                      void handleTriggerProjectOta(accessReleases[0].id)
-                    }
-                  >
-                    <RiRefreshLine className="mr-1.5 size-3.5" />
-                    Update to v{accessReleases[0].version}
-                  </Button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Interactive Pinout & Wiring Reference */}
-          {boardSpec && hwWiringPlan && (
-            <div className="space-y-4 rounded-2xl border border-border bg-card p-6 shadow-xs">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-base font-semibold text-foreground">
-                    Pin Configuration & Wiring Schematic
-                  </h3>
-                  <p className="text-xs text-muted-foreground">
-                    Modify peripheral GPIOs or enable an external OLED/LCD screen. Changes push automatically to your ESP32 over MQTT.
-                  </p>
-                </div>
-                {canManage && (
-                  <Button
-                    size="sm"
-                    disabled={savingHwPins || !hwWiringPlan.valid}
-                    onClick={() => void handleSaveHardwareConfig()}
-                  >
-                    {savingHwPins ? "Syncing..." : "Save & Sync Pinout to Board"}
-                  </Button>
-                )}
-              </div>
-
-              <div className="grid gap-3 rounded-xl border border-border bg-muted/20 p-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-foreground">
-                    I2C Status Display
-                  </label>
-                  <select
-                    value={hwDisplayType}
-                    onChange={(e) =>
-                      setHwDisplayType(e.target.value as AttendlyDisplayType)
-                    }
-                    className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value="none">None</option>
-                    <option value="ssd1306_oled">SSD1306 I2C OLED</option>
-                    <option value="hd44780_i2c">HD44780 16x2 I2C LCD</option>
-                  </select>
-                </div>
-
-                {template.pinRoles
-                  .filter(
-                    (req) =>
-                      req.required ||
-                      (hwDisplayType !== "none" && req.enabledWhenDisplay)
-                  )
-                  .map((req) => (
-                    <div key={req.role} className="space-y-1">
-                      <label className="text-xs font-semibold text-foreground">
-                        {req.componentName} · {req.terminalLabel}
-                      </label>
-                      <select
-                        value={hwPins[req.role] ?? ""}
-                        onChange={(e) =>
-                          setHwPins((prev) => ({
-                            ...prev,
-                            [req.role]: Number(e.target.value),
-                          }))
-                        }
-                        className="h-9 w-full rounded-md border border-input bg-background px-2.5 font-mono text-xs"
-                      >
-                        {boardSpec.gpio_definitions
-                          .filter(
-                            (g) =>
-                              !g.restrictions.reserved &&
-                              !g.restrictions.flash_psram_conflict &&
-                              (req.direction === "input"
-                                ? g.capabilities.digital_in
-                                : g.capabilities.digital_out)
-                          )
-                          .map((g) => (
-                            <option key={g.pin} value={g.pin}>
-                              {g.board_pin_name || g.label} (GPIO{g.pin})
-                            </option>
-                          ))}
-                      </select>
-                    </div>
-                  ))}
-              </div>
-
-              <ProjectBoardWiringDiagram
-                boardSpec={boardSpec}
-                wiringPlan={hwWiringPlan}
-              />
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* =====================================================================
-          TAB 8: PROJECT SETTINGS & AUDIT LOG
-         ===================================================================== */}
-      {activeTab === "settings" && (
-        <div className="space-y-6">
-          <div className="space-y-4 rounded-2xl border border-border bg-card p-6 shadow-xs">
-            <h2 className="text-base font-semibold text-foreground">
-              General Project Settings
-            </h2>
-
-            <div className="grid gap-4 sm:grid-cols-3">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-foreground">
-                  Project Name
-                </label>
-                <Input
-                  value={settingsName}
-                  onChange={(e) => setSettingsName(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-foreground">
-                  Location Label
-                </label>
-                <Input
-                  value={settingsLocation}
-                  onChange={(e) => setSettingsLocation(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-foreground">
-                  IANA Timezone
-                </label>
-                <Input
-                  value={settingsTimezone}
-                  onChange={(e) => setSettingsTimezone(e.target.value)}
-                />
-              </div>
-            </div>
-
-            {canManage && (
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+              <p className="text-xs text-muted-foreground">
+                Repair Wi-Fi credentials or recover an offline board using the HomecoreOS
+                BLE/Wi-Fi/USB recovery system. Your project identity, users, and logs are preserved.
+              </p>
+              {canManage && (
                 <Button
-                  variant="outline"
-                  disabled={savingSettings}
-                  onClick={() =>
-                    void handleSaveProjectSettings(
-                      project.status === "paused" ? "active" : "paused"
-                    )
-                  }
-                >
-                  {project.status === "paused"
-                    ? "Resume Attendance Scanning"
-                    : "Pause Attendance Scanning"}
-                </Button>
-
-                <Button
-                  disabled={savingSettings || !settingsName.trim()}
-                  onClick={() => void handleSaveProjectSettings()}
-                >
-                  {savingSettings ? "Saving..." : "Save Settings"}
-                </Button>
-              </div>
-            )}
-          </div>
-
-          {/* Operational & Audit Events Log */}
-          <div className="rounded-2xl border border-border bg-card p-6 shadow-xs">
-            <h3 className="text-sm font-semibold text-foreground">
-              Project Operational & Audit Trail
-            </h3>
-            <div className="mt-3 space-y-2">
-              {detail.events.slice(0, 15).map((ev) => (
-                <div
-                  key={ev.id}
-                  className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-muted/20 px-3.5 py-2 text-xs"
-                >
-                  <div>
-                    <span className="font-semibold text-foreground">
-                      {ev.summary}
-                    </span>
-                    <span className="ml-2 font-mono text-[11px] text-muted-foreground">
-                      [{ev.action}]
-                    </span>
-                  </div>
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {new Date(ev.created_at).toLocaleString()}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Danger Zone */}
-          {canManage && (
-            <div className="rounded-2xl border border-destructive/40 bg-destructive/5 p-6">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-semibold text-destructive">
-                    Delete Project & Deauthorize Board
-                  </h3>
-                  <p className="text-xs text-muted-foreground">
-                    Permanently deletes this Attendly project, revokes ESP32 MQTT & bearer credentials, and removes attendance records.
-                  </p>
-                </div>
-                <Button
-                  variant="destructive"
                   size="sm"
-                  onClick={() => setDeleteConfirmOpen(true)}
+                  variant="outline"
+                  onClick={() => {
+                    setSetupModalView("recover");
+                    setSetupModalOpen(true);
+                  }}
                 >
+                  <RiShieldCheckLine className="mr-1.5 size-4" />
+                  Open Recovery &amp; Repair
+                </Button>
+              )}
+            </section>
+          </div>
+
+          {/* 4.5 Attendance Data */}
+          <section className="space-y-3 rounded-2xl border border-amber-500/30 bg-card p-5">
+            <div className="flex items-center gap-2">
+              <RiAlertLine className="size-4 text-amber-500" />
+              <h2 className="text-sm font-semibold text-foreground">Attendance Data</h2>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Resetting the attendance log permanently deletes historical scan events and daily
+              attendance records for this project.{" "}
+              <strong className="text-foreground">
+                Registered users and RFID card assignments are NOT deleted.
+              </strong>
+            </p>
+            {canManage && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="border-amber-500/50 text-amber-700 hover:bg-amber-500/10 dark:text-amber-400"
+                onClick={() => setResetLogOpen(true)}
+                data-testid="reset-attendance-log-btn"
+              >
+                Reset Attendance Log
+              </Button>
+            )}
+          </section>
+
+          {/* 4.6 Project Management */}
+          <section className="space-y-4 rounded-2xl border border-destructive/30 bg-card p-5">
+            <h2 className="text-sm font-semibold text-foreground">Project Management</h2>
+
+            <div className="flex flex-wrap items-end gap-2 max-w-md">
+              <div className="flex-1 space-y-1">
+                <label className="text-xs font-medium text-foreground">Project Name</label>
+                <Input
+                  value={renameValue}
+                  onChange={(e) => setRenameValue(e.target.value)}
+                />
+              </div>
+              {canManage && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={renaming || !renameValue.trim()}
+                  onClick={() => void handleRenameProject()}
+                >
+                  {renaming ? "Saving..." : "Rename"}
+                </Button>
+              )}
+            </div>
+
+            <div className="border-t border-border/70 pt-4 space-y-2">
+              <p className="text-xs text-muted-foreground">
+                Deleting this project permanently removes the project instance, registered users,
+                RFID card assignments, and attendance logs. This is separate from board reset or
+                firmware operations and will not erase your ESP32 board.
+              </p>
+              {canManage && (
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  onClick={() => setDeleteProjectOpen(true)}
+                >
+                  <RiDeleteBinLine className="mr-1.5 size-4" />
                   Delete Project
                 </Button>
-              </div>
+              )}
             </div>
-          )}
+          </section>
         </div>
       )}
 
-      {/* =====================================================================
-          MODALS
-         ===================================================================== */}
-
-      {/* Add / Edit Employee Modal */}
-      <Dialog open={employeeModalOpen} onOpenChange={setEmployeeModalOpen}>
-        <DialogContent className="sm:max-w-md">
+      {/* Add / Edit User Dialog */}
+      <Dialog open={userDialogOpen} onOpenChange={setUserDialogOpen}>
+        <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>
-              {editingEmployee ? "Edit Employee" : "Add Employee"}
-            </DialogTitle>
+            <DialogTitle>{editingUser ? "Edit User" : "Add User"}</DialogTitle>
             <DialogDescription>
-              Register an employee profile to assign an RFID badge and track attendance.
+              Manage user details for Attendly attendance tracking.
             </DialogDescription>
           </DialogHeader>
-
-          <div className="grid gap-3 py-2 sm:grid-cols-2">
+          <div className="space-y-3">
             <div className="space-y-1">
-              <label className="text-xs font-medium">Employee ID *</label>
+              <label className="text-xs font-medium">Full Name</label>
               <Input
-                value={empCode}
-                onChange={(e) => setEmpCode(e.target.value)}
-                placeholder="EMP-001"
+                value={userFullName}
+                onChange={(e) => setUserFullName(e.target.value)}
+                placeholder="Jane Doe"
               />
             </div>
             <div className="space-y-1">
-              <label className="text-xs font-medium">Status</label>
-              <select
-                value={empStatus}
-                onChange={(e) =>
-                  setEmpStatus(e.target.value as "active" | "inactive")
-                }
-                className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
-              >
-                <option value="active">Active</option>
-                <option value="inactive">Inactive</option>
-              </select>
-            </div>
-            <div className="space-y-1 sm:col-span-2">
-              <label className="text-xs font-medium">Full Name *</label>
+              <label className="text-xs font-medium">Employee / User ID</label>
               <Input
-                value={empName}
-                onChange={(e) => setEmpName(e.target.value)}
-                placeholder="Ayesha Rahman"
+                value={userCode}
+                onChange={(e) => setUserCode(e.target.value)}
+                placeholder="EMP-001 (auto-generated if blank)"
               />
             </div>
             <div className="space-y-1">
               <label className="text-xs font-medium">Department</label>
               <Input
-                value={empDept}
-                onChange={(e) => setEmpDept(e.target.value)}
+                value={userDepartment}
+                onChange={(e) => setUserDepartment(e.target.value)}
                 placeholder="Engineering"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Role / Title</label>
-              <Input
-                value={empRole}
-                onChange={(e) => setEmpRole(e.target.value)}
-                placeholder="Firmware Engineer"
               />
             </div>
             <div className="space-y-1">
               <label className="text-xs font-medium">Email</label>
               <Input
                 type="email"
-                value={empEmail}
-                onChange={(e) => setEmpEmail(e.target.value)}
-                placeholder="ayesha@company.com"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Phone</label>
-              <Input
-                value={empPhone}
-                onChange={(e) => setEmpPhone(e.target.value)}
-                placeholder="+880..."
+                value={userEmail}
+                onChange={(e) => setUserEmail(e.target.value)}
+                placeholder="jane@example.com"
               />
             </div>
           </div>
-
           <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setEmployeeModalOpen(false)}
-            >
+            <Button variant="outline" onClick={() => setUserDialogOpen(false)}>
               Cancel
             </Button>
-            <Button
-              disabled={savingEmployee}
-              onClick={() => void handleSaveEmployee()}
-            >
-              {savingEmployee ? "Saving..." : "Save Employee"}
+            <Button disabled={savingUser || !userFullName.trim()} onClick={() => void handleSaveUser()}>
+              {savingUser ? "Saving..." : editingUser ? "Save Changes" : "Add User"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* Live ESP32 RFID Card Tap Enrollment Modal */}
+      {/* Register / Replace RFID Card Dialog */}
       <Dialog
-        open={enrollModalOpen}
-        onOpenChange={(open) => {
-          if (!open) void handleCancelLiveEnrollment();
-        }}
+        open={Boolean(cardTargetUser)}
+        onOpenChange={(open) => !open && setCardTargetUser(null)}
       >
-        <DialogContent className="sm:max-w-md">
+        <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Enroll RFID Card via ESP32 Reader</DialogTitle>
+            <DialogTitle>
+              {cardTargetUser?.activeCard ? "Replace RFID Card" : "Register RFID Card"}
+            </DialogTitle>
             <DialogDescription>
-              Select an employee, start live capture, and hold the 13.56 MHz card or keyfob against your MFRC522 reader.
+              Assign an RFID card to {cardTargetUser?.full_name}. Duplicate card assignments are
+              blocked automatically.
             </DialogDescription>
           </DialogHeader>
-
-          <div className="space-y-4 py-2">
-            <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-foreground">
-                Target Employee
-              </label>
-              <select
-                value={enrollEmployeeId}
-                disabled={activeEnrollment?.status === "awaiting_scan"}
-                onChange={(e) => setEnrollEmployeeId(e.target.value)}
-                className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
-              >
-                <option value="">Select employee...</option>
-                {employees
-                  .filter((e) => e.status === "active")
-                  .map((e) => (
-                    <option key={e.id} value={e.id}>
-                      {e.full_name} ({e.employee_code})
-                      {e.activeCard ? ` — Replaces ${e.activeCard.card_uid}` : ""}
-                    </option>
-                  ))}
-              </select>
-            </div>
-
-            {activeEnrollment?.status === "awaiting_scan" && (
-              <div className="rounded-2xl border border-teal-500/40 bg-teal-500/10 p-6 text-center">
-                <RiRfidLine className="mx-auto size-10 animate-pulse text-teal-600 dark:text-teal-400" />
-                <div className="mt-2 text-sm font-semibold text-foreground">
-                  Waiting for Card Tap on ESP32 Reader...
+          <div className="space-y-4">
+            {cardTargetUser && (
+              <div className="rounded-xl border border-border/70 bg-muted/30 p-3.5 space-y-2">
+                <div className="text-xs font-medium text-foreground">
+                  Option 1: Live Tap on ESP32 Reader
                 </div>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Hold any unassigned 13.56 MHz card within 3 cm of the MFRC522 antenna. The buzzer will sound a 3-note chime immediately upon enrollment.
-                </p>
+                <Button
+                  size="sm"
+                  className="w-full"
+                  disabled={liveEnrollActive || !boardOnline}
+                  onClick={() => void handleStartLiveEnrollment(cardTargetUser)}
+                >
+                  <RiRfidLine className="mr-1.5 size-4" />
+                  {liveEnrollActive ? "Waiting for card tap..." : "Start Live Card Enrollment"}
+                </Button>
+                {!boardOnline && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Board must be online for live tap enrollment.
+                  </p>
+                )}
               </div>
             )}
 
-            {activeEnrollment?.status === "completed" && (
-              <StatusAlert tone="success" title="RFID Card Enrolled!">
-                Card UID{" "}
-                <code className="font-mono font-bold">
-                  {activeEnrollment.scanned_card_uid}
-                </code>{" "}
-                is now active and linked.
-              </StatusAlert>
-            )}
-
-            {activeEnrollment?.status === "conflict" && (
-              <StatusAlert tone="danger" title="Duplicate Card Conflict">
-                {activeEnrollment.error_message ||
-                  "That RFID card is already assigned to another employee."}
-              </StatusAlert>
-            )}
-          </div>
-
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => void handleCancelLiveEnrollment()}
-            >
-              {activeEnrollment?.status === "completed" ? "Done" : "Close"}
-            </Button>
-            {activeEnrollment?.status !== "awaiting_scan" &&
-              activeEnrollment?.status !== "completed" && (
-                <Button
-                  disabled={!enrollEmployeeId || startingEnrollment}
-                  onClick={() => void handleStartLiveEnrollment()}
-                >
-                  {startingEnrollment ? (
-                    <>
-                      <RiLoader4Line className="mr-1.5 size-4 animate-spin" />
-                      Arming Reader...
-                    </>
-                  ) : (
-                    <>
-                      <RiRfidLine className="mr-1.5 size-4" />
-                      Arm ESP32 Reader (90s)
-                    </>
-                  )}
-                </Button>
-              )}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Manual Card UID Registration Modal */}
-      <Dialog open={manualCardOpen} onOpenChange={setManualCardOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Register RFID Card UID Manually</DialogTitle>
-            <DialogDescription>
-              Enter the 4-byte, 7-byte, or 10-byte hexadecimal UID printed on the badge.
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-3 py-2">
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Hex Card UID *</label>
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-foreground">
+                Option 2: Enter RFID Card UID Manually
+              </div>
               <Input
                 value={manualCardUid}
-                onChange={(e) => setManualCardUid(e.target.value.toUpperCase())}
-                placeholder="04A1B2C3"
-                className="font-mono"
+                onChange={(e) => setManualCardUid(e.target.value)}
+                placeholder="e.g. A1B2C3D4"
               />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Card Label</label>
               <Input
-                value={manualCardLabel}
-                onChange={(e) => setManualCardLabel(e.target.value)}
-                placeholder="Blue Keyfob #12"
+                value={cardLabel}
+                onChange={(e) => setCardLabel(e.target.value)}
+                placeholder="Card label (optional)"
               />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Assign to Employee</label>
-              <select
-                value={manualCardEmpId}
-                onChange={(e) => setManualCardEmpId(e.target.value)}
-                className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
-              >
-                <option value="">Leave Unassigned (Spare)</option>
-                {employees.map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {e.full_name} ({e.employee_code})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Card Technology</label>
-              <select
-                value={manualCardTech}
-                onChange={(e) =>
-                  setManualCardTech(e.target.value as AttendlyCardTech)
-                }
-                className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
-              >
-                <option value="mifare_classic_uid">MIFARE Classic 1K</option>
-                <option value="iso14443a_uid">ISO14443A UID</option>
-                <option value="ntag_uid">NTAG213 / 215 / 216</option>
-                <option value="desfire_aes_future">MIFARE DESFire</option>
-              </select>
             </div>
           </div>
-
           <DialogFooter>
-            <Button variant="outline" onClick={() => setManualCardOpen(false)}>
+            <Button variant="outline" onClick={() => setCardTargetUser(null)}>
               Cancel
             </Button>
             <Button
-              disabled={savingCard}
-              onClick={() => void handleSaveManualCard()}
+              disabled={enrollingCard || !manualCardUid.trim()}
+              onClick={() => void handleRegisterManualCard()}
             >
-              {savingCard ? "Registering..." : "Register Card"}
+              {enrollingCard ? "Registering..." : "Save RFID Card"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* Manual Attendance Adjustment Modal */}
-      <Dialog
-        open={Boolean(adjustRecord)}
-        onOpenChange={(open) => !open && setAdjustRecord(null)}
+      {/* Delete User Confirmation */}
+      <AlertDialog
+        open={Boolean(deleteUserTarget)}
+        onOpenChange={(open) => !open && setDeleteUserTarget(null)}
       >
-        <DialogContent className="sm:max-w-md">
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {deleteUserTarget?.full_name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This removes the user and deactivates their assigned RFID card.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={() => void handleDeleteUser()}
+            >
+              Delete User
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Reset Attendance Log Confirmation */}
+      <Dialog open={resetLogOpen} onOpenChange={setResetLogOpen}>
+        <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>Manual Attendance Adjustment</DialogTitle>
+            <DialogTitle>Reset Attendance Log</DialogTitle>
             <DialogDescription>
-              Adjust {adjustRecord?.employeeName}&apos;s record for{" "}
-              {adjustRecord?.attendance_date}. Every manual change is permanently logged in the audit trail.
+              This permanently clears all attendance scan logs and daily records for{" "}
+              <strong>{detail.project.name}</strong>. Registered users and RFID cards will NOT be
+              deleted. Type <strong>RESET</strong> to confirm.
             </DialogDescription>
           </DialogHeader>
-
-          <div className="space-y-3 py-2">
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Attendance Status</label>
-              <select
-                value={adjustStatus}
-                onChange={(e) =>
-                  setAdjustStatus(e.target.value as AttendlyDailyStatus)
-                }
-                className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
-              >
-                <option value="present">Present</option>
-                <option value="late">Late</option>
-                <option value="checked_out">Checked Out</option>
-                <option value="absent">Absent</option>
-              </select>
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Check-In Timestamp</label>
-              <Input
-                type="datetime-local"
-                value={adjustCheckIn}
-                onChange={(e) => setAdjustCheckIn(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">
-                Check-Out Timestamp (Optional)
-              </label>
-              <Input
-                type="datetime-local"
-                value={adjustCheckOut}
-                onChange={(e) => setAdjustCheckOut(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium">Audit Reason *</label>
-              <Input
-                value={adjustReason}
-                onChange={(e) => setAdjustReason(e.target.value)}
-                placeholder="e.g., Forgot badge at reception desk"
-              />
-            </div>
-          </div>
-
+          <Input
+            value={resetLogConfirm}
+            onChange={(e) => setResetLogConfirm(e.target.value)}
+            placeholder="Type RESET to confirm"
+          />
           <DialogFooter>
-            <Button variant="outline" onClick={() => setAdjustRecord(null)}>
-              Cancel
-            </Button>
-            <Button
-              disabled={savingAdjustment}
-              onClick={() => void handleSaveManualAdjustment()}
-            >
-              {savingAdjustment ? "Saving..." : "Apply Audited Adjustment"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Delete Project Confirmation Modal */}
-      <Dialog open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Delete {project.name}?</DialogTitle>
-            <DialogDescription>
-              This action permanently deletes the project, revokes your ESP32 board&apos;s credentials, and deletes all associated employees, RFID cards, and attendance records.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => setDeleteConfirmOpen(false)}
-            >
+            <Button variant="outline" onClick={() => setResetLogOpen(false)}>
               Cancel
             </Button>
             <Button
               variant="destructive"
-              disabled={deletingProject}
-              onClick={() => void handleDeleteProject()}
+              disabled={resettingLog || resetLogConfirm !== "RESET"}
+              onClick={() => void handleResetAttendanceLog()}
             >
-              {deletingProject ? "Deleting..." : "Permanently Delete Project"}
+              {resettingLog ? "Resetting..." : "Confirm Reset"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* Replace ESP32 Board Dialog */}
+      {/* Delete Project Confirmation */}
+      <AlertDialog open={deleteProjectOpen} onOpenChange={setDeleteProjectOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete "{detail.project.name}" permanently?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This deletes the project, all registered users, RFID cards, and attendance records.
+              Your ESP32 board hardware is not erased.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              disabled={deletingProject}
+              onClick={() => void handleDeleteProject()}
+            >
+              {deletingProject ? "Deleting..." : "Delete Project"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Reused HomecoreOS Pin-Management Modal */}
+      {detail.boardSpec && (
+        <ProjectPinEditorModal
+          open={Boolean(editingPinField)}
+          onClose={() => setEditingPinField(null)}
+          boardSpec={detail.boardSpec}
+          field={editingPinField}
+          pinConfig={editPinConfig}
+          onSavePin={handleSettingsPinChange}
+        />
+      )}
+
+      {/* Reused Replace Board Dialog */}
       <ReplaceBoardDialog
-        open={replaceDialogOpen}
-        onOpenChange={setReplaceDialogOpen}
-        projectId={project.id}
-        projectName={project.name}
-        template={template}
-        currentBoardModel={board?.board_model ?? null}
-        displayType={project.display_type}
+        open={replaceBoardOpen}
+        onOpenChange={setReplaceBoardOpen}
+        projectId={projectId}
+        projectName={detail.project.name}
+        template={detail.template}
+        currentBoardModel={detail.board?.board_model ?? null}
+        displayType={detail.project.display_type}
         canManage={canManage}
-        onReplaced={() => void loadWorkspaceCore()}
+        onReplaced={() => void loadWorkspace()}
+      />
+
+      {/* Reused HomecoreOS USB Flash / Recovery Modal */}
+      <ControllerSetupModal
+        open={setupModalOpen}
+        onClose={() => {
+          setSetupModalOpen(false);
+          void loadWorkspace();
+        }}
+        initialView={setupModalView}
+        controllers={controllers}
+        homes={homes}
+        catalogBoards={catalogBoards}
+        canManage={canManage}
+        firmwareFamily="homecoreos-access"
+        initialBoardSlug={detail.boardSpec?.slug}
+        lockBoardSelection
+        projectId={projectId}
+        boardInstanceId={detail.project.board_instance_id ?? undefined}
+        onSuccess={() => void loadWorkspace()}
       />
     </div>
   );
