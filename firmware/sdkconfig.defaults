@@ -9,19 +9,19 @@ CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 CONFIG_COMPILER_OPTIMIZATION_CHECKS_SILENT=y
 CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
 
-# ---- Board log load ---------------------------------------------------------
-# The serial console is the board's most expensive "logging" path: ESP-IDF
-# formats each line on the CPU, stores it in a 256-byte ring and blocks the
-# calling task while it drains at 115200 baud (~11.5 KB/s). The firmware keeps
-# its own log stream in the heartbeat (board_log.c), so the UART is kept for
-# lifecycle lines only:
-#   - INFO default: startup lines, role, interfaces and recovery transitions.
-#   - per-command / per-reconnect detail is compiled at DEBUG and dropped.
+# ---- Console load -----------------------------------------------------------
+# The serial console is the board's most expensive output path: ESP-IDF formats
+# each line on the CPU, stores it in a 256-byte ring and blocks the calling task
+# while it drains at 115200 baud (~11.5 KB/s). A production image therefore runs
+# at WARN, and ESP-IDF discards a suppressed call before formatting its
+# arguments, so the INFO/DEBUG lines compiled into the sources cost nothing:
+#   - default: no routine output at all.
+#   - WARN+: lifecycle transitions, recovery and command failures.
 #   - the bootloader is already at WARN.
-# A board that wants an even quieter UART sets CONFIG_HOMECORE_LOG_LEVEL=2
-# (WARN) in its own overlay; ESP-IDF then discards those lines before their
-# arguments are formatted.
-CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+# Bench sessions raise CONFIG_HOMECORE_LOG_LEVEL to 3 (INFO) or 4 (DEBUG) in a
+# local build. Nothing is forwarded off the board, and there is no serial log
+# stream, buffer, queue or task in this firmware.
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 CONFIG_LOG_COLORS=n
 CONFIG_LOG_TIMESTAMP_SOURCE_RTOS=y
 

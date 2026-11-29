@@ -19,7 +19,6 @@ import {
 import { Hono } from "hono";
 import { z } from "zod";
 import { recordActivity } from "../lib/audit";
-import { captureBoardLog } from "../lib/board-log";
 import { syncControllerConfigSnapshot } from "../lib/controller-config";
 import { generateSixDigitPairingCode, sha256Hex } from "../lib/crypto";
 import type { DbClient } from "../lib/db";
@@ -1394,21 +1393,6 @@ export function createProjectRoutes(): Hono<AppEnv> {
           dispatchedOverMqtt = false;
         }
       }
-
-      await captureBoardLog(
-        { db, env: c.env ?? {}, deps },
-        {
-          accountId: auth.accountId,
-          boardInstanceId: boardId,
-          category: "command",
-          severity: "info",
-          status: "sent",
-          method: "mqtt",
-          destination: boardId,
-          message: `Requested RC522, buzzer, and display self-test (${requestId}).`,
-          dedupeKey: `proj:hwtest-req:${proj.id}:${requestId}`,
-        }
-      );
 
       return c.json({
         ok: true,

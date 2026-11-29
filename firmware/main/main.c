@@ -1,4 +1,3 @@
-#include "board_log.h"
 #include "homecore_config.h"
 #include "recovery_console.h"
 #include "recovery_logic.h"
@@ -12,7 +11,6 @@
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
-#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -57,9 +55,8 @@ static void note_backend_result(esp_err_t err) {
 }
 
 /**
- * Maps the chip's reset reason to the short token used both by the serial boot
- * banner and by the boot fact of the per-board Log, so the two can never
- * disagree about why the board restarted.
+ * Maps the chip's reset reason to the short token used by the serial boot
+ * banner, so an operator reading a bench console sees why the board restarted.
  */
 static const char *reset_reason_token(esp_reset_reason_t reason) {
     switch (reason) {
@@ -455,16 +452,16 @@ static void publish_recovery_snapshot(
 }
 
 /**
- * Serial log policy
- * -----------------
- * The serial console is a debug aid, not a telemetry channel, and every byte
- * written to it costs CPU time and blocks the logging task. `ESP_LOGI` is
- * therefore reserved for the few lifecycle lines an operator really reads on a
- * fresh boot (version banner, role, temporary interfaces, recovery progress);
- * periodic progress such as every heartbeat or every MQTT reconnect is demoted
- * to `ESP_LOGD` and is dropped at the default INFO log level. Transitions an
- * operator must not miss stay at WARN/ERROR. The per-board Log is not affected:
- * it travels inside the heartbeat that already exists (board_log.c).
+ * Console output policy
+ * ---------------------
+ * The UART console is a debug aid, not a telemetry channel, and every byte
+ * written to it costs CPU time and blocks the logging task. A production image
+ * therefore runs it at WARN (`CONFIG_HOMECORE_LOG_LEVEL`), ESP-IDF discards a
+ * suppressed call before formatting its arguments, and `ESP_LOGI`/`ESP_LOGD`
+ * stay reserved for the few lifecycle lines an operator reads on a bench.
+ * Nothing is forwarded off the board: there is no serial log stream, buffer,
+ * queue or task, and the only always-on console line is the one-time
+ * `[HC_SETUP]` banner the browser's post-flash USB boot inspection reads.
  */
 static void log_boot_summary(void) {
     ESP_LOGI(
@@ -960,25 +957,6 @@ void app_main(void) {
         HOMECORE_HAS_WIFI ? "yes" : "no",
         HOMECORE_HAS_BLE ? "yes" : "no"
     );
-    /* The per-board Log ring gets a random per-boot session id, so the fact
-     * sequence of this boot can never collide with the facts of an earlier
-     * boot. The ring itself lives in RAM only. */
-    hc_board_log_init((uint32_t)esp_random());
-
-    /* The first fact of every boot is the boot itself, with the reset reason
-     * the chip reports. It rides along with the first heartbeat, so a restart
-     * is visible in the board's own Log even when the uptime counter cannot be
-     * compared (a board that was never seen online before, or a fresh pair). */
-    const char *boot_reset_reason = reset_reason_token(esp_reset_reason());
-    hc_board_log_record(
-        HC_BOARD_LOG_KIND_SYSTEM,
-        HC_BOARD_LOG_STATUS_BOOT,
-        NULL,
-        NULL,
-        boot_reset_reason,
-        NULL
-    );
-
     ESP_ERROR_CHECK(hc_nvs_init());
     ESP_ERROR_CHECK(hc_nvs_load_config(&s_config));
 

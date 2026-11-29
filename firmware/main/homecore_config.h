@@ -5,7 +5,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include "board_log.h"
 #include "esp_err.h"
 #include "io_state_logic.h"
 #include "provisioning_logic.h"
@@ -351,11 +350,32 @@ void hc_mqtt_trigger_reconnect(void);
 bool hc_mqtt_consume_sync_request(void);
 
 /**
+ * How a switch/device command ended on the board that received it.
+ *
+ * The three outcomes are genuinely different: a command the board refused
+ * (unknown switch, malformed payload) is `rejected`, one it accepted but could
+ * not apply (GPIO write failure) is `failed`, and one it applied is `applied`.
+ * Collapsing them would make an invalid command look like a hardware problem.
+ */
+typedef enum {
+    HC_CMD_APPLIED = 0,
+    HC_CMD_REJECTED = 1,
+    HC_CMD_FAILED = 2,
+} hc_cmd_outcome_t;
+
+/** A short human label for a command outcome (used by console warnings). */
+static inline const char *hc_cmd_outcome_status(hc_cmd_outcome_t outcome) {
+    if (outcome == HC_CMD_APPLIED) return "executed";
+    if (outcome == HC_CMD_REJECTED) return "rejected";
+    return "failed";
+}
+
+/**
  * Applies a switch/device command JSON payload. `kind` is "switch" or "device".
  * The MQTT handlers and the ESP-NOW relay path share this, so a command executed
  * locally and one relayed through a Controller behave identically.
  *
- * It reports *why* a command did not run, so the board's Log can distinguish a
+ * It reports *why* a command did not run, so the caller can distinguish a
  * rejected command from a failed one.
  */
 hc_cmd_outcome_t hc_command_apply_outcome(const char *kind, const char *json);

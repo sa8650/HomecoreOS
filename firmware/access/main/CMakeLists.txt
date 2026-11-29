@@ -59,7 +59,6 @@ idf_component_register(
         "${HC_SHARED_MAIN}/pairing_client.c"
         "${HC_SHARED_MAIN}/ota_boot_logic.c"
         "${HC_SHARED_MAIN}/ota_manager.c"
-        "${HC_SHARED_MAIN}/board_log.c"
         "${HC_SHARED_MAIN}/connectivity_logic.c"
         "${HC_SHARED_MAIN}/recovery_logic.c"
         "${HC_SHARED_MAIN}/recovery_console.c"

@@ -14,7 +14,6 @@ export type RealtimeEntity =
   | "automation"
   | "notification"
   | "home"
-  | "log"
   | "project";
 
 export type RealtimeEventAction =
@@ -134,7 +133,6 @@ export const REALTIME_CACHE_PREFIXES: Record<RealtimeEntity, string[]> = {
   sensor: ["/api/sensors", "/api/homes/overview", "/api/activity"],
   automation: ["/api/automations", "/api/activity"],
   notification: ["/api/notifications"],
-  log: ["/api/board-logs"],
   project: ["/api/projects", "/api/activity"],
   home: [
     "/api/homes",

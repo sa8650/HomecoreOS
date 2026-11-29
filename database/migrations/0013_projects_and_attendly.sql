@@ -6,8 +6,8 @@
 --      `firmware_releases` and `board_instances`.
 --   2. Board purpose scoping (`smart_home` vs `project`) on `board_instances`
 --      so dedicated project terminals never pollute Controller/Node smart-home
---      device tables while reusing HomecoreOS pairing, TLS MQTT, OTA, recovery,
---      and live board logging infrastructure.
+--      device tables while reusing HomecoreOS pairing, TLS MQTT, OTA and
+--      recovery infrastructure.
 --   3. Reusable `project_templates`, `projects`, `project_board_assignments`,
 --      and `project_events` tables.
 --   4. Attendly cloud-authoritative tables: `project_employees`,

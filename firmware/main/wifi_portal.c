@@ -216,8 +216,8 @@ void hc_wifi_stop_portal_ap(void) {
  * A board that lost its router retries forever with a 2s…60s backoff. Printing
  * every attempt costs a line per retry for hours and tells an operator nothing
  * new after the first failures; the maintained `s_last_wifi_error` (reported in
- * the heartbeat, the recovery snapshot and the per-board Log) already carries
- * the live state. The first few attempts stay at INFO/DEBUG so a bench setup
+ * the heartbeat and the recovery snapshot) already carries the live state. The
+ * first few attempts stay at INFO/DEBUG so a bench setup
  * still shows the retry loop, and the transition back online is always logged.
  */
 #define HC_WIFI_RETRY_LOG_LIMIT 3

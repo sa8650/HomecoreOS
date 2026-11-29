@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 
 # HomecoreOS-Access: Dedicated Access & Attendance Project Firmware
 # Reuses the HomecoreOS connectivity foundation (Wi-Fi, BLE Security 1,
-# SoftAP Setup/Recovery, Pairing, TLS MQTT, Board Log, Dual-OTA Rollback)
+# SoftAP Setup/Recovery, Pairing, TLS MQTT, Dual-OTA Rollback)
 # with an independent project application layer (SPI RC522, PWM Buzzer,
 # Optional I2C Display, Cloud-Authoritative Scan & Enrollment Protocol).
 

@@ -4,7 +4,6 @@
 #include <string.h>
 #include "access_buzzer.h"
 #include "access_config_bridge.h"
-#include "board_log.h"
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
@@ -154,14 +153,6 @@ static void handle_project_command(const char *data, int len) {
             );
             hc_access_unlock();
             hc_access_buzzer_play(HC_BUZZER_SCAN_READ);
-            hc_board_log_record(
-                HC_BOARD_LOG_KIND_COMMAND,
-                HC_BOARD_LOG_STATUS_RECEIVED,
-                HC_BOARD_LOG_METHOD_MQTT,
-                "rfid_enroll",
-                "enroll_card",
-                sid_j->valuestring
-            );
         }
     } else if (strcmp(action, "cancel_enroll") == 0) {
         hc_access_lock();
@@ -301,14 +292,6 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
             esp_mqtt_client_subscribe(s_client, sub_cfg, 1);
 
             hc_mqtt_publish_status("online");
-            hc_board_log_record(
-                HC_BOARD_LOG_KIND_COMM,
-                HC_BOARD_LOG_STATUS_LINK_UP,
-                HC_BOARD_LOG_METHOD_MQTT,
-                NULL,
-                "tls_connected",
-                NULL
-            );
             ESP_LOGI(TAG, "HomecoreOS-Access connected to EMQX TLS broker");
             break;
         }
@@ -317,14 +300,6 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
             s_mqtt_connected = false;
             if (!s_mqtt_link_down) {
                 s_mqtt_link_down = true;
-                hc_board_log_record(
-                    HC_BOARD_LOG_KIND_COMM,
-                    HC_BOARD_LOG_STATUS_LINK_DOWN,
-                    HC_BOARD_LOG_METHOD_MQTT,
-                    NULL,
-                    "disconnected",
-                    NULL
-                );
                 ESP_LOGW(TAG, "EMQX TLS link disconnected; auto-reconnect active");
             }
             break;

@@ -93,9 +93,8 @@ static void recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int le
 
     if (s_hosting) {
         /* No serial line per received frame: a Node sends a keepalive every two
-         * seconds, and formatting a MAC + line for each one burned CPU on the
-         * receive path for information the per-board Log already carries as a
-         * link transition. Link changes are logged where they are decided. */
+         * seconds, and formatting a MAC + line for each one would burn CPU on
+         * the receive path. Link changes are logged where they are decided. */
         if (s_rx_cb) s_rx_cb(&rx);
         return;
     }

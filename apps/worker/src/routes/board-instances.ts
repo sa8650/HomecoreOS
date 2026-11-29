@@ -16,7 +16,6 @@ import {
   userConnectionStatus,
 } from "@homecoreos/shared";
 import { recordActivity } from "../lib/audit";
-import { captureBoardLog, createBoardLogCollector } from "../lib/board-log";
 import {
   assignNodeToController,
   changeBoardRole,
@@ -1870,76 +1869,50 @@ export function createBoardInstanceRoutes() {
     }
 
     const emqx = new EmqxClient(c.env!, deps.emqxFetch);
-    const dispatchId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    const logCollector = createBoardLogCollector();
-    const logCtx = { db, env: c.env ?? {}, deps, collector: logCollector };
 
-    try {
-      if (command === "disconnect") {
-        await emqx.kickClient(credRow.mqtt_client_id);
+    if (command === "disconnect") {
+      await emqx.kickClient(credRow.mqtt_client_id);
+      await db
+        .from("board_instances")
+        .update({
+          status: "disconnected",
+          mqtt_connected: false,
+          connection_history: [
+            ...(Array.isArray(ctrl.connection_history)
+              ? ctrl.connection_history.slice(-19)
+              : []),
+            { event: "disconnected_by_user", at: new Date().toISOString() },
+          ],
+        })
+        .eq("id", boardInstanceId)
+        .eq("account_id", auth.accountId);
+    } else if (command === "reconnect") {
+      await emqx.publish({
+        topic: `${credRow.topic_prefix}/cmd/system`,
+        payload: { action: "reconnect", requested_at: new Date().toISOString() },
+        qos: 1,
+      });
+    } else {
+      await emqx.publish({
+        topic: `${credRow.topic_prefix}/cmd/system`,
+        payload: {
+          action: command,
+          ...payload,
+          requested_at: new Date().toISOString(),
+        },
+        qos: 1,
+      });
+      if (command === "reset") {
         await db
           .from("board_instances")
           .update({
-            status: "disconnected",
+            status: "reset_pending",
+            pairing_status: "revoked",
             mqtt_connected: false,
-            connection_history: [
-              ...(Array.isArray(ctrl.connection_history)
-                ? ctrl.connection_history.slice(-19)
-                : []),
-              { event: "disconnected_by_user", at: new Date().toISOString() },
-            ],
           })
           .eq("id", boardInstanceId)
           .eq("account_id", auth.accountId);
-      } else if (command === "reconnect") {
-        await emqx.publish({
-          topic: `${credRow.topic_prefix}/cmd/system`,
-          payload: { action: "reconnect", requested_at: new Date().toISOString() },
-          qos: 1,
-        });
-      } else {
-        await emqx.publish({
-          topic: `${credRow.topic_prefix}/cmd/system`,
-          payload: {
-            action: command,
-            ...payload,
-            requested_at: new Date().toISOString(),
-          },
-          qos: 1,
-        });
-        if (command === "reset") {
-          await db
-            .from("board_instances")
-            .update({
-              status: "reset_pending",
-              pairing_status: "revoked",
-              mqtt_connected: false,
-            })
-            .eq("id", boardInstanceId)
-            .eq("account_id", auth.accountId);
-        }
       }
-    } catch (err) {
-      // The publish/kick failed: the board's own log records a failed command
-      // instead of stopping at nothing at all.
-      const reason = err instanceof Error ? err.message : "MQTT operation failed.";
-      await captureBoardLog(logCtx, {
-        accountId: auth.accountId,
-        boardInstanceId,
-        category: "command",
-        severity: "error",
-        status: "failed",
-        method: "mqtt",
-        source: auth.userId,
-        destination: boardInstanceId,
-        message: `Command "${command}" could not be published: ${reason}`,
-        dedupeKey: `boardcmd:failed:${boardInstanceId}:${command}:${dispatchId}`,
-        metadata: { command, reason },
-      });
-      if (logCollector.events.length > 0) {
-        await publishRealtimeEvents(c.env ?? {}, deps, auth.accountId, logCollector.events);
-      }
-      throw err;
     }
 
     await recordActivity(db, {
@@ -1950,63 +1923,6 @@ export function createBoardInstanceRoutes() {
       action: `controller.${command}`,
       summary: `Sent "${command}" command to controller "${ctrl.name}"`,
     });
-
-    if (command === "disconnect") {
-      // The broker session was kicked: the board is on its own from here.
-      await captureBoardLog(
-        logCtx,
-        {
-          accountId: auth.accountId,
-          boardInstanceId,
-          category: "connection",
-          severity: "warning",
-          status: "disconnected",
-          method: "mqtt",
-          source: auth.userId,
-          destination: boardInstanceId,
-          message: `MQTT session disconnected by an operator.`,
-          dedupeKey: `disconnect:${boardInstanceId}:${dispatchId}`,
-          metadata: { command },
-        }
-      );
-    } else {
-      await captureBoardLog(
-        logCtx,
-        {
-          accountId: auth.accountId,
-          boardInstanceId,
-          category: "command",
-          severity: "info",
-          status: "created",
-          method: "user",
-          source: auth.userId,
-          destination: boardInstanceId,
-          message: `Command created: "${command}" for board "${ctrl.name}".`,
-          dedupeKey: `boardcmd:created:${boardInstanceId}:${command}:${dispatchId}`,
-          metadata: { command },
-        }
-      );
-      await captureBoardLog(
-        logCtx,
-        {
-          accountId: auth.accountId,
-          boardInstanceId,
-          category: "command",
-          severity: "info",
-          status: "sent",
-          method: "mqtt",
-          source: "worker",
-          destination: boardInstanceId,
-          message: `"${command}" published to the board.`,
-          dedupeKey: `boardcmd:sent:${boardInstanceId}:${command}:${dispatchId}`,
-          metadata: { command },
-        }
-      );
-    }
-
-    if (logCollector.events.length > 0) {
-      await publishRealtimeEvents(c.env ?? {}, deps, auth.accountId, logCollector.events);
-    }
 
     return c.json({ ok: true, command, boardInstanceId });
   }
@@ -2058,14 +1974,12 @@ export function createBoardInstanceRoutes() {
         return c.json({ error: 'Role must be "controller" or "node".' }, 400);
       }
 
-      const logCollector = createBoardLogCollector();
       const result = await changeBoardRole(db, c.env!, deps, {
         accountId: auth.accountId,
         actorUserId: auth.userId,
         deviceId: c.req.param("id"),
         targetRole: parsed.data.role,
         acknowledgeAttachedNodes: parsed.data.acknowledgeAttachedNodes,
-        collector: logCollector,
       });
 
       if (!result.ok) {
@@ -2100,7 +2014,6 @@ export function createBoardInstanceRoutes() {
             "accepted"
           )
         ),
-        ...logCollector.events,
       ]);
 
       return c.json({ device: result.device });
@@ -2180,13 +2093,11 @@ export function createBoardInstanceRoutes() {
         return c.json({ error: "boardInstanceId must be a uuid or null." }, 400);
       }
 
-      const logCollector = createBoardLogCollector();
       const result = await assignNodeToController(db, c.env!, deps, {
         accountId: auth.accountId,
         actorUserId: auth.userId,
         nodeId: c.req.param("id"),
         boardInstanceId: parsed.data.boardInstanceId,
-        collector: logCollector,
       });
       if (!result.ok) return c.json({ error: result.error }, result.status as 404 | 409);
       await publishRealtimeEvents(c.env ?? {}, deps, auth.accountId, [
@@ -2208,7 +2119,6 @@ export function createBoardInstanceRoutes() {
               }),
             ]
           : []),
-        ...logCollector.events,
       ]);
 
       return c.json({ node: result.node, controller: result.controller ?? null });

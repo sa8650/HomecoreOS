@@ -28,7 +28,6 @@ export type RealtimeEntity =
   | "automation"
   | "notification"
   | "home"
-  | "log"
   | "project";
 
 export type RealtimeEventAction =
