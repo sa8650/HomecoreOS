@@ -195,6 +195,8 @@ const packageManifestSchema = z.object({
   version: z.string().trim().min(1).max(64),
   channel: z.enum(["stable", "beta", "development"]).default("stable"),
   chip_family: z.enum(SUPPORTED_CHIP_FAMILIES),
+  firmware_family: z.enum(["homecoreos", "homecoreos-access"]).default("homecoreos"),
+  project_template_slug: z.string().trim().max(80).optional(),
   chip_variant: z.string().trim().max(80).optional(),
   target_board_slug: z.string().trim().max(120).optional(),
   partition_scheme: z
@@ -1240,6 +1242,12 @@ export function createAdminRoutes() {
       const releaseNotes = String(form.get("releaseNotes") ?? "").trim();
       const boardIdsRaw = String(form.get("compatibleBoardIds") ?? "[]");
       const publishNow = String(form.get("publish") ?? "false") === "true";
+      const firmwareFamilyRaw = String(form.get("firmwareFamily") ?? "homecoreos").trim().toLowerCase();
+      const firmwareFamily =
+        firmwareFamilyRaw === "homecoreos-access" ? "homecoreos-access" : "homecoreos";
+      const projectTemplateSlug =
+        String(form.get("projectTemplateSlug") ?? "").trim() ||
+        (firmwareFamily === "homecoreos-access" ? "attendly" : null);
 
       if (!name || !version || !chipFamily || (fileType !== "ota_app" && fileType !== "usb_factory")) {
         return c.json({ error: "Missing required firmware metadata." }, 400);
@@ -1340,6 +1348,8 @@ export function createAdminRoutes() {
           version,
           channel,
           chip_family: chipFamily,
+          firmware_family: firmwareFamily,
+          project_template_slug: projectTemplateSlug,
           target_board_slug: resolvedTargetSlug,
           partition_scheme: partitionScheme,
           psram_mode: psramMode,
@@ -1678,6 +1688,13 @@ export function createAdminRoutes() {
         return c.json({ error: preparedDriverManifest.error }, 400);
       }
 
+      const firmwareFamilyRaw2 = String(form.get("firmwareFamily") ?? "homecoreos").trim().toLowerCase();
+      const firmwareFamily2 =
+        firmwareFamilyRaw2 === "homecoreos-access" ? "homecoreos-access" : "homecoreos";
+      const projectTemplateSlug2 =
+        String(form.get("projectTemplateSlug") ?? "").trim() ||
+        (firmwareFamily2 === "homecoreos-access" ? "attendly" : null);
+
       const { data: rel, error: relErr } = await db
         .from("firmware_releases")
         .insert({
@@ -1685,6 +1702,8 @@ export function createAdminRoutes() {
           version,
           channel,
           chip_family: chipFamily,
+          firmware_family: firmwareFamily2,
+          project_template_slug: projectTemplateSlug2,
           target_board_slug: resolvedTargetSlug,
           partition_scheme: partitionScheme,
           psram_mode: psramMode,
@@ -2166,6 +2185,10 @@ export function createAdminRoutes() {
           version: m.version,
           channel: m.channel,
           chip_family: m.chip_family,
+          firmware_family: m.firmware_family ?? "homecoreos",
+          project_template_slug:
+            m.project_template_slug ??
+            (m.firmware_family === "homecoreos-access" ? "attendly" : null),
           target_board_slug: targetBoardSlug,
           partition_scheme: m.partition_scheme ?? null,
           psram_mode: m.psram_mode ?? null,

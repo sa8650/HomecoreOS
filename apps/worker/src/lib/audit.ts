@@ -11,7 +11,8 @@ export type ActivityCategory =
   | "staff"
   | "automation"
   | "admin"
-  | "security";
+  | "security"
+  | "project";
 
 export async function recordActivity(
   db: DbClient,

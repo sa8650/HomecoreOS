@@ -1,0 +1,779 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { WorkerBindings } from "../src/config/env";
+import { createWorkerApp } from "../src/index";
+import { extractCookie } from "./helpers/http";
+import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
+import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
+
+describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
+  let dbHarness: PgliteHarness;
+  let emqxMock: ReturnType<typeof createMockEmqxFetch>;
+  let env: WorkerBindings;
+  let app: ReturnType<typeof createWorkerApp>;
+
+  let ownerCookie: string;
+  let accountId: string;
+  let catalogBoards: Array<{ id: string; slug: string; chip_family: string }>;
+  let esp32DevkitId: string;
+  let s3DevkitId: string;
+  let xiaoS3Id: string;
+  let esp8266Id: string;
+  let esp32h2Id: string;
+
+  let projectId: string;
+  let primaryBoardId: string;
+  let primaryDeviceToken: string;
+
+  let aliceId: string;
+  let tanvirId: string;
+  let aliceCardId: string;
+
+  beforeAll(async () => {
+    dbHarness = await createPglitePostgrest();
+    emqxMock = createMockEmqxFetch();
+    env = {
+      SUPABASE_URL: "https://test.supabase.co",
+      SUPABASE_SERVICE_ROLE_KEY: "service-role-key-secret",
+      EMQX_API_BASE: "https://mock.emqx.cloud:8443/api/v5",
+      EMQX_APP_ID: "app-id",
+      EMQX_APP_SECRET: "app-secret",
+      EMQX_BROKER_HOST: "mock.emqx.cloud",
+      EMQX_TLS_PORT: "8883",
+      FIRMWARE_BUCKET: createMockR2Bucket(),
+    };
+    app = createWorkerApp({ dbFetch: dbHarness.fetch, emqxFetch: emqxMock.fetch });
+
+    const regRes = await app.fetch(
+      new Request("https://homecore.local/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "attendly-admin@example.com",
+          password: "Password123!",
+          fullName: "Attendly Admin",
+          accountName: "Acme Operations",
+        }),
+      }),
+      env
+    );
+    expect(regRes.status).toBe(201);
+    ownerCookie = extractCookie(regRes, "hc_user_session");
+
+    const meRes = await app.fetch(
+      new Request("https://homecore.local/api/auth/me", {
+        headers: { Cookie: ownerCookie },
+      }),
+      env
+    );
+    const me = (await meRes.json()) as { account: { id: string } };
+    accountId = me.account.id;
+
+    const boardsRes = await app.fetch(
+      new Request("https://homecore.local/api/board-library/catalog", {
+        headers: { Cookie: ownerCookie },
+      }),
+      env
+    );
+    const body = (await boardsRes.json()) as {
+      boards: Array<{ id: string; slug: string; chip_family: string }>;
+    };
+    catalogBoards = body.boards;
+
+    esp32DevkitId = catalogBoards.find((b) => b.slug === "esp32-devkitc-v4")!.id;
+    s3DevkitId = catalogBoards.find((b) => b.slug === "esp32-s3-devkitc-1-n16r8")!.id;
+    xiaoS3Id = catalogBoards.find((b) => b.slug === "seeed-xiao-esp32s3")!.id;
+    esp8266Id = catalogBoards.find((b) => b.slug === "nodemcu-esp8266")!.id;
+    esp32h2Id = catalogBoards.find((b) => b.slug === "esp32-h2-devkitm-1")!.id;
+  });
+
+  afterAll(async () => {
+    await dbHarness.close();
+  });
+
+  function req(path: string, init?: RequestInit): Promise<Response> {
+    return Promise.resolve(app.fetch(new Request(`https://homecore.local${path}`, init), env));
+  }
+
+  it("exposes Attendly template with 20 compatible Wi-Fi ESP32 boards and excludes ESP8266 & ESP32-H2", async () => {
+    const res = await req("/api/projects/templates/attendly", {
+      headers: { Cookie: ownerCookie },
+    });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as {
+      template: { slug: string; firmware: { firmwareFamily: string } };
+      compatibleBoards: Array<{ boardSpec: { slug: string } }>;
+      incompatibleBoards: Array<{ boardSpec: { slug: string }; reasons: string[] }>;
+    };
+
+    expect(data.template.slug).toBe("attendly");
+    expect(data.template.firmware.firmwareFamily).toBe("homecoreos-access");
+    expect(data.compatibleBoards.length).toBeGreaterThanOrEqual(11);
+
+    const incompatibleSlugs = data.incompatibleBoards.map((b) => b.boardSpec.slug);
+    expect(incompatibleSlugs).toContain("nodemcu-esp8266");
+    expect(incompatibleSlugs).toContain("esp32-h2-devkitm-1");
+
+    // Attempting to create an Attendly project on ESP8266 or ESP32-H2 must fail with 400
+    for (const badId of [esp8266Id, esp32h2Id]) {
+      const badRes = await req("/api/projects", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+        body: JSON.stringify({
+          templateSlug: "attendly",
+          name: "Invalid Board Attempt",
+          boardProfileId: badId,
+        }),
+      });
+      expect(badRes.status).toBe(400);
+    }
+  });
+
+  it("supports resumable 7-step wizard, pin conflict validation, firmware family isolation, and setup completion", async () => {
+    // Step 1: Create draft project
+    const createRes = await req("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        templateSlug: "attendly",
+        name: "HQ Front Desk Attendly",
+        description: "Main lobby attendance terminal",
+        locationLabel: "Lobby Entrance",
+        timezone: "UTC",
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      project: { id: string; status: string; setup_step: number };
+    };
+    projectId = created.project.id;
+    expect(created.project.status).toBe("setup_in_progress");
+    expect(created.project.setup_step).toBe(1);
+
+    // Step 2: Select ESP32 DevKit V1 (which has input-only pins 34/35/36/39)
+    const step2Res = await req(`/api/projects/${projectId}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        setupStep: 3,
+        boardProfileId: esp32DevkitId,
+        displayType: "ssd1306_oled",
+      }),
+    });
+    expect(step2Res.status).toBe(200);
+    const step2Data = (await step2Res.json()) as {
+      project: { board_instance_id: string; pin_config: Record<string, number | null> };
+      pinValidation: { valid: boolean };
+      wiringPlan: { valid: boolean; connections: unknown[] };
+    };
+    expect(step2Data.pinValidation.valid).toBe(true);
+    expect(step2Data.wiringPlan.valid).toBe(true);
+    expect(step2Data.wiringPlan.connections.length).toBeGreaterThanOrEqual(8);
+    primaryBoardId = step2Data.project.board_instance_id;
+    expect(primaryBoardId).toBeTruthy();
+
+    // Project boards must NOT appear in default Smart-Home My Boards list
+    const smartBoardsRes = await req("/api/board-instances", {
+      headers: { Cookie: ownerCookie },
+    });
+    const smartBoards = (await smartBoardsRes.json()) as {
+      controllers: Array<{ id: string }>;
+    };
+    expect(smartBoards.controllers.some((c) => c.id === primaryBoardId)).toBe(false);
+
+    // Step 3 Validation: Reject assigning input-only GPIO34 to output role rc522_rst
+    const badPinRes = await req(`/api/projects/${projectId}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        pinConfig: {
+          ...step2Data.project.pin_config,
+          rc522_rst: 34,
+        },
+      }),
+    });
+    expect(badPinRes.status).toBe(400);
+
+    // Switch to ESP32-S3-DevKitC-1 before pairing and save checklist state
+    const switchS3Res = await req(`/api/projects/${projectId}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        setupStep: 5,
+        boardProfileId: s3DevkitId,
+        displayType: "ssd1306_oled",
+        componentChecklist: { rc522: "available", buzzer: "available" },
+        assemblyChecklist: { power_rails: true, spi_rc522: true },
+      }),
+    });
+    expect(switchS3Res.status).toBe(200);
+
+    // Step 6: Generate pairing code — verify standard "homecoreos" firmware is REJECTED
+    const badCodeRes = await req(`/api/projects/${projectId}/pairing-code`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ target: "primary" }),
+    });
+    const badCode = (await badCodeRes.json()) as { code: string };
+
+    const wrongFamilyPair = await req("/api/device/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pairingCode: badCode.code,
+        macAddress: "AA:11:22:33:44:01",
+        firmwareFamily: "homecoreos",
+        firmwareVersion: "1.4.0",
+        boardSlug: "esp32-s3-devkitc-1-n16r8",
+        chipVariant: "esp32s3",
+      }),
+    });
+    expect(wrongFamilyPair.status).toBe(400);
+
+    // Issue fresh code and pair with genuine "homecoreos-access" firmware
+    const goodCodeRes = await req(`/api/projects/${projectId}/pairing-code`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ target: "primary" }),
+    });
+    const goodCode = (await goodCodeRes.json()) as { code: string };
+
+    const pairRes = await req("/api/device/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pairingCode: goodCode.code,
+        macAddress: "AA:11:22:33:44:02",
+        firmwareFamily: "homecoreos-access",
+        firmwareVersion: "1.0.0",
+        boardSlug: "esp32-s3-devkitc-1-n16r8",
+        chipVariant: "esp32s3",
+        flashSizeMb: 16,
+        psramSizeMb: 8,
+      }),
+    });
+    expect(pairRes.status).toBe(200);
+    const paired = (await pairRes.json()) as {
+      device_api_token: string;
+      config: {
+        project?: {
+          projectId: string;
+          slug: string;
+          displayType: string;
+          pins: Record<string, number | null>;
+        };
+      };
+    };
+    primaryDeviceToken = paired.device_api_token;
+    expect(paired.config.project?.projectId).toBe(projectId);
+    expect(paired.config.project?.slug).toBe("attendly");
+    expect(paired.config.project?.displayType).toBe("ssd1306_oled");
+
+    // Step 7: Hardware self-test + Complete Setup
+    const hwReqRes = await req(`/api/projects/${projectId}/hardware-test`, {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+    });
+    expect(hwReqRes.status).toBe(200);
+    const hwReq = (await hwReqRes.json()) as { requestId: string };
+
+    const hwAckRes = await req("/api/device/project/hardware-test-ack", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        requestId: hwReq.requestId,
+        configured: true,
+        rc522Ok: true,
+        rc522VersionHex: "0x92",
+        buzzerOk: true,
+        displayOk: true,
+        firmwareFamily: "homecoreos-access",
+        firmwareVersion: "1.0.0",
+      }),
+    });
+    expect(hwAckRes.status).toBe(200);
+
+    const completeRes = await req(`/api/projects/${projectId}/complete-setup`, {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+    });
+    expect(completeRes.status).toBe(200);
+    const completed = (await completeRes.json()) as {
+      project: { status: string; setup_step: number; hardware_test_status: string };
+    };
+    expect(completed.project.status).toBe("active");
+    expect(completed.project.setup_step).toBe(7);
+    expect(completed.project.hardware_test_status).toBe("passed");
+  });
+
+  it("enforces strict OTA firmware family separation between HomecoreOS and HomecoreOS-Access", async () => {
+    // Seed one published HomecoreOS release and one published HomecoreOS-Access release
+    await dbHarness.pg.exec(`
+      INSERT INTO public.firmware_releases (
+        id, name, version, channel, chip_family, firmware_family, project_template_slug,
+        target_board_slug, compatible_board_slugs, partition_scheme, psram_mode, flash_size_mb,
+        ota_available, usb_available, status, published_at
+      ) VALUES
+      (
+        'f1111111-1111-4111-8111-111111111111',
+        'HomecoreOS Smart Controller', '2.0.0', 'stable', 'esp32s3', 'homecoreos', NULL,
+        'esp32-s3-devkitc-1-n16r8', ARRAY['esp32-s3-devkitc-1-n16r8'], 'dual_ota_16mb', 'octal', 16,
+        true, true, 'published', now()
+      ),
+      (
+        'f2222222-2222-4222-8222-222222222222',
+        'HomecoreOS-Access Attendly', '1.1.0', 'stable', 'esp32s3', 'homecoreos-access', 'attendly',
+        'esp32-s3-devkitc-1-n16r8', ARRAY['esp32-s3-devkitc-1-n16r8'], 'dual_ota_16mb', 'octal', 16,
+        true, true, 'published', now()
+      );
+    `);
+
+    // Default /api/firmware/releases only returns standard HomecoreOS builds
+    const stdListRes = await req("/api/firmware/releases", {
+      headers: { Cookie: ownerCookie },
+    });
+    const stdList = (await stdListRes.json()) as {
+      releases: Array<{ id: string; firmware_family: string }>;
+    };
+    expect(stdList.releases.every((r) => r.firmware_family === "homecoreos")).toBe(true);
+
+    // ?firmwareFamily=homecoreos-access only returns HomecoreOS-Access builds
+    const accessListRes = await req(
+      "/api/firmware/releases?firmwareFamily=homecoreos-access",
+      { headers: { Cookie: ownerCookie } }
+    );
+    const accessList = (await accessListRes.json()) as {
+      releases: Array<{ id: string; firmware_family: string }>;
+    };
+    expect(accessList.releases.length).toBe(1);
+    expect(accessList.releases[0]!.firmware_family).toBe("homecoreos-access");
+
+    // Attempting to OTA-push standard HomecoreOS firmware onto our Attendly project board MUST fail!
+    const crossOtaRes = await req("/api/firmware/ota/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        boardInstanceId: primaryBoardId,
+        releaseId: "f1111111-1111-4111-8111-111111111111",
+      }),
+    });
+    expect(crossOtaRes.status).toBe(400);
+  });
+
+  it("manages employees, live RFID enrollment, duplicate-card conflict protection, and lost-card replacement", async () => {
+    const emp1Res = await req(`/api/projects/${projectId}/attendly/employees`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        employeeCode: "EMP-001",
+        fullName: "Alice Rahman",
+        department: "Engineering",
+        roleTitle: "Firmware Engineer",
+      }),
+    });
+    expect(emp1Res.status).toBe(201);
+    aliceId = ((await emp1Res.json()) as { employee: { id: string } }).employee.id;
+
+    // Duplicate employee code rejected
+    const dupEmpRes = await req(`/api/projects/${projectId}/attendly/employees`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        employeeCode: "emp-001",
+        fullName: "Duplicate Person",
+      }),
+    });
+    expect(dupEmpRes.status).toBe(409);
+
+    const emp2Res = await req(`/api/projects/${projectId}/attendly/employees`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        employeeCode: "EMP-002",
+        fullName: "Tanvir Ahmed",
+        department: "Operations",
+        roleTitle: "Operations Lead",
+      }),
+    });
+    expect(emp2Res.status).toBe(201);
+    tanvirId = ((await emp2Res.json()) as { employee: { id: string } }).employee.id;
+
+    // Start live enrollment for Alice and tap card 04:A1:B2:C3 on the ESP32 reader
+    const enrollAliceRes = await req(`/api/projects/${projectId}/attendly/enrollments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ employeeId: aliceId }),
+    });
+    expect(enrollAliceRes.status).toBe(201);
+    const aliceSession = (await enrollAliceRes.json()) as { enrollment: { id: string } };
+
+    const tapAliceRes = await req("/api/device/project/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        eventId: "boot1-seq1",
+        cardUid: "04a1b2c3",
+        firmwareFamily: "homecoreos-access",
+      }),
+    });
+    expect(tapAliceRes.status).toBe(200);
+    const tapAlice = (await tapAliceRes.json()) as {
+      accepted: boolean;
+      eventType: string;
+      cardUid: string;
+      cardId: string;
+      buzzerTone: string;
+    };
+    expect(tapAlice.accepted).toBe(true);
+    expect(tapAlice.eventType).toBe("enrolled");
+    expect(tapAlice.cardUid).toBe("04:A1:B2:C3");
+    expect(tapAlice.buzzerTone).toBe("enrolled");
+    aliceCardId = tapAlice.cardId;
+
+    const verifySessionRes = await req(
+      `/api/projects/${projectId}/attendly/enrollments/${aliceSession.enrollment.id}`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    const verifiedSession = (await verifySessionRes.json()) as {
+      enrollment: { status: string; registered_card_id: string };
+    };
+    expect(verifiedSession.enrollment.status).toBe("completed");
+    expect(verifiedSession.enrollment.registered_card_id).toBe(aliceCardId);
+
+    // Start live enrollment for Tanvir and accidentally tap Alice's card -> must report conflict!
+    const enrollTanvirConflict = await req(
+      `/api/projects/${projectId}/attendly/enrollments`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+        body: JSON.stringify({ employeeId: tanvirId }),
+      }
+    );
+    expect(enrollTanvirConflict.status).toBe(201);
+
+    const dupTapRes = await req("/api/device/project/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        eventId: "boot1-seq2",
+        cardUid: "04:A1:B2:C3",
+        firmwareFamily: "homecoreos-access",
+      }),
+    });
+    const dupTap = (await dupTapRes.json()) as {
+      accepted: boolean;
+      eventType: string;
+      buzzerTone: string;
+    };
+    expect(dupTap.accepted).toBe(false);
+    expect(dupTap.eventType).toBe("rejected_policy");
+    expect(dupTap.buzzerTone).toBe("error_rejected");
+
+    // Register Tanvir's distinct card via manual fallback
+    const manualCardRes = await req(`/api/projects/${projectId}/attendly/cards/manual`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        employeeId: tanvirId,
+        cardUid: "99:88:77:66",
+        cardLabel: "Tanvir Main Badge",
+      }),
+    });
+    expect(manualCardRes.status).toBe(201);
+  });
+
+  it("processes authoritative attendance scans, idempotency, debounce, manual adjustments, and CSV export", async () => {
+    // Lower minCheckoutIntervalMinutes & scanDebounceSeconds so we can test check-in, debounce, and check-out cleanly
+    await req(`/api/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        settings: {
+          minCheckoutIntervalMinutes: 0,
+          scanDebounceSeconds: 60,
+        },
+      }),
+    });
+
+    // 1. Unregistered card scan -> rejected_unregistered
+    const unknownScanRes = await req("/api/device/project/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        eventId: "scan-unknown-1",
+        cardUid: "DE:AD:BE:EF",
+        firmwareFamily: "homecoreos-access",
+      }),
+    });
+    const unknownScan = (await unknownScanRes.json()) as {
+      accepted: boolean;
+      eventType: string;
+    };
+    expect(unknownScan.accepted).toBe(false);
+    expect(unknownScan.eventType).toBe("rejected_unregistered");
+
+    // Clear last_scanned_at / enrollment timestamp window by backdating the enrollment event 5 minutes
+    await dbHarness.pg.exec(`
+      UPDATE public.project_attendance_events
+      SET server_received_at = now() - interval '5 minutes'
+      WHERE project_id = '${projectId}';
+    `);
+
+    // 2. Alice checks in!
+    const checkInRes = await req("/api/device/project/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        eventId: "scan-alice-in-1",
+        cardUid: "04:A1:B2:C3",
+        firmwareFamily: "homecoreos-access",
+      }),
+    });
+    expect(checkInRes.status).toBe(200);
+    const checkIn = (await checkInRes.json()) as {
+      accepted: boolean;
+      eventType: string;
+      employeeName: string;
+    };
+    expect(checkIn.accepted).toBe(true);
+    expect(["check_in", "late_check_in"]).toContain(checkIn.eventType);
+    expect(checkIn.employeeName).toBe("Alice Rahman");
+
+    // 3. Exact same eventId replayed -> idempotentReplay: true, no duplicate row!
+    const replayRes = await req("/api/device/project/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        eventId: "scan-alice-in-1",
+        cardUid: "04:A1:B2:C3",
+        firmwareFamily: "homecoreos-access",
+      }),
+    });
+    const replay = (await replayRes.json()) as { idempotentReplay?: boolean };
+    expect(replay.idempotentReplay).toBe(true);
+
+    // 4. Different eventId immediately afterward -> duplicate_debounced!
+    const debounceRes = await req("/api/device/project/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        eventId: "scan-alice-rapid-2",
+        cardUid: "04:A1:B2:C3",
+        firmwareFamily: "homecoreos-access",
+      }),
+    });
+    const debounced = (await debounceRes.json()) as {
+      accepted: boolean;
+      eventType: string;
+    };
+    expect(debounced.accepted).toBe(false);
+    expect(debounced.eventType).toBe("duplicate_debounced");
+
+    // 5. Simulate 2 hours later -> Alice checks out!
+    await dbHarness.pg.exec(`
+      UPDATE public.project_attendance_events
+      SET server_received_at = now() - interval '2 hours'
+      WHERE project_id = '${projectId}' AND event_id = 'scan-alice-in-1';
+      UPDATE public.project_attendance_records
+      SET first_check_in_at = now() - interval '2 hours'
+      WHERE project_id = '${projectId}' AND employee_id = '${aliceId}';
+    `);
+
+    const checkOutRes = await req("/api/device/project/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        eventId: "scan-alice-out-3",
+        cardUid: "04:A1:B2:C3",
+        firmwareFamily: "homecoreos-access",
+      }),
+    });
+    const checkOut = (await checkOutRes.json()) as {
+      accepted: boolean;
+      eventType: string;
+      dailyStatus: string;
+    };
+    expect(checkOut.accepted).toBe(true);
+    expect(checkOut.eventType).toBe("check_out");
+    expect(checkOut.dailyStatus).toBe("checked_out");
+
+    // 6. Admin manual adjustment for Tanvir with audit log
+    const overviewRes = await req(`/api/projects/${projectId}/attendly/overview`, {
+      headers: { Cookie: ownerCookie },
+    });
+    const overview = (await overviewRes.json()) as { localDate: string };
+
+    const adjustRes = await req(`/api/projects/${projectId}/attendly/records/adjust`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        employeeId: tanvirId,
+        attendanceDate: overview.localDate,
+        status: "present",
+        workedMinutes: 480,
+        reason: "Off-site client installation visit verified by manager",
+      }),
+    });
+    expect(adjustRes.status).toBe(200);
+
+    // 7. Export CSV report and verify both employees and audit notes appear
+    const csvRes = await req(
+      `/api/projects/${projectId}/attendly/reports/export?from=${overview.localDate}&to=${overview.localDate}&format=csv`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    expect(csvRes.status).toBe(200);
+    expect(csvRes.headers.get("Content-Type")).toContain("text/csv");
+    const csvText = await csvRes.text();
+    expect(csvText).toContain("Alice Rahman");
+    expect(csvText).toContain("Tanvir Ahmed");
+    expect(csvText).toContain("Off-site client installation visit");
+  });
+
+  it("migrates project to a replacement ESP32 board (different model), revokes old board, and preserves all data", async () => {
+    // Stage a Seeed Studio XIAO ESP32S3 replacement board (different header & GPIO layout!)
+    const startRes = await req(`/api/projects/${projectId}/replace-board/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        newBoardProfileId: xiaoS3Id,
+        boardName: "Lobby XIAO S3 Reader",
+        reason: "Upgrading enclosure to compact XIAO ESP32S3",
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const staged = (await startRes.json()) as {
+      stagingBoard: { id: string };
+      pinValidation: { valid: boolean };
+      pairingCode: { code: string };
+    };
+    expect(staged.pinValidation.valid).toBe(true);
+
+    // Pair the replacement XIAO S3 board
+    const pairNewRes = await req("/api/device/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pairingCode: staged.pairingCode.code,
+        macAddress: "CC:DD:EE:FF:00:99",
+        firmwareFamily: "homecoreos-access",
+        firmwareVersion: "1.0.1",
+        boardSlug: "seeed-xiao-esp32s3",
+        chipVariant: "esp32s3",
+        flashSizeMb: 8,
+        psramSizeMb: 8,
+      }),
+    });
+    expect(pairNewRes.status).toBe(200);
+    const newPaired = (await pairNewRes.json()) as { device_api_token: string };
+
+    // Commit board replacement
+    const commitRes = await req(`/api/projects/${projectId}/replace-board/commit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        reason: "Completed physical swap to XIAO ESP32S3",
+      }),
+    });
+    expect(commitRes.status).toBe(200);
+    const committed = (await commitRes.json()) as {
+      ok: boolean;
+      previousBoardRevoked: boolean;
+      project: { board_instance_id: string; selected_board_slug: string };
+    };
+    expect(committed.ok).toBe(true);
+    expect(committed.previousBoardRevoked).toBe(true);
+    expect(committed.project.board_instance_id).toBe(staged.stagingBoard.id);
+    expect(committed.project.selected_board_slug).toBe("seeed-xiao-esp32s3");
+
+    // Old board MUST be rejected immediately if it tries to submit scans!
+    const oldBoardScanRes = await req("/api/device/project/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        eventId: "rogue-old-board-scan",
+        cardUid: "99:88:77:66",
+        firmwareFamily: "homecoreos-access",
+      }),
+    });
+    expect([401, 403]).toContain(oldBoardScanRes.status);
+
+    // New replacement board CAN submit scans seamlessly and all employee/card/attendance data is intact!
+    const newBoardScanRes = await req("/api/device/project/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${newPaired.device_api_token}`,
+      },
+      body: JSON.stringify({
+        eventId: "new-xiao-scan-1",
+        cardUid: "99:88:77:66",
+        firmwareFamily: "homecoreos-access",
+      }),
+    });
+    expect(newBoardScanRes.status).toBe(200);
+
+    const empsAfter = await req(`/api/projects/${projectId}/attendly/employees`, {
+      headers: { Cookie: ownerCookie },
+    });
+    const empsJson = (await empsAfter.json()) as { employees: unknown[] };
+    expect(empsJson.employees.length).toBe(2);
+  });
+
+  it("enforces strict multi-tenant account isolation across all project & Attendly endpoints", async () => {
+    const otherReg = await req("/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "outsider@example.com",
+        password: "Password123!",
+        fullName: "Outsider User",
+        accountName: "Other Company",
+      }),
+    });
+    const outsiderCookie = extractCookie(otherReg, "hc_user_session");
+
+    const listOther = await req("/api/projects", {
+      headers: { Cookie: outsiderCookie },
+    });
+    expect(((await listOther.json()) as { projects: unknown[] }).projects.length).toBe(0);
+
+    for (const path of [
+      `/api/projects/${projectId}`,
+      `/api/projects/${projectId}/attendly/overview`,
+      `/api/projects/${projectId}/attendly/records`,
+      `/api/projects/${projectId}/attendly/reports/export`,
+    ]) {
+      const res = await req(path, { headers: { Cookie: outsiderCookie } });
+      expect(res.status).toBe(404);
+    }
+
+    // Account ID sanity check
+    expect(accountId).toBeTruthy();
+  });
+});

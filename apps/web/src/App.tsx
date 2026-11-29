@@ -10,6 +10,7 @@ import {
   RiHomeGearLine,
   RiLightbulbLine,
   RiNotification3Line,
+  RiRfidLine,
   RiRouterLine,
   RiSensorLine,
   RiSettings3Line,
@@ -111,6 +112,26 @@ const MyBoardsPage = lazy(() =>
     default: m.MyBoardsPage,
   }))
 );
+const ProjectsHubPage = lazy(() =>
+  import("@/features/projects/ProjectsHubPage").then((m) => ({
+    default: m.ProjectsHubPage,
+  }))
+);
+const ProjectTemplateDetailPage = lazy(() =>
+  import("@/features/projects/ProjectsHubPage").then((m) => ({
+    default: m.ProjectTemplateDetailPage,
+  }))
+);
+const ProjectInstallWizardPage = lazy(() =>
+  import("@/features/projects/ProjectInstallWizardPage").then((m) => ({
+    default: m.ProjectInstallWizardPage,
+  }))
+);
+const AttendlyWorkspacePage = lazy(() =>
+  import("@/features/projects/AttendlyWorkspacePage").then((m) => ({
+    default: m.AttendlyWorkspacePage,
+  }))
+);
 const DevicesPage = lazy(() =>
   import("@/features/user/DevicesSwitchesSensorsPages").then((m) => ({
     default: m.DevicesPage,
@@ -174,6 +195,7 @@ const USER_ROUTES: RouteNavDef[] = [
   { id: "switches", label: "Switches", path: "/switches", icon: <RiToggleLine className="size-4" /> },
   { id: "sensors", label: "Sensors", path: "/sensors", icon: <RiSensorLine className="size-4" /> },
   { id: "my-boards", label: "My Boards", path: "/my-boards", icon: <RiCpuLine className="size-4" /> },
+  { id: "projects", label: "Projects", path: "/projects", icon: <RiRfidLine className="size-4" /> },
   { id: "board-library", label: "Board Library", path: "/board-library", icon: <RiStackLine className="size-4" /> },
   { id: "planner", label: "Smart Home Planner", path: "/planner", icon: <RiHomeGearLine className="size-4" /> },
   { id: "automations", label: "Automation", path: "/automations", icon: <RiFlashlightLine className="size-4" /> },
@@ -513,7 +535,9 @@ export function App() {
     "UTC";
 
   const activeUserRoute =
-    USER_ROUTES.find((r) => r.path === path) ?? USER_ROUTES[0]!;
+    (path === "/projects" || path.startsWith("/projects/")
+      ? USER_ROUTES.find((r) => r.id === "projects")
+      : USER_ROUTES.find((r) => r.path === path)) ?? USER_ROUTES[0]!;
 
   const renderUserPage = () => {
     if (!isAccountActive && path !== "/settings") {
@@ -521,6 +545,40 @@ export function App() {
         <UserSettingsPage
           session={userSession}
           onSessionRefresh={loadCurrentSession}
+        />
+      );
+    }
+
+    if (path === "/projects") {
+      return <ProjectsHubPage canManage={canManage} onNavigate={navigate} />;
+    }
+    const templateMatch = /^\/projects\/templates\/([a-z0-9-]+)$/.exec(path);
+    if (templateMatch) {
+      return (
+        <ProjectTemplateDetailPage
+          slug={templateMatch[1]!}
+          canManage={canManage}
+          onNavigate={navigate}
+        />
+      );
+    }
+    const projectSetupMatch = /^\/projects\/([0-9a-fA-F-]{36})\/setup$/.exec(path);
+    if (projectSetupMatch) {
+      return (
+        <ProjectInstallWizardPage
+          projectId={projectSetupMatch[1]!}
+          canManage={canManage}
+          onNavigate={navigate}
+        />
+      );
+    }
+    const projectWorkspaceMatch = /^\/projects\/([0-9a-fA-F-]{36})$/.exec(path);
+    if (projectWorkspaceMatch) {
+      return (
+        <AttendlyWorkspacePage
+          projectId={projectWorkspaceMatch[1]!}
+          canManage={canManage}
+          onNavigate={navigate}
         />
       );
     }

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Verify HomecoreOS-Access dedicated firmware configuration, board matrix, and manifests.
+
+Enforces:
+  1. Excluded chips (esp8266, esp32h2, esp32h21, esp32h4, esp32p4) are never
+     included in the HomecoreOS-Access build matrix.
+  2. Every compatible ESP-IDF Wi-Fi + MQTT board in the canonical capability
+     registry has a matching `.sdkconfig` overlay and valid partition table.
+  3. `firmware/access/partitions/*.csv` stays byte-for-byte identical to
+     `firmware/partitions/*.csv` so OTA offsets never drift.
+  4. `firmware/access/` declares `project(homecoreos-access)` and
+     `HOMECORE_FIRMWARE_FAMILY="homecoreos-access"`.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import sys
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+REGISTRY = REPO / "packages/shared/src/board-capabilities.data.json"
+ACCESS_DIR = REPO / "firmware/access"
+BOARDS_DIR = REPO / "firmware/boards"
+MAIN_PARTITIONS = REPO / "firmware/partitions"
+ACCESS_PARTITIONS = ACCESS_DIR / "partitions"
+
+EXCLUDED_CHIPS = {"esp8266", "esp32h2", "esp32h21", "esp32h4", "esp32p4"}
+
+
+def resolve_compatible_access_boards() -> list[dict]:
+    data = json.loads(REGISTRY.read_text(encoding="utf-8"))
+    compatible: list[dict] = []
+    for board in data["boards"]:
+        slug = board["board_id"]
+        chip = board["chip_target"]
+        fw = board["firmware"]
+        radio = board["radio"]
+        mem = board["memory"]
+        if chip in EXCLUDED_CHIPS:
+            continue
+        if fw.get("framework") != "esp_idf":
+            continue
+        if not (radio.get("wifi") and radio.get("mqtt")):
+            continue
+        sdk_ver = str(fw.get("sdk_version", "esp-idf v5.4")).replace("esp-idf ", "").strip() or "v5.4"
+        flash_mb = int(mem.get("flash_mb", 4))
+        part_scheme = (
+            "dual_ota_16mb"
+            if flash_mb >= 16
+            else ("dual_ota_8mb" if flash_mb >= 8 else "dual_ota_4mb")
+        )
+        compatible.append(
+            {
+                "board_slug": slug,
+                "chip_family": chip,
+                "idf_version": sdk_ver,
+                "flash_mb": flash_mb,
+                "partition_scheme": part_scheme,
+            }
+        )
+    return compatible
+
+
+def verify_access_tree() -> list[str]:
+    errors: list[str] = []
+
+    cmake_file = ACCESS_DIR / "CMakeLists.txt"
+    if not cmake_file.exists():
+        errors.append("missing firmware/access/CMakeLists.txt")
+    else:
+        txt = cmake_file.read_text(encoding="utf-8")
+        if "project(homecoreos-access)" not in txt:
+            errors.append("firmware/access/CMakeLists.txt must declare project(homecoreos-access)")
+        if 'HOMECORE_FIRMWARE_FAMILY="homecoreos-access"' not in txt:
+            errors.append("firmware/access/CMakeLists.txt must define HOMECORE_FIRMWARE_FAMILY=\"homecoreos-access\"")
+
+    required_sources = [
+        "access_main.c",
+        "access_logic.c",
+        "access_logic.h",
+        "rc522_driver.c",
+        "rc522_driver.h",
+        "access_buzzer.c",
+        "access_buzzer.h",
+        "access_display.c",
+        "access_display.h",
+        "access_config_bridge.c",
+        "access_config_bridge.h",
+        "access_mqtt.c",
+        "access_mqtt.h",
+        "Kconfig.projbuild",
+        "CMakeLists.txt",
+    ]
+    for name in required_sources:
+        if not (ACCESS_DIR / "main" / name).exists():
+            errors.append(f"missing firmware/access/main/{name}")
+
+    for part_csv in sorted(MAIN_PARTITIONS.glob("*.csv")):
+        mirror = ACCESS_PARTITIONS / part_csv.name
+        if not mirror.exists():
+            errors.append(f"missing firmware/access/partitions/{part_csv.name}")
+        elif mirror.read_bytes() != part_csv.read_bytes():
+            errors.append(f"partition table drift in firmware/access/partitions/{part_csv.name}")
+
+    compat = resolve_compatible_access_boards()
+    slugs = {b["board_slug"] for b in compat}
+    if "nodemcu-esp8266" in slugs:
+        errors.append("nodemcu-esp8266 must never appear in HomecoreOS-Access targets")
+    if "esp32-h2-devkitm-1" in slugs:
+        errors.append("esp32-h2-devkitm-1 must never appear in HomecoreOS-Access targets")
+    if len(compat) < 20:
+        errors.append(f"expected at least 20 compatible Wi-Fi ESP32 targets, got {len(compat)}")
+
+    for entry in compat:
+        overlay = BOARDS_DIR / f"{entry['board_slug']}.sdkconfig"
+        if not overlay.exists():
+            errors.append(f"compatible board {entry['board_slug']} has no sdkconfig overlay")
+
+    return errors
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_manifest(
+    out_path: pathlib.Path,
+    board_slug: str,
+    version: str,
+    channel: str,
+    usb_bin: pathlib.Path,
+    ota_bin: pathlib.Path,
+) -> dict:
+    compat = {b["board_slug"]: b for b in resolve_compatible_access_boards()}
+    if board_slug not in compat:
+        raise ValueError(f"Board '{board_slug}' is incompatible with HomecoreOS-Access")
+
+    entry = compat[board_slug]
+    manifest = {
+        "name": "HomecoreOS-Access",
+        "firmware_family": "homecoreos-access",
+        "project_template_slug": "attendly",
+        "version": version,
+        "channel": channel,
+        "board_slug": board_slug,
+        "chip_family": entry["chip_family"],
+        "partition_scheme": entry["partition_scheme"],
+        "usb_factory": {
+            "filename": usb_bin.name,
+            "size_bytes": usb_bin.stat().st_size,
+            "sha256": sha256_file(usb_bin),
+            "flash_offset": "0x0",
+        },
+        "ota_app": {
+            "filename": ota_bin.name,
+            "size_bytes": ota_bin.stat().st_size,
+            "sha256": sha256_file(ota_bin),
+        },
+    }
+    out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+def emit_github_matrix() -> int:
+    compat = resolve_compatible_access_boards()
+    event_name = os.environ.get("EVENT_NAME", "").strip()
+    board_input = os.environ.get("INPUT_BOARD_SLUG", "").strip()
+    version = (os.environ.get("INPUT_VERSION", "").strip() or "1.0.0").lstrip("v")
+    channel = os.environ.get("INPUT_CHANNEL", "").strip() or "stable"
+
+    if event_name == "workflow_dispatch" and board_input and board_input != "all":
+        selected = [b for b in compat if b["board_slug"] == board_input]
+        if not selected:
+            print(
+                f"ERROR: Board '{board_input}' is unknown or incompatible with HomecoreOS-Access.",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        selected = compat
+
+    payload = json.dumps({"include": selected}, separators=(",", ":"))
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if gh_out:
+        with open(gh_out, "a", encoding="utf-8") as fh:
+            fh.write(f"matrix={payload}\n")
+            fh.write(f"version={version}\n")
+            fh.write(f"channel={channel}\n")
+    print(f"Resolved {len(selected)} HomecoreOS-Access target(s) for v{version} ({channel})")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--emit-github-matrix", action="store_true")
+    parser.add_argument("--write-manifest", type=pathlib.Path)
+    parser.add_argument("--board", type=str)
+    parser.add_argument("--version", type=str, default="1.0.0")
+    parser.add_argument("--channel", type=str, default="stable")
+    parser.add_argument("--usb-bin", type=pathlib.Path)
+    parser.add_argument("--ota-bin", type=pathlib.Path)
+    args = parser.parse_args()
+
+    errors = verify_access_tree()
+    if errors:
+        print("HomecoreOS-Access verification FAILED:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    if args.emit_github_matrix:
+        return emit_github_matrix()
+
+    if args.write_manifest:
+        if not (args.board and args.usb_bin and args.ota_bin):
+            print("--write-manifest requires --board, --usb-bin, and --ota-bin", file=sys.stderr)
+            return 1
+        write_manifest(
+            args.write_manifest,
+            args.board,
+            args.version,
+            args.channel,
+            args.usb_bin,
+            args.ota_bin,
+        )
+        print(f"Wrote HomecoreOS-Access manifest: {args.write_manifest}")
+        return 0
+
+    compat = resolve_compatible_access_boards()
+    print(
+        f"HomecoreOS-Access verification OK: {len(compat)} compatible ESP32 targets, "
+        "ESP8266 & ESP32-H2 excluded, partitions synced"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

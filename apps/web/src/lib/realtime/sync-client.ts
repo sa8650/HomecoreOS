@@ -91,7 +91,8 @@ function isRealtimeEntity(value: unknown): value is RealtimeEntity {
     value === "automation" ||
     value === "notification" ||
     value === "home" ||
-    value === "log"
+    value === "log" ||
+    value === "project"
   );
 }
 

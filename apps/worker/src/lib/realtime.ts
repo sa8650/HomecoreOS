@@ -28,7 +28,8 @@ export type RealtimeEntity =
   | "automation"
   | "notification"
   | "home"
-  | "log";
+  | "log"
+  | "project";
 
 export type RealtimeEventAction =
   | "created"
@@ -87,6 +88,7 @@ export interface RealtimeSnapshot {
     sensors: RealtimeSnapshotEntity[];
     automations: RealtimeSnapshotEntity[];
     homes: RealtimeSnapshotEntity[];
+    projects?: RealtimeSnapshotEntity[];
   };
 }
 
@@ -452,7 +454,7 @@ export async function buildRealtimeSnapshot(
   db: DbClient,
   accountId: string
 ): Promise<RealtimeSnapshot> {
-  const [boardsRes, switchesRes, devicesRes, sensorsRes, automationsRes, homesRes] =
+  const [boardsRes, switchesRes, devicesRes, sensorsRes, automationsRes, homesRes, projectsRes] =
     await Promise.all([
       db
         .from("board_instances")
@@ -486,6 +488,11 @@ export async function buildRealtimeSnapshot(
         .select("id,name,updated_at,created_at")
         .eq("account_id", accountId)
         .is("deleted_at", null),
+      db
+        .from("projects")
+        .select("id,name,status,board_instance_id,last_activity_at,updated_at,created_at")
+        .eq("account_id", accountId)
+        .is("deleted_at", null),
     ]);
 
   const failed: Array<[string, { message?: string } | null | undefined]> = [
@@ -495,6 +502,7 @@ export async function buildRealtimeSnapshot(
     ["sensors", sensorsRes.error],
     ["automations", automationsRes.error],
     ["homes", homesRes.error],
+    ["projects", projectsRes.error],
   ];
   const firstFailure = failed.find(([, error]) => Boolean(error));
   if (firstFailure) {
@@ -555,11 +563,19 @@ export async function buildRealtimeSnapshot(
     name: row.name ?? null,
   }));
 
+  const projects = ((projectsRes.data ?? []) as SnapshotRow[]).map((row) => ({
+    id: String(row.id),
+    version: versionOf(row, "last_activity_at", "updated_at"),
+    name: row.name ?? null,
+    status: row.status ?? null,
+    boardInstanceId: row.board_instance_id ?? null,
+  }));
+
   return {
     v: 1,
     accountId,
     serverTime: new Date().toISOString(),
-    entities: { boards, switches, devices, sensors, automations, homes },
+    entities: { boards, switches, devices, sensors, automations, homes, projects },
   };
 }
 

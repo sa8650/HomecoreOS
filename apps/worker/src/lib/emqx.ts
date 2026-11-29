@@ -74,6 +74,11 @@ export function buildControllerAclRules(
     },
     {
       permission: "allow",
+      action: "publish",
+      topic: `${prefix}/project/#`,
+    },
+    {
+      permission: "allow",
       action: "subscribe",
       topic: `${prefix}/cmd/#`,
     },

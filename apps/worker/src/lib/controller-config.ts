@@ -103,6 +103,13 @@ export interface ConsolidatedControllerConfigSnapshot {
     conditions_config: unknown[];
     actions_config: unknown[];
   }>;
+  project?: {
+    projectId: string;
+    slug: string;
+    displayType: string;
+    scanDebounceMs: number;
+    pins: Record<string, number | null>;
+  };
 }
 
 export interface ConfigSyncResult {
@@ -160,7 +167,7 @@ export async function buildConsolidatedControllerConfig(
       db
         .from("board_instances")
         .select(
-          "id,name,home_id,status,mqtt_connected,config_revision,config_hash,last_synced_config_revision,pending_config_sync,heartbeat_interval_sec,board_role,assigned_controller_id,espnow_channel,binding_id,binding_state,binding_generation,cloud_route"
+          "id,name,home_id,status,mqtt_connected,config_revision,config_hash,last_synced_config_revision,pending_config_sync,heartbeat_interval_sec,board_role,board_purpose,assigned_controller_id,espnow_channel,binding_id,binding_state,binding_generation,cloud_route"
         )
         .eq("id", boardInstanceId)
         .eq("account_id", accountId)
@@ -238,6 +245,7 @@ export async function buildConsolidatedControllerConfig(
     pending_config_sync: boolean;
     heartbeat_interval_sec: number;
     board_role?: string | null;
+    board_purpose?: string | null;
     assigned_controller_id?: string | null;
     espnow_channel?: number | null;
     binding_id?: string | null;
@@ -491,6 +499,40 @@ export async function buildConsolidatedControllerConfig(
     timezone,
   };
 
+  let projectConfigBlock: ConsolidatedControllerConfigSnapshot["project"] | undefined;
+  if (ctrl?.board_purpose === "project") {
+    const { data: projRow } = await db
+      .from("projects")
+      .select("id,template_slug,display_type,pin_config,settings")
+      .eq("account_id", accountId)
+      .or(`board_instance_id.eq.${boardInstanceId},pending_replacement_board_id.eq.${boardInstanceId}`)
+      .is("deleted_at", null)
+      .order("updated_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (projRow) {
+      const p = projRow as {
+        id: string;
+        template_slug: string;
+        display_type: string;
+        pin_config: Record<string, number | null> | null;
+        settings: { scanDebounceSeconds?: number } | null;
+      };
+      const debounceSec =
+        typeof p.settings?.scanDebounceSeconds === "number" && p.settings.scanDebounceSeconds >= 2
+          ? p.settings.scanDebounceSeconds
+          : 10;
+      projectConfigBlock = {
+        projectId: p.id,
+        slug: p.template_slug || "attendly",
+        displayType: p.display_type || "none",
+        scanDebounceMs: Math.min(60_000, Math.max(1_000, Math.round(debounceSec * 1000))),
+        pins: p.pin_config ?? {},
+      };
+    }
+  }
+
   // Canonical structural state (excludes volatile runtime values). The unified
   // role block participates: changing a role or its assigned Controller bumps the
   // config revision, so the device is reconfigured exactly once per change.
@@ -498,6 +540,7 @@ export async function buildConsolidatedControllerConfig(
     binding,
     role,
     settings,
+    ...(projectConfigBlock ? { project: projectConfigBlock } : {}),
     switches: switches.map((s) => ({
       id: s.id,
       name: s.name,
@@ -545,6 +588,7 @@ export async function buildConsolidatedControllerConfig(
     sensors,
     automations: localAutomations,
     localAutomations,
+    ...(projectConfigBlock ? { project: projectConfigBlock } : {}),
   };
 
   return {
