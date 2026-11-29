@@ -967,8 +967,15 @@ export function createProjectRoutes(): Hono<AppEnv> {
       const body = await c.req.json().catch(() => null);
       const parsed = wizardPatchSchema.safeParse(body);
       if (!parsed.success) {
+        const flattened = parsed.error.flatten();
+        const nameErr = flattened.fieldErrors.name?.[0];
         return c.json(
-          { error: "Invalid wizard update payload.", details: parsed.error.flatten() },
+          {
+            error: nameErr
+              ? "Project name must be between 1 and 120 characters."
+              : "Invalid wizard update payload.",
+            details: flattened,
+          },
           400
         );
       }
@@ -1177,13 +1184,20 @@ export function createProjectRoutes(): Hono<AppEnv> {
         );
       }
 
-      const { data: updated } = await db
+      const { data: updated, error: updateErr } = await db
         .from("projects")
         .update(updates)
         .eq("id", projectId)
         .eq("account_id", auth.accountId)
         .select("*")
         .single();
+
+      if (updateErr || !updated) {
+        return c.json(
+          { error: updateErr?.message ?? "Failed to update project setup." },
+          500
+        );
+      }
 
       // If the project board is already paired, push updated GPIO / display / policy config snapshot
       if (nextBoardInstanceId) {

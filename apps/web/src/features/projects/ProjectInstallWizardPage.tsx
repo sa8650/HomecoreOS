@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   RiArrowLeftLine,
   RiArrowRightLine,
@@ -91,14 +91,26 @@ export function ProjectInstallWizardPage({
   const [homes, setHomes] = useState<HomeItem[]>([]);
   const [catalogBoards, setCatalogBoards] = useState<BoardProfileItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   // Current wizard step (1..6, or 7 = Finish screen)
   const [step, setStep] = useState<number>(1);
-  const [stepInitialized, setStepInitialized] = useState(false);
+  const initializedProjectIdRef = useRef<string | null>(null);
+  const projectNameDirtyRef = useRef(false);
 
   // Step 1: Name
   const [projectName, setProjectName] = useState("Attendly");
+  const [step1Error, setStep1Error] = useState<string | null>(null);
+
+  useEffect(() => {
+    initializedProjectIdRef.current = null;
+    projectNameDirtyRef.current = false;
+    setStep1Error(null);
+    setLoadError(null);
+    setLoading(true);
+  }, [projectId]);
 
   // Step 2: Board selection & lock
   const [selectedBoardProfileId, setSelectedBoardProfileId] = useState<string>("");
@@ -125,6 +137,7 @@ export function ProjectInstallWizardPage({
 
   const loadWizardData = useCallback(async () => {
     try {
+      setLoadError(null);
       const [det, fwRes, ctrlRes, homeRes, catRes] = await Promise.all([
         apiFetch<ProjectDetailResponse>(`/api/projects/${projectId}`),
         apiFetch<{ releases: FirmwareReleaseItem[] }>("/api/firmware/releases").catch(() => ({
@@ -142,20 +155,24 @@ export function ProjectInstallWizardPage({
       ]);
 
       setDetail(det);
-      setProjectName(det.project.name || "Attendly");
+      const isInitialProjectLoad = initializedProjectIdRef.current !== projectId;
+      if (isInitialProjectLoad || !projectNameDirtyRef.current) {
+        setProjectName(det.project.name || "Attendly");
+        projectNameDirtyRef.current = false;
+      }
       setSelectedBoardProfileId(det.project.selected_board_profile_id ?? "");
       setPinConfig(det.project.pin_config ?? {});
       setDisplayType(det.project.display_type ?? "none");
       if (det.project.installed_firmware_version) {
         setFlashVerifiedVersion(det.project.installed_firmware_version);
       }
-      if (!stepInitialized) {
+      if (isInitialProjectLoad) {
         if (det.project.status !== "setup_in_progress") {
           setStep(7);
         } else {
           setStep(Math.min(Math.max(det.project.setup_step || 1, 1), 6));
         }
-        setStepInitialized(true);
+        initializedProjectIdRef.current = projectId;
       }
 
       setAccessReleases(
@@ -165,19 +182,27 @@ export function ProjectInstallWizardPage({
       setHomes(homeRes.homes ?? []);
       setCatalogBoards(catRes.boards ?? []);
 
-      // Load compatible boards for this template
+      // Load compatible boards for this template (supports both Worker shape and legacy evaluatedBoards)
       const tplSlug = det.project.template_slug || det.template?.slug || "attendly";
       const tplRes = await apiFetch<{
         template: TemplateCatalogSummary;
-        evaluatedBoards: TemplateEvaluatedBoard[];
+        evaluatedBoards?: TemplateEvaluatedBoard[];
+        compatibleBoards?: TemplateEvaluatedBoard[];
+        incompatibleBoards?: TemplateEvaluatedBoard[];
       }>(`/api/projects/templates/${tplSlug}`);
-      setEvaluatedBoards(tplRes.evaluatedBoards ?? []);
+      const normalizedBoards = tplRes.evaluatedBoards ?? [
+        ...(tplRes.compatibleBoards ?? []),
+        ...(tplRes.incompatibleBoards ?? []),
+      ];
+      setEvaluatedBoards(normalizedBoards);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to load project setup.");
+      const message = err instanceof Error ? err.message : "Failed to load project setup.";
+      setLoadError(message);
+      toast.error(message);
     } finally {
       setLoading(false);
     }
-  }, [projectId, stepInitialized]);
+  }, [projectId]);
 
   useEffect(() => {
     void loadWizardData();
@@ -249,37 +274,111 @@ export function ProjectInstallWizardPage({
   );
 
   // Save helpers
-  async function saveSetupProgress(patch: Record<string, unknown>, nextStep?: number) {
+  async function saveSetupProgress(
+    patch: Record<string, unknown>,
+    nextStep?: number,
+    options?: {
+      navigateToStep?: number | null;
+      onError?: (message: string) => void;
+    }
+  ) {
+    if (savingRef.current) return false;
+    savingRef.current = true;
     setSaving(true);
     try {
       const payload = nextStep !== undefined ? { ...patch, setupStep: nextStep } : patch;
-      const res = await apiFetch<{ project: ProjectDetailResponse["project"] }>(
-        `/api/projects/${projectId}/setup`,
+      const res = await apiFetch<{ project?: ProjectDetailResponse["project"] }>(
+        `/api/projects/${projectId}/wizard`,
         {
           method: "PATCH",
           body: JSON.stringify(payload),
         }
       );
+      if (!res?.project?.id) {
+        throw new Error("Server did not return updated project details.");
+      }
       invalidateApiCache("/api/projects");
-      setDetail((prev) => (prev ? { ...prev, project: res.project } : prev));
-      if (nextStep !== undefined) {
-        setStep(nextStep);
+      setDetail((prev) => (prev ? { ...prev, project: res.project! } : prev));
+      if (patch.name !== undefined) {
+        setProjectName(res.project.name);
+        projectNameDirtyRef.current = false;
+      }
+      const targetStep =
+        options?.navigateToStep !== undefined ? options.navigateToStep : nextStep;
+      if (targetStep !== undefined && targetStep !== null) {
+        setStep(targetStep);
       }
       return true;
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not save setup progress.");
+      const message = err instanceof Error ? err.message : "Could not save setup progress.";
+      options?.onError?.(message);
+      toast.error(message);
       return false;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
 
-  async function handleStep1Next() {
-    if (!projectName.trim()) {
-      toast.error("Please enter a project name.");
+  function validateStep1ProjectName(rawName: string): { trimmed: string; error: string | null } {
+    const trimmed = rawName.trim();
+    if (!trimmed) {
+      return { trimmed, error: "Please enter a project name." };
+    }
+    if (trimmed.length > 120) {
+      return { trimmed, error: "Project name must be 120 characters or fewer." };
+    }
+    return { trimmed, error: null };
+  }
+
+  async function handleStep1Next(event?: FormEvent) {
+    event?.preventDefault();
+    if (!canManage) {
+      const msg = "You do not have permission to update project setup.";
+      setStep1Error(msg);
+      toast.error(msg);
       return;
     }
-    await saveSetupProgress({ name: projectName.trim() }, 2);
+    const { trimmed, error } = validateStep1ProjectName(projectName);
+    if (error) {
+      setStep1Error(error);
+      toast.error(error);
+      return;
+    }
+    setStep1Error(null);
+    const persistedStep = Math.max(detail?.project.setup_step ?? 1, 2);
+    await saveSetupProgress({ name: trimmed }, persistedStep, {
+      navigateToStep: 2,
+      onError: (msg) => setStep1Error(msg),
+    });
+  }
+
+  async function handleStep1SaveAndExit() {
+    if (!canManage) {
+      onNavigate("/projects");
+      return;
+    }
+    const currentSavedName = detail?.project.name ?? "";
+    const trimmed = projectName.trim();
+    if (!projectNameDirtyRef.current && trimmed === currentSavedName) {
+      onNavigate("/projects");
+      return;
+    }
+    const { error } = validateStep1ProjectName(projectName);
+    if (error) {
+      setStep1Error(error);
+      toast.error(error);
+      return;
+    }
+    setStep1Error(null);
+    const persistedStep = Math.max(detail?.project.setup_step ?? 1, 1);
+    const saved = await saveSetupProgress({ name: trimmed }, persistedStep, {
+      navigateToStep: null,
+      onError: (msg) => setStep1Error(msg),
+    });
+    if (saved) {
+      onNavigate("/projects");
+    }
   }
 
   function handleSelectBoard(board: TemplateEvaluatedBoard) {
@@ -424,7 +523,7 @@ export function ProjectInstallWizardPage({
     }
   }
 
-  if (loading || !detail) {
+  if (loading) {
     return (
       <div className="flex items-center justify-center gap-2 rounded-2xl border border-border bg-card py-16 text-xs text-muted-foreground">
         <RiLoader4Line className="size-4 animate-spin" />
@@ -433,30 +532,60 @@ export function ProjectInstallWizardPage({
     );
   }
 
+  if (!detail) {
+    return (
+      <div
+        className="mx-auto w-full min-w-0 max-w-2xl space-y-4 rounded-2xl border border-border bg-card p-4 sm:p-6"
+        data-testid="project-setup-load-error"
+      >
+        <StatusAlert tone="danger">
+          {loadError || "Could not load this project setup."}
+        </StatusAlert>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Button variant="outline" size="sm" onClick={() => onNavigate("/projects")}>
+            <RiArrowLeftLine className="mr-1.5 size-4" />
+            Back to My Projects
+          </Button>
+          <Button
+            size="sm"
+            onClick={() => {
+              setLoading(true);
+              void loadWizardData();
+            }}
+          >
+            <RiRefreshLine className="mr-1.5 size-4" />
+            Retry
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="mx-auto max-w-5xl space-y-6 pb-12" data-testid="project-setup-page">
+    <div className="mx-auto w-full min-w-0 max-w-5xl space-y-6 pb-12" data-testid="project-setup-page">
       {/* Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex min-w-0 flex-1 flex-wrap items-start gap-3 sm:flex-nowrap sm:items-center">
           <Button
             variant="outline"
             size="sm"
+            className="shrink-0"
             onClick={() => onNavigate("/projects")}
           >
             <RiArrowLeftLine className="mr-1.5 size-4" />
             My Projects
           </Button>
-          <div>
-            <h1 className="text-lg font-semibold text-foreground">
+          <div className="min-w-0 flex-1">
+            <h1 className="break-words text-lg font-semibold leading-snug text-foreground">
               {detail.project.name} — Setup
             </h1>
-            <p className="text-xs text-muted-foreground">
+            <p className="break-words text-xs text-muted-foreground">
               {detail.template.name} · Dedicated firmware:{" "}
               <span className="font-medium text-foreground">HomecoreOS-Access</span>
             </p>
           </div>
         </div>
-        <Badge variant="outline" size="sm" className="font-mono text-[11px]">
+        <Badge variant="outline" size="sm" className="w-fit shrink-0 font-mono text-[11px]">
           ID: {detail.project.id.slice(0, 8)}
         </Badge>
       </div>
@@ -465,7 +594,7 @@ export function ProjectInstallWizardPage({
       {step <= 6 && (
         <nav
           aria-label="Project setup progress"
-          className="grid grid-cols-3 gap-2 rounded-2xl border border-border bg-card p-3 sm:grid-cols-6"
+          className="grid grid-cols-2 gap-2 rounded-2xl border border-border bg-card p-3 sm:grid-cols-3 lg:grid-cols-6"
         >
           {SETUP_STEPS.map((s) => {
             const isCurrent = step === s.step;
@@ -473,8 +602,9 @@ export function ProjectInstallWizardPage({
             return (
               <div
                 key={s.step}
+                aria-current={isCurrent ? "step" : undefined}
                 className={cn(
-                  "flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs transition-colors",
+                  "flex min-w-0 items-center gap-2 rounded-xl px-2.5 py-2 text-xs transition-colors",
                   isCurrent
                     ? "bg-teal-500/15 font-semibold text-teal-700 dark:text-teal-300"
                     : isDone
@@ -494,7 +624,7 @@ export function ProjectInstallWizardPage({
                 >
                   {isDone ? <RiCheckLine className="size-3.5" /> : s.step}
                 </span>
-                <span className="truncate">{s.shortTitle}</span>
+                <span className="min-w-0 truncate">{s.shortTitle}</span>
               </div>
             );
           })}
@@ -504,72 +634,107 @@ export function ProjectInstallWizardPage({
       {/* STEP 1: Name Project */}
       {step === 1 && (
         <section
-          className="space-y-5 rounded-2xl border border-border bg-card p-6"
+          className="w-full min-w-0 rounded-2xl border border-border bg-card p-4 sm:p-6"
           data-testid="setup-step-1"
         >
-          <div className="space-y-1">
-            <h2 className="text-base font-semibold text-foreground">
-              Step 1 — Name Project
-            </h2>
-            <p className="text-xs text-muted-foreground">
-              {detail.template.name}: {detail.template.shortDescription}
-            </p>
-          </div>
+          <form onSubmit={(e) => void handleStep1Next(e)} className="min-w-0 space-y-5" noValidate>
+            <div className="min-w-0 space-y-1">
+              <h2 className="text-base font-semibold text-foreground">
+                Step 1 — Name Project
+              </h2>
+              <p className="break-words text-xs leading-relaxed text-muted-foreground">
+                {detail.template.name}: {detail.template.shortDescription}
+              </p>
+            </div>
 
-          <div className="max-w-md space-y-2">
-            <label htmlFor="setup-project-name" className="text-xs font-medium text-foreground">
-              Project Name
-            </label>
-            <Input
-              id="setup-project-name"
-              value={projectName}
-              onChange={(e) => setProjectName(e.target.value)}
-              placeholder="Attendly"
-            />
-            <p className="text-[11px] text-muted-foreground">
-              Permanent Project ID:{" "}
-              <span className="font-mono text-foreground">{detail.project.id}</span>. Your setup
-              progress is saved automatically so you can return later from My Projects.
-            </p>
-          </div>
+            {step1Error && (
+              <div role="alert" data-testid="step1-error-alert" className="min-w-0">
+                <StatusAlert tone="danger">{step1Error}</StatusAlert>
+              </div>
+            )}
 
-          <div className="flex items-center justify-between border-t border-border/70 pt-4">
-            <Button variant="outline" onClick={() => onNavigate("/projects")}>
-              Save &amp; Exit
-            </Button>
-            <Button disabled={!canManage || saving || !projectName.trim()} onClick={() => void handleStep1Next()}>
-              {saving ? "Saving..." : "Next: Select Board"}
-              <RiArrowRightLine className="ml-1.5 size-4" />
-            </Button>
-          </div>
+            <div className="w-full min-w-0 max-w-md space-y-2">
+              <label htmlFor="setup-project-name" className="block text-xs font-medium text-foreground">
+                Project Name
+              </label>
+              <Input
+                id="setup-project-name"
+                value={projectName}
+                onChange={(e) => {
+                  setProjectName(e.target.value);
+                  projectNameDirtyRef.current = true;
+                  if (step1Error) setStep1Error(null);
+                }}
+                aria-invalid={Boolean(step1Error)}
+                disabled={saving || !canManage}
+                placeholder="Attendly"
+                className="w-full min-w-0"
+              />
+              <p className="break-words text-[11px] leading-relaxed text-muted-foreground">
+                Permanent Project ID:{" "}
+                <span className="break-all font-mono text-foreground">{detail.project.id}</span>.
+                Your setup progress is saved automatically so you can return later from My Projects.
+              </p>
+            </div>
+
+            <div className="flex flex-col-reverse gap-3 border-t border-border/70 pt-4 sm:flex-row sm:items-center sm:justify-between">
+              <Button
+                type="button"
+                variant="outline"
+                className="w-full sm:w-auto"
+                disabled={saving}
+                onClick={() => void handleStep1SaveAndExit()}
+              >
+                Save &amp; Exit
+              </Button>
+              <Button
+                type="submit"
+                className="w-full sm:w-auto"
+                disabled={!canManage || saving}
+                data-testid="step1-continue-btn"
+              >
+                {saving ? (
+                  <>
+                    <RiLoader4Line className="mr-1.5 size-4 animate-spin" />
+                    Saving...
+                  </>
+                ) : (
+                  <>
+                    Next: Select Board
+                    <RiArrowRightLine className="ml-1.5 size-4" />
+                  </>
+                )}
+              </Button>
+            </div>
+          </form>
         </section>
       )}
 
       {/* STEP 2: Select Board */}
       {step === 2 && (
         <section
-          className="space-y-5 rounded-2xl border border-border bg-card p-6"
+          className="w-full min-w-0 space-y-5 rounded-2xl border border-border bg-card p-4 sm:p-6"
           data-testid="setup-step-2"
         >
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="space-y-1">
+          <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 flex-1 space-y-1">
               <h2 className="text-base font-semibold text-foreground">
                 Step 2 — Select Board
               </h2>
-              <p className="text-xs text-muted-foreground">
+              <p className="break-words text-xs leading-relaxed text-muted-foreground">
                 Choose a compatible ESP32 board from the HomecoreOS Board Library. Once you move to
                 Wiring &amp; Pins, this board selection is locked.
               </p>
             </div>
             {isBoardLocked && (
-              <Badge variant="warning" size="sm">
-                <RiLock2Line className="mr-1 size-3.5" />
-                Board Locked (Changing resets wiring)
+              <Badge variant="warning" size="sm" className="max-w-full shrink-0">
+                <RiLock2Line className="mr-1 size-3.5 shrink-0" />
+                <span className="truncate">Board Locked (Changing resets wiring)</span>
               </Badge>
             )}
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {compatibleBoards.map((board) => {
               const selected = board.boardProfileId === selectedBoardProfileId;
               return (
@@ -579,31 +744,31 @@ export function ProjectInstallWizardPage({
                   data-testid={`select-board-${board.boardSpec.slug}`}
                   onClick={() => handleSelectBoard(board)}
                   className={cn(
-                    "flex flex-col justify-between rounded-xl border p-4 text-left transition-all",
+                    "flex min-w-0 w-full flex-col justify-between rounded-xl border p-4 text-left transition-all",
                     selected
                       ? "border-teal-500 bg-teal-500/5 ring-1 ring-teal-500/40"
                       : "border-border bg-background hover:border-foreground/30"
                   )}
                 >
-                  <div className="space-y-3">
-                    <div className="flex h-28 items-center justify-center rounded-lg bg-muted/30 p-2">
+                  <div className="min-w-0 w-full space-y-3">
+                    <div className="flex h-28 w-full items-center justify-center overflow-hidden rounded-lg bg-muted/30 p-2">
                       <BoardVectorSvg
                         board={board.boardSpec as unknown as BoardProfileItem}
-                        className="h-full max-h-24 w-auto"
+                        className="h-full max-h-24 w-auto max-w-full"
                       />
                     </div>
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-foreground">
+                    <div className="min-w-0">
+                      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                        <span className="min-w-0 break-words text-sm font-semibold text-foreground">
                           {board.boardSpec.manufacturer} {board.boardSpec.model}
                         </span>
                         {board.tier === "recommended" && (
-                          <Badge variant="success" size="sm">
+                          <Badge variant="success" size="sm" className="shrink-0">
                             Recommended
                           </Badge>
                         )}
                       </div>
-                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      <p className="mt-0.5 break-words text-[11px] text-muted-foreground">
                         {chipFamilyLabel(board.boardSpec.chip_family)} · {board.boardSpec.flash_size_mb}MB
                         Flash · {board.safePinCount} safe GPIOs
                       </p>
@@ -614,12 +779,17 @@ export function ProjectInstallWizardPage({
             })}
           </div>
 
-          <div className="flex items-center justify-between border-t border-border/70 pt-4">
-            <Button variant="outline" onClick={() => setStep(1)}>
+          <div className="flex flex-col-reverse gap-3 border-t border-border/70 pt-4 sm:flex-row sm:items-center sm:justify-between">
+            <Button
+              variant="outline"
+              className="w-full sm:w-auto"
+              onClick={() => setStep(1)}
+            >
               <RiArrowLeftLine className="mr-1.5 size-4" />
               Back
             </Button>
             <Button
+              className="w-full sm:w-auto"
               disabled={!canManage || saving || !selectedEvaluatedBoard}
               onClick={() => void handleStep2Next()}
             >

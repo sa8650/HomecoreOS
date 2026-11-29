@@ -302,7 +302,7 @@ export const ConsoleShell = memo(function ConsoleShell({
           <main
             data-sidebar-hidden={sidebarHidden ? "true" : "false"}
             className={cn(
-              "mx-auto w-full flex-1",
+              "mx-auto w-full min-w-0 flex-1",
               // With the rail gone the workspace owns the whole viewport: the
               // usual reading-width cap is dropped so grids fill the space
               // instead of leaving a centred gap where the sidebar used to be.
