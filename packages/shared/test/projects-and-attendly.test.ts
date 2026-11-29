@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ATTENDLY_PROJECT_TEMPLATE,
   DEFAULT_ATTENDLY_POLICY,
+  LEGACY_ATTENDLY_PIN_KEY_ALIASES,
   NODEMCU_ESP8266_BOARD,
   SEEED_XIAO_OFFICIAL_BOARDS,
   VERIFIED_BOARD_CATALOG,
@@ -13,6 +14,7 @@ import {
   getProjectTemplateBySlug,
   listProjectTemplates,
   normalizeFirmwareFamily,
+  normalizeProjectPinConfig,
   normalizeRfidUid,
   sanitizeAttendlyPolicy,
   validateProjectPinAssignments,
@@ -116,6 +118,87 @@ describe("Project Template Registry & Attendly Board Compatibility", () => {
       "none"
     );
     expect(inputOnlyCheck.valid).toBe(false);
+  });
+
+  it("migrates legacy Attendly pin keys to canonical template roles without losing valid GPIO assignments", () => {
+    const esp32 = ALL_CATALOG_BOARDS.find((b) => b.slug === "esp32-devkitc-v4")!;
+
+    expect(LEGACY_ATTENDLY_PIN_KEY_ALIASES).toEqual({
+      rfidSck: "rc522_sck",
+      rfidMosi: "rc522_mosi",
+      rfidMiso: "rc522_miso",
+      rfidSda: "rc522_cs",
+      rfidRst: "rc522_rst",
+      buzzerPin: "buzzer",
+      i2cSda: "display_sda",
+      i2cScl: "display_scl",
+    });
+
+    // Legacy-only pin config migrates all valid GPIO numbers and strips legacy keys
+    const migrated = normalizeProjectPinConfig(
+      {
+        rfidSck: 18,
+        rfidMosi: 23,
+        rfidMiso: 19,
+        rfidSda: 5,
+        rfidRst: 22,
+        buzzerPin: 25,
+        i2cSda: 21,
+        i2cScl: 26,
+      },
+      ATTENDLY_PROJECT_TEMPLATE
+    );
+    expect(migrated).toEqual({
+      rc522_sck: 18,
+      rc522_mosi: 23,
+      rc522_miso: 19,
+      rc522_cs: 5,
+      rc522_rst: 22,
+      buzzer: 25,
+      display_sda: 21,
+      display_scl: 26,
+    });
+    expect("buzzerPin" in migrated).toBe(false);
+    expect("rfidSda" in migrated).toBe(false);
+
+    // Mixed canonical + legacy preserves valid canonical assignments and removes obsolete aliases
+    const mixed = normalizeProjectPinConfig(
+      {
+        rc522_sck: 18,
+        rfidSck: 14,
+        buzzer: 25,
+        buzzerPin: 27,
+        rfidRst: 22,
+      },
+      ATTENDLY_PROJECT_TEMPLATE
+    );
+    expect(mixed.rc522_sck).toBe(18);
+    expect(mixed.buzzer).toBe(25);
+    expect(mixed.rc522_rst).toBe(22);
+    expect("rfidSck" in mixed).toBe(false);
+    expect("buzzerPin" in mixed).toBe(false);
+    expect("rfidRst" in mixed).toBe(false);
+
+    // Validation and wiring plan both understand legacy input and emit canonical roles
+    const wiring = buildProjectBoardWiringPlan(
+      esp32,
+      ATTENDLY_PROJECT_TEMPLATE,
+      {
+        rfidSck: 18,
+        rfidMosi: 23,
+        rfidMiso: 19,
+        rfidSda: 5,
+        rfidRst: 22,
+        buzzerPin: 25,
+      },
+      "none"
+    );
+    expect(wiring.valid).toBe(true);
+    expect(wiring.pinConfig.buzzer).toBe(25);
+    expect("buzzerPin" in wiring.pinConfig).toBe(false);
+    const buzzerWire = wiring.connections.find((c) => c.role === "buzzer");
+    expect(buzzerWire?.componentId).toBe("buzzer");
+    expect(buzzerWire?.gpioPin).toBe(25);
   });
 });
 

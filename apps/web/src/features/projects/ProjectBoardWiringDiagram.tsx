@@ -146,9 +146,11 @@ export function ProjectBoardWiringDiagram({
     headerH: 52,
     rowH: 30,
   };
-  const rightBuzzerWires = rightWires.filter((c) => c.componentId === "piezo_buzzer");
+  const rightBuzzerWires = rightWires.filter(
+    (c) => c.componentId === "buzzer" || c.componentId === "piezo_buzzer"
+  );
   const rightDisplayWires = rightWires.filter(
-    (c) => c.componentId !== "piezo_buzzer"
+    (c) => c.componentId !== "buzzer" && c.componentId !== "piezo_buzzer"
   );
 
   const rightCardX = canvasW - 226;

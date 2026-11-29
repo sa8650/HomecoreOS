@@ -979,4 +979,188 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
       `);
     }
   });
+
+  it("enforces Step 2 boardProfileId persistence, rejects boardless Step 3, migrates legacy pin keys, persists Step 3 edits, and restores full Step 3 resume state", async () => {
+    // 1. Create a fresh Attendly draft project on Step 1
+    const createRes = await req("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ templateSlug: "attendly", name: "Step 3 Resume Test" }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      project: { id: string; setup_step: number; selected_board_profile_id: string | null };
+    };
+    const pid = created.project.id;
+    expect(created.project.setup_step).toBe(1);
+    expect(created.project.selected_board_profile_id).toBeNull();
+
+    // 2. Attempting to jump to setupStep = 3 without a boardProfileId must fail with 400
+    const boardlessStep3 = await req(`/api/projects/${pid}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        setupStep: 3,
+        selectedBoardProfileId: esp32DevkitId, // wrong/legacy key must NOT advance to Step 3
+      }),
+    });
+    expect(boardlessStep3.status).toBe(400);
+
+    const dbStillStep1 = await dbHarness.pg.query<{
+      setup_step: number;
+      selected_board_profile_id: string | null;
+    }>(
+      `SELECT setup_step, selected_board_profile_id FROM public.projects WHERE id = $1`,
+      [pid]
+    );
+    expect(dbStillStep1.rows[0]?.setup_step).toBe(1);
+    expect(dbStillStep1.rows[0]?.selected_board_profile_id).toBeNull();
+
+    // 3. Valid Step 2 submission with boardProfileId persists board profile, slug, instance, assignment, canonical pins & returns boardSpec
+    const step2Res = await req(`/api/projects/${pid}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        setupStep: 3,
+        boardProfileId: esp32DevkitId,
+        displayType: "none",
+      }),
+    });
+    expect(step2Res.status).toBe(200);
+    const step2Body = (await step2Res.json()) as {
+      project: {
+        selected_board_profile_id: string | null;
+        selected_board_slug: string | null;
+        board_instance_id: string | null;
+        setup_step: number;
+        pin_config: Record<string, number | null>;
+      };
+      boardSpec: { slug: string } | null;
+      pinValidation: { valid: boolean } | null;
+      wiringPlan: { valid: boolean } | null;
+    };
+    expect(step2Body.project.selected_board_profile_id).toBe(esp32DevkitId);
+    expect(step2Body.project.selected_board_slug).toBe("esp32-devkitc-v4");
+    expect(step2Body.project.board_instance_id).toBeTruthy();
+    expect(step2Body.project.setup_step).toBe(3);
+    expect(step2Body.boardSpec?.slug).toBe("esp32-devkitc-v4");
+    expect(step2Body.pinValidation?.valid).toBe(true);
+    expect(step2Body.wiringPlan?.valid).toBe(true);
+    expect(typeof step2Body.project.pin_config.rc522_sck).toBe("number");
+    expect(typeof step2Body.project.pin_config.buzzer).toBe("number");
+
+    // Verify project_board_assignments row was created with matching board profile & slug
+    const assignRows = await dbHarness.pg.query<{
+      board_profile_id: string;
+      board_slug: string;
+      status: string;
+    }>(
+      `SELECT board_profile_id, board_slug, status FROM public.project_board_assignments WHERE project_id = $1`,
+      [pid]
+    );
+    expect(assignRows.rows).toHaveLength(1);
+    expect(assignRows.rows[0]?.board_profile_id).toBe(esp32DevkitId);
+    expect(assignRows.rows[0]?.board_slug).toBe("esp32-devkitc-v4");
+
+    // 4. Legacy pin keys in PATCH /wizard migrate cleanly to canonical keys and remove obsolete aliases
+    const legacyPatchRes = await req(`/api/projects/${pid}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        setupStep: 3,
+        displayType: "ssd1306_oled",
+        pinConfig: {
+          rfidSck: 18,
+          rfidMosi: 23,
+          rfidMiso: 19,
+          rfidSda: 5,
+          rfidRst: 22,
+          buzzerPin: 25,
+          i2cSda: 21,
+          i2cScl: 26,
+        },
+      }),
+    });
+    expect(legacyPatchRes.status).toBe(200);
+    const legacyPatched = (await legacyPatchRes.json()) as {
+      project: { pin_config: Record<string, number | null>; display_type: string };
+    };
+    expect(legacyPatched.project.display_type).toBe("ssd1306_oled");
+    expect(legacyPatched.project.pin_config).toEqual({
+      rc522_sck: 18,
+      rc522_mosi: 23,
+      rc522_miso: 19,
+      rc522_cs: 5,
+      rc522_rst: 22,
+      buzzer: 25,
+      display_sda: 21,
+      display_scl: 26,
+    });
+    expect("buzzerPin" in legacyPatched.project.pin_config).toBe(false);
+
+    // 5. Reject pin conflict (assigning buzzer to same GPIO as rc522_cs = 5) and input-only GPIO 34
+    const conflictRes = await req(`/api/projects/${pid}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        pinConfig: { ...legacyPatched.project.pin_config, buzzer: 5 },
+      }),
+    });
+    expect(conflictRes.status).toBe(400);
+
+    const inputOnlyBuzzerRes = await req(`/api/projects/${pid}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        pinConfig: { ...legacyPatched.project.pin_config, buzzer: 34 },
+      }),
+    });
+    expect(inputOnlyBuzzerRes.status).toBe(400);
+
+    // 6. Resume fetch restores setup_step = 3, boardSpec, custom canonical pin_config, and display_type intact
+    const resumeRes = await req(`/api/projects/${pid}`, {
+      headers: { Cookie: ownerCookie },
+    });
+    expect(resumeRes.status).toBe(200);
+    const resumed = (await resumeRes.json()) as {
+      project: {
+        setup_step: number;
+        selected_board_profile_id: string | null;
+        selected_board_slug: string | null;
+        display_type: string;
+        pin_config: Record<string, number | null>;
+      };
+      boardSpec: { slug: string } | null;
+      wiringPlan: { valid: boolean } | null;
+    };
+    expect(resumed.project.setup_step).toBe(3);
+    expect(resumed.project.selected_board_profile_id).toBe(esp32DevkitId);
+    expect(resumed.project.selected_board_slug).toBe("esp32-devkitc-v4");
+    expect(resumed.project.display_type).toBe("ssd1306_oled");
+    expect(resumed.project.pin_config.buzzer).toBe(25);
+    expect("buzzerPin" in resumed.project.pin_config).toBe(false);
+    expect(resumed.boardSpec?.slug).toBe("esp32-devkitc-v4");
+    expect(resumed.wiringPlan?.valid).toBe(true);
+
+    // 7. Switching board updates both board_instances and project_board_assignments
+    const switchBoardRes = await req(`/api/projects/${pid}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        setupStep: 2,
+        boardProfileId: s3DevkitId,
+        displayType: "none",
+      }),
+    });
+    expect(switchBoardRes.status).toBe(200);
+    const switchedAssign = await dbHarness.pg.query<{
+      board_profile_id: string;
+      board_slug: string;
+    }>(
+      `SELECT board_profile_id, board_slug FROM public.project_board_assignments WHERE project_id = $1 AND status = 'provisioning'`,
+      [pid]
+    );
+    expect(switchedAssign.rows[0]?.board_profile_id).toBe(s3DevkitId);
+    expect(switchedAssign.rows[0]?.board_slug).toBe("esp32-s3-devkitc-1-n16r8");
+  });
 });

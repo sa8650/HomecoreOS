@@ -17,10 +17,14 @@ import {
   buildProjectBoardWiringPlan,
   chipFamilyLabel,
   evaluateReleaseCompatibilityForBoard,
+  normalizeProjectPinConfig,
+  resolveDefaultProjectPinMap,
   validateProjectPinAssignments,
   type AttendlyDisplayType,
   type BoardProfileSpec,
+  type ProjectBoardWiringPlan,
   type ProjectPinConfig,
+  type ProjectPinValidationIssue,
 } from "@homecoreos/shared";
 import { toast } from "sonner";
 import { apiFetch, invalidateApiCache } from "@/lib/api";
@@ -99,6 +103,12 @@ export function ProjectInstallWizardPage({
   const [step, setStep] = useState<number>(1);
   const initializedProjectIdRef = useRef<string | null>(null);
   const projectNameDirtyRef = useRef(false);
+  const boardSelectionDirtyRef = useRef(false);
+  const pinConfigDirtyRef = useRef(false);
+  const displayTypeDirtyRef = useRef(false);
+  const editingPinModalOpenRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const lastConfirmedUpdatedAtRef = useRef<string | null>(null);
 
   // Step 1: Name
   const [projectName, setProjectName] = useState("Attendly");
@@ -107,6 +117,11 @@ export function ProjectInstallWizardPage({
   useEffect(() => {
     initializedProjectIdRef.current = null;
     projectNameDirtyRef.current = false;
+    boardSelectionDirtyRef.current = false;
+    pinConfigDirtyRef.current = false;
+    displayTypeDirtyRef.current = false;
+    lastConfirmedUpdatedAtRef.current = null;
+    loadSeqRef.current += 1;
     setStep1Error(null);
     setLoadError(null);
     setLoading(true);
@@ -123,6 +138,10 @@ export function ProjectInstallWizardPage({
   const [displayType, setDisplayType] = useState<AttendlyDisplayType>("none");
   const [editingPinField, setEditingPinField] = useState<ProjectPinFieldMeta | null>(null);
 
+  useEffect(() => {
+    editingPinModalOpenRef.current = Boolean(editingPinField);
+  }, [editingPinField]);
+
   // Step 4: Firmware config
   const [selectedReleaseId, setSelectedReleaseId] = useState<string>("");
   const [eraseAll, setEraseAll] = useState<boolean>(false);
@@ -135,80 +154,181 @@ export function ProjectInstallWizardPage({
   const [binding, setBinding] = useState(false);
   const [completing, setCompleting] = useState(false);
 
-  const loadWizardData = useCallback(async () => {
-    try {
-      setLoadError(null);
-      const [det, fwRes, ctrlRes, homeRes, catRes] = await Promise.all([
-        apiFetch<ProjectDetailResponse>(`/api/projects/${projectId}`),
-        apiFetch<{ releases: FirmwareReleaseItem[] }>("/api/firmware/releases").catch(() => ({
-          releases: [] as FirmwareReleaseItem[],
-        })),
-        apiFetch<{ controllers: ControllerItem[] }>("/api/board-instances").catch(() => ({
-          controllers: [] as ControllerItem[],
-        })),
-        apiFetch<{ homes: HomeItem[] }>("/api/homes").catch(() => ({
-          homes: [] as HomeItem[],
-        })),
-        apiFetch<{ boards: BoardProfileItem[] }>("/api/board-library/catalog").catch(() => ({
-          boards: [] as BoardProfileItem[],
-        })),
-      ]);
-
-      setDetail(det);
-      const isInitialProjectLoad = initializedProjectIdRef.current !== projectId;
-      if (isInitialProjectLoad || !projectNameDirtyRef.current) {
-        setProjectName(det.project.name || "Attendly");
-        projectNameDirtyRef.current = false;
+  const loadWizardData = useCallback(
+    async (options?: { background?: boolean }) => {
+      if (options?.background && (savingRef.current || editingPinModalOpenRef.current)) {
+        return;
       }
-      setSelectedBoardProfileId(det.project.selected_board_profile_id ?? "");
-      setPinConfig(det.project.pin_config ?? {});
-      setDisplayType(det.project.display_type ?? "none");
-      if (det.project.installed_firmware_version) {
-        setFlashVerifiedVersion(det.project.installed_firmware_version);
-      }
-      if (isInitialProjectLoad) {
-        if (det.project.status !== "setup_in_progress") {
-          setStep(7);
-        } else {
-          setStep(Math.min(Math.max(det.project.setup_step || 1, 1), 6));
+      const reqSeq = ++loadSeqRef.current;
+      try {
+        if (!options?.background) {
+          setLoadError(null);
         }
-        initializedProjectIdRef.current = projectId;
+        const [det, fwRes, ctrlRes, homeRes, catRes] = await Promise.all([
+          apiFetch<ProjectDetailResponse>(`/api/projects/${projectId}`),
+          apiFetch<{ releases: FirmwareReleaseItem[] }>("/api/firmware/releases").catch(() => ({
+            releases: [] as FirmwareReleaseItem[],
+          })),
+          apiFetch<{ controllers: ControllerItem[] }>("/api/board-instances").catch(() => ({
+            controllers: [] as ControllerItem[],
+          })),
+          apiFetch<{ homes: HomeItem[] }>("/api/homes").catch(() => ({
+            homes: [] as HomeItem[],
+          })),
+          apiFetch<{ boards: BoardProfileItem[] }>("/api/board-library/catalog").catch(() => ({
+            boards: [] as BoardProfileItem[],
+          })),
+        ]);
+
+        // Discard response if a newer load or confirmed PATCH superseded it.
+        if (reqSeq !== loadSeqRef.current) return;
+
+        // Ignore stale real-time snapshots older than our latest confirmed save.
+        if (
+          options?.background &&
+          lastConfirmedUpdatedAtRef.current &&
+          det.project.updated_at &&
+          det.project.updated_at < lastConfirmedUpdatedAtRef.current
+        ) {
+          return;
+        }
+
+        const tplSlug = det.project.template_slug || det.template?.slug || "attendly";
+        const tplRes = await apiFetch<{
+          template: TemplateCatalogSummary;
+          evaluatedBoards?: TemplateEvaluatedBoard[];
+          compatibleBoards?: TemplateEvaluatedBoard[];
+          incompatibleBoards?: TemplateEvaluatedBoard[];
+        }>(`/api/projects/templates/${tplSlug}`).catch(() => null);
+
+        if (reqSeq !== loadSeqRef.current) return;
+
+        const normalizedBoards = tplRes
+          ? (tplRes.evaluatedBoards ?? [
+              ...(tplRes.compatibleBoards ?? []),
+              ...(tplRes.incompatibleBoards ?? []),
+            ])
+          : null;
+
+        if (normalizedBoards) {
+          setEvaluatedBoards(normalizedBoards);
+        }
+
+        const matchedEvalBoard = normalizedBoards
+          ? (normalizedBoards.find(
+              (b) =>
+                (det.project.selected_board_profile_id &&
+                  b.boardProfileId === det.project.selected_board_profile_id) ||
+                (det.project.selected_board_slug &&
+                  b.boardSpec.slug === det.project.selected_board_slug)
+            ) ?? null)
+          : null;
+
+        const resolvedBoardSpec = det.boardSpec ?? matchedEvalBoard?.boardSpec ?? null;
+        const normalizedPins = normalizeProjectPinConfig(
+          det.project.pin_config,
+          det.template
+        );
+        const serverDisplay: AttendlyDisplayType = det.project.display_type ?? "none";
+
+        if (det.project.updated_at) {
+          if (
+            !lastConfirmedUpdatedAtRef.current ||
+            det.project.updated_at >= lastConfirmedUpdatedAtRef.current
+          ) {
+            lastConfirmedUpdatedAtRef.current = det.project.updated_at;
+          }
+        }
+
+        setDetail((prev) => ({
+          ...det,
+          project: {
+            ...det.project,
+            pin_config: normalizedPins,
+          },
+          boardSpec: resolvedBoardSpec ?? prev?.boardSpec ?? null,
+        }));
+
+        const isInitialProjectLoad = initializedProjectIdRef.current !== projectId;
+        if (isInitialProjectLoad || !projectNameDirtyRef.current) {
+          setProjectName(det.project.name || "Attendly");
+          projectNameDirtyRef.current = false;
+        }
+
+        if (isInitialProjectLoad || !boardSelectionDirtyRef.current) {
+          const nextBoardId =
+            det.project.selected_board_profile_id ?? matchedEvalBoard?.boardProfileId ?? "";
+          if (isInitialProjectLoad || nextBoardId) {
+            setSelectedBoardProfileId(nextBoardId);
+            boardSelectionDirtyRef.current = false;
+          }
+        }
+
+        if (isInitialProjectLoad || !displayTypeDirtyRef.current) {
+          setDisplayType(serverDisplay);
+          displayTypeDirtyRef.current = false;
+        }
+
+        if (isInitialProjectLoad || !pinConfigDirtyRef.current) {
+          const hasAnyAssignedPin = Object.values(normalizedPins).some(
+            (v) => typeof v === "number"
+          );
+          if (hasAnyAssignedPin || !resolvedBoardSpec) {
+            setPinConfig(normalizedPins);
+          } else {
+            setPinConfig(
+              resolveDefaultProjectPinMap(resolvedBoardSpec, det.template, {
+                includeOptionalDisplay: serverDisplay !== "none",
+              })
+            );
+          }
+          pinConfigDirtyRef.current = false;
+        }
+
+        if (det.project.installed_firmware_version) {
+          setFlashVerifiedVersion(det.project.installed_firmware_version);
+        }
+
+        if (isInitialProjectLoad) {
+          if (det.project.status !== "setup_in_progress") {
+            setStep(7);
+          } else {
+            setStep(Math.min(Math.max(det.project.setup_step || 1, 1), 6));
+          }
+          initializedProjectIdRef.current = projectId;
+        }
+
+        setAccessReleases(
+          (fwRes.releases ?? []).filter((r) => r.firmware_family === "homecoreos-access")
+        );
+        setControllers(ctrlRes.controllers ?? []);
+        setHomes(homeRes.homes ?? []);
+        setCatalogBoards(catRes.boards ?? []);
+      } catch (err) {
+        if (reqSeq !== loadSeqRef.current) return;
+        const message = err instanceof Error ? err.message : "Failed to load project setup.";
+        if (!options?.background) {
+          setLoadError(message);
+          toast.error(message);
+        }
+      } finally {
+        if (reqSeq === loadSeqRef.current && !options?.background) {
+          setLoading(false);
+        }
       }
-
-      setAccessReleases(
-        (fwRes.releases ?? []).filter((r) => r.firmware_family === "homecoreos-access")
-      );
-      setControllers(ctrlRes.controllers ?? []);
-      setHomes(homeRes.homes ?? []);
-      setCatalogBoards(catRes.boards ?? []);
-
-      // Load compatible boards for this template (supports both Worker shape and legacy evaluatedBoards)
-      const tplSlug = det.project.template_slug || det.template?.slug || "attendly";
-      const tplRes = await apiFetch<{
-        template: TemplateCatalogSummary;
-        evaluatedBoards?: TemplateEvaluatedBoard[];
-        compatibleBoards?: TemplateEvaluatedBoard[];
-        incompatibleBoards?: TemplateEvaluatedBoard[];
-      }>(`/api/projects/templates/${tplSlug}`);
-      const normalizedBoards = tplRes.evaluatedBoards ?? [
-        ...(tplRes.compatibleBoards ?? []),
-        ...(tplRes.incompatibleBoards ?? []),
-      ];
-      setEvaluatedBoards(normalizedBoards);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to load project setup.";
-      setLoadError(message);
-      toast.error(message);
-    } finally {
-      setLoading(false);
-    }
-  }, [projectId]);
+    },
+    [projectId]
+  );
 
   useEffect(() => {
     void loadWizardData();
   }, [loadWizardData]);
 
-  useLiveSync(loadWizardData, { kinds: ["project", "board"] });
+  const handleLiveSync = useCallback(() => {
+    void loadWizardData({ background: true });
+  }, [loadWizardData]);
+
+  useLiveSync(handleLiveSync, { kinds: ["project", "board"] });
 
   const compatibleBoards = useMemo(
     () => evaluatedBoards.filter((b) => b.compatible),
@@ -217,12 +337,32 @@ export function ProjectInstallWizardPage({
 
   const selectedEvaluatedBoard = useMemo(
     () =>
-      evaluatedBoards.find((b) => b.boardProfileId === selectedBoardProfileId) ?? null,
-    [evaluatedBoards, selectedBoardProfileId]
+      evaluatedBoards.find((b) => b.boardProfileId === selectedBoardProfileId) ??
+      (detail?.project.selected_board_profile_id
+        ? evaluatedBoards.find(
+            (b) => b.boardProfileId === detail.project.selected_board_profile_id
+          )
+        : undefined) ??
+      (detail?.project.selected_board_slug
+        ? evaluatedBoards.find(
+            (b) => b.boardSpec.slug === detail.project.selected_board_slug
+          )
+        : undefined) ??
+      null,
+    [
+      evaluatedBoards,
+      selectedBoardProfileId,
+      detail?.project.selected_board_profile_id,
+      detail?.project.selected_board_slug,
+    ]
   );
 
-  const activeBoardSpec: BoardProfileSpec | null =
-    selectedEvaluatedBoard?.boardSpec ?? detail?.boardSpec ?? null;
+  const activeBoardSpec: BoardProfileSpec | null = useMemo(() => {
+    if (step === 2 && selectedEvaluatedBoard) {
+      return selectedEvaluatedBoard.boardSpec;
+    }
+    return detail?.boardSpec ?? selectedEvaluatedBoard?.boardSpec ?? null;
+  }, [detail?.boardSpec, selectedEvaluatedBoard, step]);
 
   // Board selection is locked once the user has saved a board and moved to Step 3+
   const isBoardLocked = Boolean(
@@ -280,6 +420,9 @@ export function ProjectInstallWizardPage({
     options?: {
       navigateToStep?: number | null;
       onError?: (message: string) => void;
+      expectedBoardSpec?: BoardProfileSpec | null;
+      requireBoardProfileId?: string;
+      rethrow?: boolean;
     }
   ) {
     if (savingRef.current) return false;
@@ -287,22 +430,76 @@ export function ProjectInstallWizardPage({
     setSaving(true);
     try {
       const payload = nextStep !== undefined ? { ...patch, setupStep: nextStep } : patch;
-      const res = await apiFetch<{ project?: ProjectDetailResponse["project"] }>(
-        `/api/projects/${projectId}/wizard`,
-        {
-          method: "PATCH",
-          body: JSON.stringify(payload),
-        }
-      );
+      const res = await apiFetch<{
+        project?: ProjectDetailResponse["project"];
+        boardSpec?: BoardProfileSpec | null;
+        pinValidation?: {
+          valid: boolean;
+          errors: ProjectPinValidationIssue[];
+          warnings: ProjectPinValidationIssue[];
+        } | null;
+        wiringPlan?: ProjectBoardWiringPlan | null;
+      }>(`/api/projects/${projectId}/wizard`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
       if (!res?.project?.id) {
         throw new Error("Server did not return updated project details.");
       }
+      if (
+        options?.requireBoardProfileId &&
+        res.project.selected_board_profile_id !== options.requireBoardProfileId
+      ) {
+        throw new Error(
+          "Selected ESP32 board could not be confirmed on the server. Please try again."
+        );
+      }
+
+      // Supersede any in-flight GET so stale responses cannot overwrite this confirmed save.
+      loadSeqRef.current += 1;
+      if (res.project.updated_at) {
+        lastConfirmedUpdatedAtRef.current = res.project.updated_at;
+      }
+
+      const normalizedSavedPins = normalizeProjectPinConfig(
+        res.project.pin_config,
+        detail?.template
+      );
+      const savedProject: ProjectDetailResponse["project"] = {
+        ...res.project,
+        pin_config: normalizedSavedPins,
+      };
+
       invalidateApiCache("/api/projects");
-      setDetail((prev) => (prev ? { ...prev, project: res.project! } : prev));
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              project: savedProject,
+              boardSpec: res.boardSpec ?? options?.expectedBoardSpec ?? prev.boardSpec,
+              pinValidation: res.pinValidation ?? prev.pinValidation,
+              wiringPlan: res.wiringPlan ?? prev.wiringPlan,
+            }
+          : prev
+      );
+
       if (patch.name !== undefined) {
-        setProjectName(res.project.name);
+        setProjectName(savedProject.name);
         projectNameDirtyRef.current = false;
       }
+      if (patch.boardProfileId !== undefined) {
+        setSelectedBoardProfileId(savedProject.selected_board_profile_id ?? "");
+        boardSelectionDirtyRef.current = false;
+      }
+      if (patch.pinConfig !== undefined || patch.boardProfileId !== undefined) {
+        setPinConfig(normalizedSavedPins);
+        pinConfigDirtyRef.current = false;
+      }
+      if (patch.displayType !== undefined) {
+        setDisplayType(savedProject.display_type ?? "none");
+        displayTypeDirtyRef.current = false;
+      }
+
       const targetStep =
         options?.navigateToStep !== undefined ? options.navigateToStep : nextStep;
       if (targetStep !== undefined && targetStep !== null) {
@@ -313,6 +510,9 @@ export function ProjectInstallWizardPage({
       const message = err instanceof Error ? err.message : "Could not save setup progress.";
       options?.onError?.(message);
       toast.error(message);
+      if (options?.rethrow) {
+        throw err instanceof Error ? err : new Error(message);
+      }
       return false;
     } finally {
       savingRef.current = false;
@@ -386,31 +586,47 @@ export function ProjectInstallWizardPage({
       setPendingBoardChange(board);
       return;
     }
+    const keepingSavedBoard =
+      board.boardProfileId === detail?.project.selected_board_profile_id &&
+      Object.values(normalizeProjectPinConfig(pinConfig, detail?.template)).some(
+        (v) => typeof v === "number"
+      );
     setSelectedBoardProfileId(board.boardProfileId);
-    setPinConfig(
-      displayType !== "none" && board.supportsOptionalDisplay
-        ? board.defaultPinsWithDisplay
-        : board.defaultPins
-    );
+    boardSelectionDirtyRef.current =
+      board.boardProfileId !== (detail?.project.selected_board_profile_id ?? "");
+    if (!keepingSavedBoard) {
+      setPinConfig(
+        normalizeProjectPinConfig(
+          displayType !== "none" && board.supportsOptionalDisplay
+            ? board.defaultPinsWithDisplay
+            : board.defaultPins,
+          detail?.template
+        )
+      );
+    }
   }
 
   async function confirmBoardResetAndChange() {
     if (!pendingBoardChange) return;
     const nextBoard = pendingBoardChange;
     setPendingBoardChange(null);
-    const nextPins = nextBoard.defaultPins;
-    setSelectedBoardProfileId(nextBoard.boardProfileId);
-    setDisplayType("none");
-    setPinConfig(nextPins);
-    await saveSetupProgress(
+    const nextPins = normalizeProjectPinConfig(nextBoard.defaultPins, detail?.template);
+    const saved = await saveSetupProgress(
       {
-        selectedBoardProfileId: nextBoard.boardProfileId,
+        boardProfileId: nextBoard.boardProfileId,
         displayType: "none",
         pinConfig: nextPins,
       },
-      2
+      2,
+      {
+        navigateToStep: 2,
+        expectedBoardSpec: nextBoard.boardSpec,
+        requireBoardProfileId: nextBoard.boardProfileId,
+      }
     );
-    toast.info("Board changed and wiring configuration reset to safe defaults.");
+    if (saved) {
+      toast.info("Board changed and wiring configuration reset to safe defaults.");
+    }
   }
 
   async function handleStep2Next() {
@@ -418,37 +634,181 @@ export function ProjectInstallWizardPage({
       toast.error("Select a compatible ESP32 board to continue.");
       return;
     }
+    const normalizedCurrent = normalizeProjectPinConfig(pinConfig, detail?.template);
+    const keepingSavedBoard =
+      selectedEvaluatedBoard.boardProfileId === detail?.project.selected_board_profile_id;
+    const hasCurrentRequiredPins = (detail?.template.pinRoles ?? [])
+      .filter((r) => r.required)
+      .every((r) => typeof normalizedCurrent[r.role] === "number");
+
     const nextPins =
-      Object.keys(pinConfig).length > 0 ? pinConfig : selectedEvaluatedBoard.defaultPins;
-    setPinConfig(nextPins);
+      keepingSavedBoard && hasCurrentRequiredPins
+        ? normalizedCurrent
+        : normalizeProjectPinConfig(
+            displayType !== "none" && selectedEvaluatedBoard.supportsOptionalDisplay
+              ? selectedEvaluatedBoard.defaultPinsWithDisplay
+              : selectedEvaluatedBoard.defaultPins,
+            detail?.template
+          );
+
+    const persistedStep = Math.max(detail?.project.setup_step ?? 2, 3);
     await saveSetupProgress(
       {
-        selectedBoardProfileId: selectedEvaluatedBoard.boardProfileId,
+        boardProfileId: selectedEvaluatedBoard.boardProfileId,
         pinConfig: nextPins,
         displayType,
       },
-      3
+      persistedStep,
+      {
+        navigateToStep: 3,
+        expectedBoardSpec: selectedEvaluatedBoard.boardSpec,
+        requireBoardProfileId: selectedEvaluatedBoard.boardProfileId,
+      }
     );
   }
 
-  function handlePinFieldSave(fieldKey: ProjectPinFieldKey, pin: number | null) {
-    setPinConfig((prev) => ({
-      ...prev,
-      [fieldKey]: pin,
-    }));
+  async function handlePinFieldSave(
+    fieldKey: ProjectPinFieldKey,
+    pin: number | null
+  ): Promise<boolean> {
+    if (!activeBoardSpec || !detail?.template) {
+      throw new Error("Board specification is unavailable. Reload or re-select your board.");
+    }
+    const previousPins = pinConfig;
+    const nextPins = normalizeProjectPinConfig(
+      {
+        ...pinConfig,
+        [fieldKey]: pin,
+      },
+      detail.template
+    );
+
+    const check = validateProjectPinAssignments(
+      activeBoardSpec,
+      detail.template,
+      nextPins,
+      displayType
+    );
+    const fieldError = check.errors.find((e) => e.role === fieldKey);
+    if (fieldError) {
+      throw new Error(fieldError.message);
+    }
+
+    // Update wiring diagram and validation immediately, then persist to backend.
+    pinConfigDirtyRef.current = true;
+    setPinConfig(nextPins);
+
+    const resolvedBoardProfileId =
+      detail.project.selected_board_profile_id ??
+      selectedEvaluatedBoard?.boardProfileId ??
+      (selectedBoardProfileId || undefined);
+
+    try {
+      const persistedStep = Math.max(detail.project.setup_step ?? 3, 3);
+      const saved = await saveSetupProgress(
+        {
+          ...(resolvedBoardProfileId ? { boardProfileId: resolvedBoardProfileId } : {}),
+          pinConfig: nextPins,
+          displayType,
+        },
+        persistedStep,
+        {
+          navigateToStep: null,
+          expectedBoardSpec: activeBoardSpec,
+          rethrow: true,
+        }
+      );
+      if (saved) {
+        toast.success("Pin assignment saved.");
+      }
+      return saved;
+    } catch (err) {
+      // Revert local wizard state while keeping the modal open with the user's choice.
+      setPinConfig(previousPins);
+      pinConfigDirtyRef.current = false;
+      throw err;
+    }
+  }
+
+  async function handleToggleOptionalDisplay(checked: boolean) {
+    if (!activeBoardSpec || !detail?.template) return;
+    const previousDisplay = displayType;
+    const previousPins = pinConfig;
+    const nextDisplay: AttendlyDisplayType = checked ? "ssd1306_oled" : "none";
+    const normalizedCurrent = normalizeProjectPinConfig(pinConfig, detail.template);
+
+    let nextPins: ProjectPinConfig;
+    if (checked) {
+      const fallbackDefaults =
+        selectedEvaluatedBoard?.defaultPinsWithDisplay ??
+        resolveDefaultProjectPinMap(activeBoardSpec, detail.template, {
+          includeOptionalDisplay: true,
+        });
+      nextPins = normalizeProjectPinConfig(
+        {
+          ...normalizedCurrent,
+          display_sda: normalizedCurrent.display_sda ?? fallbackDefaults.display_sda ?? null,
+          display_scl: normalizedCurrent.display_scl ?? fallbackDefaults.display_scl ?? null,
+        },
+        detail.template
+      );
+    } else {
+      nextPins = normalizeProjectPinConfig(
+        {
+          ...normalizedCurrent,
+          display_sda: null,
+          display_scl: null,
+        },
+        detail.template
+      );
+    }
+
+    displayTypeDirtyRef.current = true;
+    pinConfigDirtyRef.current = true;
+    setDisplayType(nextDisplay);
+    setPinConfig(nextPins);
+
+    const persistedStep = Math.max(detail.project.setup_step ?? 3, 3);
+    const saved = await saveSetupProgress(
+      {
+        pinConfig: nextPins,
+        displayType: nextDisplay,
+      },
+      persistedStep,
+      {
+        navigateToStep: null,
+        expectedBoardSpec: activeBoardSpec,
+      }
+    );
+    if (!saved) {
+      setDisplayType(previousDisplay);
+      setPinConfig(previousPins);
+      displayTypeDirtyRef.current = false;
+      pinConfigDirtyRef.current = false;
+    }
   }
 
   async function handleStep3Next() {
+    if (!activeBoardSpec) {
+      toast.error("Select a compatible ESP32 board before continuing.");
+      return;
+    }
     if (!pinValidation?.valid) {
       toast.error("Resolve all pin validation errors before continuing.");
       return;
     }
+    const normalizedPins = normalizeProjectPinConfig(pinConfig, detail?.template);
+    const persistedStep = Math.max(detail?.project.setup_step ?? 3, 4);
     await saveSetupProgress(
       {
-        pinConfig,
+        pinConfig: normalizedPins,
         displayType,
       },
-      4
+      persistedStep,
+      {
+        navigateToStep: 4,
+        expectedBoardSpec: activeBoardSpec,
+      }
     );
   }
 
@@ -734,50 +1094,69 @@ export function ProjectInstallWizardPage({
             )}
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {compatibleBoards.map((board) => {
-              const selected = board.boardProfileId === selectedBoardProfileId;
-              return (
-                <button
-                  key={board.boardProfileId}
+          {compatibleBoards.length === 0 ? (
+            <StatusAlert tone="warning" title="Compatible boards unavailable">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span>
+                  Could not load compatible ESP32 boards from the HomecoreOS Board Library.
+                </span>
+                <Button
                   type="button"
-                  data-testid={`select-board-${board.boardSpec.slug}`}
-                  onClick={() => handleSelectBoard(board)}
-                  className={cn(
-                    "flex min-w-0 w-full flex-col justify-between rounded-xl border p-4 text-left transition-all",
-                    selected
-                      ? "border-teal-500 bg-teal-500/5 ring-1 ring-teal-500/40"
-                      : "border-border bg-background hover:border-foreground/30"
-                  )}
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void loadWizardData()}
                 >
-                  <div className="min-w-0 w-full space-y-3">
-                    <div className="flex h-28 w-full items-center justify-center overflow-hidden rounded-lg bg-muted/30 p-2">
-                      <BoardVectorSvg
-                        board={board.boardSpec as unknown as BoardProfileItem}
-                        className="h-full max-h-24 w-auto max-w-full"
-                      />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                        <span className="min-w-0 break-words text-sm font-semibold text-foreground">
-                          {board.boardSpec.manufacturer} {board.boardSpec.model}
-                        </span>
-                        {board.tier === "recommended" && (
-                          <Badge variant="success" size="sm" className="shrink-0">
-                            Recommended
-                          </Badge>
-                        )}
+                  <RiRefreshLine className="mr-1.5 size-3.5" />
+                  Retry
+                </Button>
+              </div>
+            </StatusAlert>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {compatibleBoards.map((board) => {
+                const selected = board.boardProfileId === selectedBoardProfileId;
+                return (
+                  <button
+                    key={board.boardProfileId}
+                    type="button"
+                    data-testid={`select-board-${board.boardSpec.slug}`}
+                    onClick={() => handleSelectBoard(board)}
+                    className={cn(
+                      "flex min-w-0 w-full flex-col justify-between rounded-xl border p-4 text-left transition-all",
+                      selected
+                        ? "border-teal-500 bg-teal-500/5 ring-1 ring-teal-500/40"
+                        : "border-border bg-background hover:border-foreground/30"
+                    )}
+                  >
+                    <div className="min-w-0 w-full space-y-3">
+                      <div className="flex h-28 w-full items-center justify-center overflow-hidden rounded-lg bg-muted/30 p-2">
+                        <BoardVectorSvg
+                          board={board.boardSpec as unknown as BoardProfileItem}
+                          className="h-full max-h-24 w-auto max-w-full"
+                        />
                       </div>
-                      <p className="mt-0.5 break-words text-[11px] text-muted-foreground">
-                        {chipFamilyLabel(board.boardSpec.chip_family)} · {board.boardSpec.flash_size_mb}MB
-                        Flash · {board.safePinCount} safe GPIOs
-                      </p>
+                      <div className="min-w-0">
+                        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                          <span className="min-w-0 break-words text-sm font-semibold text-foreground">
+                            {board.boardSpec.manufacturer} {board.boardSpec.model}
+                          </span>
+                          {board.tier === "recommended" && (
+                            <Badge variant="success" size="sm" className="shrink-0">
+                              Recommended
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="mt-0.5 break-words text-[11px] text-muted-foreground">
+                          {chipFamilyLabel(board.boardSpec.chip_family)} · {board.boardSpec.flash_size_mb}MB
+                          Flash · {board.safePinCount} safe GPIOs
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div className="flex flex-col-reverse gap-3 border-t border-border/70 pt-4 sm:flex-row sm:items-center sm:justify-between">
             <Button
@@ -791,6 +1170,7 @@ export function ProjectInstallWizardPage({
             <Button
               className="w-full sm:w-auto"
               disabled={!canManage || saving || !selectedEvaluatedBoard}
+              data-testid="step2-continue-btn"
               onClick={() => void handleStep2Next()}
             >
               {saving ? "Saving..." : "Lock Board & Configure Wiring"}
@@ -800,18 +1180,66 @@ export function ProjectInstallWizardPage({
         </section>
       )}
 
+      {/* Missing Board Recovery Panel (Steps 3-6) — prevents blank pages if board data is missing */}
+      {step >= 3 && step <= 6 && !activeBoardSpec && (
+        <section
+          className="w-full min-w-0 space-y-4 rounded-2xl border border-border bg-card p-4 sm:p-6"
+          data-testid="step3-missing-board-recovery"
+        >
+          <div className="min-w-0 space-y-1">
+            <h2 className="text-base font-semibold text-foreground">
+              {step === 3
+                ? "Step 3 — Wiring and Pin Setup"
+                : `Step ${step} — Board Configuration Unavailable`}
+            </h2>
+            <p className="break-words text-xs leading-relaxed text-muted-foreground">
+              We could not restore the ESP32 board specification for this project. Retry loading the
+              saved board data or return to Step 2 to select and save a compatible ESP32 board.
+            </p>
+          </div>
+
+          <StatusAlert tone="warning" title="Saved board configuration unavailable">
+            {detail.project.selected_board_profile_id
+              ? "The saved ESP32 board profile could not be loaded right now. Try reloading, or return to Board Selection to pick a compatible board."
+              : "No ESP32 board has been saved for this project yet. Return to Board Selection to choose and save a compatible board before configuring wiring."}
+          </StatusAlert>
+
+          <div className="flex flex-col-reverse gap-3 border-t border-border/70 pt-4 sm:flex-row sm:items-center sm:justify-between">
+            <Button
+              type="button"
+              variant="outline"
+              className="w-full sm:w-auto"
+              data-testid="recovery-back-to-board-btn"
+              onClick={() => setStep(2)}
+            >
+              <RiArrowLeftLine className="mr-1.5 size-4" />
+              Back to Board Selection
+            </Button>
+            <Button
+              type="button"
+              className="w-full sm:w-auto"
+              data-testid="recovery-retry-board-btn"
+              onClick={() => void loadWizardData()}
+            >
+              <RiRefreshLine className="mr-1.5 size-4" />
+              Retry Loading Board
+            </Button>
+          </div>
+        </section>
+      )}
+
       {/* STEP 3: Wiring and Pin Setup */}
       {step === 3 && activeBoardSpec && (
         <section
-          className="space-y-5 rounded-2xl border border-border bg-card p-6"
+          className="w-full min-w-0 space-y-5 rounded-2xl border border-border bg-card p-4 sm:p-6"
           data-testid="setup-step-3"
         >
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="space-y-1">
+          <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 flex-1 space-y-1">
               <h2 className="text-base font-semibold text-foreground">
                 Step 3 — Wiring and Pin Setup
               </h2>
-              <p className="text-xs text-muted-foreground">
+              <p className="break-words text-xs leading-relaxed text-muted-foreground">
                 Locked board:{" "}
                 <span className="font-semibold text-foreground">
                   {activeBoardSpec.manufacturer} {activeBoardSpec.model}
@@ -819,7 +1247,7 @@ export function ProjectInstallWizardPage({
                 . Click any pin below to open the HomecoreOS pin-management modal.
               </p>
             </div>
-            <Badge variant="outline" size="sm">
+            <Badge variant="outline" size="sm" className="shrink-0">
               <RiLock2Line className="mr-1 size-3.5" />
               Board Locked
             </Badge>
@@ -845,27 +1273,18 @@ export function ProjectInstallWizardPage({
           )}
 
           {/* Component Pin Assignments Table */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
+          <div className="min-w-0 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                 Component GPIO Assignments
               </h3>
-              {selectedEvaluatedBoard?.supportsOptionalDisplay && (
+              {(selectedEvaluatedBoard?.supportsOptionalDisplay || displayType !== "none") && (
                 <div className="flex items-center gap-2 text-xs">
                   <span className="text-muted-foreground">Optional OLED Display</span>
                   <Switch
                     checked={displayType !== "none"}
-                    onCheckedChange={(checked) => {
-                      const nextDisplay: AttendlyDisplayType = checked ? "ssd1306_oled" : "none";
-                      setDisplayType(nextDisplay);
-                      if (checked && selectedEvaluatedBoard.defaultPinsWithDisplay) {
-                        setPinConfig((prev) => ({
-                          ...prev,
-                          i2cSda: prev.i2cSda ?? selectedEvaluatedBoard.defaultPinsWithDisplay.i2cSda,
-                          i2cScl: prev.i2cScl ?? selectedEvaluatedBoard.defaultPinsWithDisplay.i2cScl,
-                        }));
-                      }
-                    }}
+                    disabled={!canManage || saving}
+                    onCheckedChange={(checked) => void handleToggleOptionalDisplay(checked)}
                   />
                 </div>
               )}
@@ -879,22 +1298,29 @@ export function ProjectInstallWizardPage({
                 return (
                   <div
                     key={field.key}
-                    className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
+                    data-testid={`pin-row-${field.key}`}
+                    className="flex min-w-0 flex-col gap-2 px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between"
                   >
-                    <div>
-                      <div className="font-medium text-foreground">{field.label}</div>
-                      <div className="text-[11px] text-muted-foreground">
+                    <div className="min-w-0">
+                      <div className="break-words font-medium text-foreground">{field.label}</div>
+                      <div className="break-words text-[11px] text-muted-foreground">
                         {field.componentName}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <Badge variant="outline" size="sm" className="font-mono">
+                    <div className="flex shrink-0 items-center justify-between gap-2 sm:justify-end">
+                      <Badge
+                        variant="outline"
+                        size="sm"
+                        className="font-mono"
+                        data-testid={`pin-value-${field.key}`}
+                      >
                         {assigned !== null && assigned !== undefined ? `GPIO ${assigned}` : "Unassigned"}
                       </Badge>
                       <Button
                         type="button"
                         size="sm"
                         variant="outline"
+                        disabled={!canManage}
                         data-testid={`edit-pin-${field.key}`}
                         onClick={() => setEditingPinField(field)}
                       >
@@ -908,13 +1334,19 @@ export function ProjectInstallWizardPage({
             </div>
           </div>
 
-          <div className="flex items-center justify-between border-t border-border/70 pt-4">
-            <Button variant="outline" onClick={() => setStep(2)}>
+          <div className="flex flex-col-reverse gap-3 border-t border-border/70 pt-4 sm:flex-row sm:items-center sm:justify-between">
+            <Button
+              variant="outline"
+              className="w-full sm:w-auto"
+              onClick={() => setStep(2)}
+            >
               <RiArrowLeftLine className="mr-1.5 size-4" />
               Back
             </Button>
             <Button
+              className="w-full sm:w-auto"
               disabled={!canManage || saving || !pinValidation?.valid}
+              data-testid="step3-continue-btn"
               onClick={() => void handleStep3Next()}
             >
               {saving ? "Saving..." : "Next: Firmware Configuration"}
@@ -1254,6 +1686,7 @@ export function ProjectInstallWizardPage({
           boardSpec={activeBoardSpec}
           field={editingPinField}
           pinConfig={pinConfig}
+          displayType={displayType}
           onSavePin={handlePinFieldSave}
         />
       )}

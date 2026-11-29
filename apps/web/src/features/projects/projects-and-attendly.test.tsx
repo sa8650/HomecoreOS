@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -6,10 +6,13 @@ import {
   VERIFIED_BOARD_CATALOG,
   buildProjectBoardWiringPlan,
   evaluateBoardForProjectTemplate,
+  type ProjectPinConfig,
 } from "@homecoreos/shared";
 import { invalidateApiCache } from "@/lib/api";
+import * as RealtimeProvider from "@/lib/realtime/RealtimeProvider";
 import { TimezoneContext } from "@/lib/timezone";
 import { ProjectBoardWiringDiagram } from "./ProjectBoardWiringDiagram";
+import { ATTENDLY_PIN_FIELDS } from "./ProjectPinEditorModal";
 import { ProjectsHubPage } from "./ProjectsHubPage";
 import { ProjectInstallWizardPage } from "./ProjectInstallWizardPage";
 import { AttendlyWorkspacePage } from "./AttendlyWorkspacePage";
@@ -352,8 +355,8 @@ describe("Projects Navigation, 6-Step Setup Workflow, Pin Reuse & Attendly Works
     });
     expect(screen.getByText("Board Locked")).toBeInTheDocument();
 
-    // Open the reused HomecoreOS GpioPinPicker modal
-    await user.click(screen.getByTestId("edit-pin-buzzerPin"));
+    // Open the reused HomecoreOS GpioPinPicker modal (canonical key: buzzer)
+    await user.click(screen.getByTestId("edit-pin-buzzer"));
     expect(screen.getByTestId("project-pin-editor-modal")).toBeInTheDocument();
   });
 
@@ -1257,5 +1260,605 @@ describe("Projects Navigation, 6-Step Setup Workflow, Pin Reuse & Attendly Works
       expect(screen.getByTestId("setup-step-2")).toBeInTheDocument();
     });
     expect(patchPayloads).toEqual([{ name: "South Lobby Reader", setupStep: 3 }]);
+  });
+
+  it("persists Step 2 with boardProfileId, refuses advancing on unconfirmed save, and keeps Step 3 visible across live-sync refreshes", async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+    const devkit = VERIFIED_BOARD_CATALOG.find((b) => b.slug === "esp32-devkitc-v4")!;
+    const evaluation = evaluateBoardForProjectTemplate(devkit, ATTENDLY_PROJECT_TEMPLATE);
+    const projectId = "77777777-7777-4777-8777-777777777777";
+    const patchPayloads: Array<Record<string, unknown>> = [];
+
+    let liveSyncCallback: (() => void | Promise<void>) | null = null;
+    const liveSyncSpy = vi
+      .spyOn(RealtimeProvider, "useLiveSync")
+      .mockImplementation((cb) => {
+        liveSyncCallback = cb;
+        return { isLive: true, state: "live" };
+      });
+
+    let rejectFirstStep2Save = true;
+    let serveStaleGetOnce = false;
+    let savedProject: Record<string, unknown> = {
+      id: projectId,
+      account_id: "acct-1",
+      home_id: null,
+      template_id: ATTENDLY_PROJECT_TEMPLATE.id,
+      template_slug: "attendly",
+      name: "Lab Entrance Attendly",
+      status: "setup_in_progress",
+      setup_step: 2,
+      setup_completed_at: null,
+      selected_board_profile_id: null,
+      selected_board_slug: null,
+      board_instance_id: null,
+      pending_replacement_board_id: null,
+      installed_firmware_version: null,
+      firmware_install_status: "pending",
+      firmware_install_method: null,
+      pin_config: {},
+      display_type: "none",
+      component_checklist: {},
+      assembly_checklist: {},
+      hardware_test_status: "untested",
+      hardware_tested_at: null,
+      timezone: "UTC",
+      settings: {},
+      last_activity_at: "2026-11-29T10:00:00Z",
+      created_at: "2026-11-29T09:00:00Z",
+      updated_at: "2026-11-29T10:00:00Z",
+    };
+
+    try {
+      globalThis.fetch = vi.fn(async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (url.endsWith(`/api/projects/${projectId}`) && method === "GET") {
+          if (serveStaleGetOnce) {
+            serveStaleGetOnce = false;
+            return jsonResponse({
+              project: {
+                ...savedProject,
+                selected_board_profile_id: null,
+                selected_board_slug: null,
+                updated_at: "2026-11-29T09:59:00Z", // stale snapshot older than confirmed save
+              },
+              template: ATTENDLY_PROJECT_TEMPLATE,
+              board: null,
+              boardSpec: null,
+              pendingReplacementBoard: null,
+              pendingReplacementBoardSpec: null,
+              boardAssignments: [],
+              pinValidation: null,
+              wiringPlan: null,
+              events: [],
+            });
+          }
+          const hasBoard = Boolean(savedProject.selected_board_profile_id);
+          return jsonResponse({
+            project: savedProject,
+            template: ATTENDLY_PROJECT_TEMPLATE,
+            board: null,
+            boardSpec: hasBoard ? devkit : null,
+            pendingReplacementBoard: null,
+            pendingReplacementBoardSpec: null,
+            boardAssignments: [],
+            pinValidation: hasBoard ? { valid: true, errors: [], warnings: [] } : null,
+            wiringPlan: hasBoard
+              ? buildProjectBoardWiringPlan(
+                  devkit,
+                  ATTENDLY_PROJECT_TEMPLATE,
+                  savedProject.pin_config as ProjectPinConfig,
+                  "none"
+                )
+              : null,
+            events: [],
+          });
+        }
+
+        if (url.endsWith(`/api/projects/${projectId}/wizard`) && method === "PATCH") {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          patchPayloads.push(parsed);
+          if (rejectFirstStep2Save) {
+            rejectFirstStep2Save = false;
+            return jsonResponse({ error: "Temporary database outage" }, 500);
+          }
+          const persistedPins = (parsed.pinConfig ?? evaluation.defaultPins) as ProjectPinConfig;
+          savedProject = {
+            ...savedProject,
+            setup_step: Number(parsed.setupStep ?? 3),
+            selected_board_profile_id: String(parsed.boardProfileId ?? ""),
+            selected_board_slug: devkit.slug,
+            board_instance_id: "bi-1",
+            pin_config: persistedPins,
+            display_type: String(parsed.displayType ?? "none"),
+            updated_at: "2026-11-29T10:05:00Z",
+          };
+          return jsonResponse({
+            project: savedProject,
+            boardSpec: devkit,
+            pinValidation: { valid: true, errors: [], warnings: [] },
+            wiringPlan: buildProjectBoardWiringPlan(
+              devkit,
+              ATTENDLY_PROJECT_TEMPLATE,
+              persistedPins,
+              "none"
+            ),
+          });
+        }
+
+        if (url.includes("/api/projects/templates/attendly")) {
+          return jsonResponse({
+            template: ATTENDLY_PROJECT_TEMPLATE,
+            compatibleBoards: [
+              {
+                boardProfileId: "bp-devkit",
+                boardSpec: devkit,
+                ...evaluation,
+              },
+            ],
+            incompatibleBoards: [],
+          });
+        }
+
+        return jsonResponse({ releases: [], controllers: [], homes: [], boards: [] });
+      }) as typeof fetch;
+
+      render(
+        <ProjectInstallWizardPage
+          projectId={projectId}
+          canManage
+          onNavigate={onNavigate}
+        />
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId("setup-step-2")).toBeInTheDocument();
+      });
+
+      // Select ESP32 DevKitC V4
+      await user.click(screen.getByTestId("select-board-esp32-devkitc-v4"));
+
+      // First submit fails (500): must stay on Step 2 and MUST send canonical boardProfileId
+      await user.click(screen.getByTestId("step2-continue-btn"));
+      await waitFor(() => {
+        expect(patchPayloads).toHaveLength(1);
+      });
+      expect(patchPayloads[0]).toMatchObject({
+        boardProfileId: "bp-devkit",
+        setupStep: 3,
+      });
+      expect(patchPayloads[0]).not.toHaveProperty("selectedBoardProfileId");
+      expect(screen.getByTestId("setup-step-2")).toBeInTheDocument();
+      expect(screen.queryByTestId("setup-step-3")).not.toBeInTheDocument();
+
+      // Retry succeeds: advances to Step 3 with canonical pin badges & wiring diagram (including Piezo Buzzer box)
+      await user.click(screen.getByTestId("step2-continue-btn"));
+      await waitFor(() => {
+        expect(screen.getByTestId("setup-step-3")).toBeInTheDocument();
+      });
+      expect(screen.getByTestId("project-board-wiring-diagram")).toBeInTheDocument();
+      expect(screen.getByTestId("pin-value-rc522_sck")).toHaveTextContent(
+        `GPIO ${evaluation.defaultPins.rc522_sck}`
+      );
+      expect(screen.getByTestId("pin-value-buzzer")).toHaveTextContent(
+        `GPIO ${evaluation.defaultPins.buzzer}`
+      );
+      expect(screen.getAllByText(/Piezo Buzzer/i).length).toBeGreaterThanOrEqual(1);
+
+      // Fire a stale real-time sync refresh (returning boardSpec: null + older updated_at)
+      serveStaleGetOnce = true;
+      await act(async () => {
+        await liveSyncCallback?.();
+      });
+      // Step 3 must remain fully visible with locked board, wiring diagram, and navigation
+      expect(screen.getByTestId("setup-step-3")).toBeInTheDocument();
+      expect(screen.getByTestId("project-board-wiring-diagram")).toBeInTheDocument();
+      expect(screen.getByTestId("step3-continue-btn")).toBeInTheDocument();
+
+      // Fire a fresh real-time sync refresh: Step 3 stays intact
+      await act(async () => {
+        await liveSyncCallback?.();
+      });
+      expect(screen.getByTestId("setup-step-3")).toBeInTheDocument();
+    } finally {
+      liveSyncSpy.mockRestore();
+    }
+  });
+
+  it("enforces canonical Attendly pin keys, conflict & board rules, single-scroll modal layout, backend persistence, live wiring diagram update, and Step 3 leave/resume", async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+    const devkit = VERIFIED_BOARD_CATALOG.find((b) => b.slug === "esp32-devkitc-v4")!;
+    const evaluation = evaluateBoardForProjectTemplate(devkit, ATTENDLY_PROJECT_TEMPLATE);
+    const projectId = "88888888-8888-4888-8888-888888888888";
+
+    // Canonical single-source-of-truth verification on ATTENDLY_PIN_FIELDS
+    expect(ATTENDLY_PIN_FIELDS.map((f) => f.key)).toEqual([
+      "rc522_sck",
+      "rc522_mosi",
+      "rc522_miso",
+      "rc522_cs",
+      "rc522_rst",
+      "buzzer",
+      "display_sda",
+      "display_scl",
+    ]);
+    const buzzerField = ATTENDLY_PIN_FIELDS.find((f) => f.key === "buzzer");
+    expect(buzzerField?.requirement).toBe("pwm");
+
+    // Pick a free PWM pin on ESP32-DevKitC V4 that is NOT already in defaultPins
+    const usedSet = new Set(Object.values(evaluation.defaultPins).filter((v): v is number => typeof v === "number"));
+    const targetNewBuzzerPin = [25, 26, 27, 32, 33, 14, 13].find((p) => !usedSet.has(p))!;
+    const conflictingCsPin = evaluation.defaultPins.rc522_cs!;
+
+    let failNextPinPatch = true;
+    let failStep3NextPatch = true;
+    const patchPayloads: Array<Record<string, unknown>> = [];
+    let persistedPins: ProjectPinConfig = { ...evaluation.defaultPins };
+    let persistedDisplay: "none" | "ssd1306_oled" = "none";
+    let persistedStep = 3;
+
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.endsWith(`/api/projects/${projectId}`) && method === "GET") {
+        return jsonResponse({
+          project: {
+            id: projectId,
+            account_id: "acct-1",
+            home_id: null,
+            template_id: ATTENDLY_PROJECT_TEMPLATE.id,
+            template_slug: "attendly",
+            name: "Main Gate Attendly",
+            status: "setup_in_progress",
+            setup_step: persistedStep,
+            setup_completed_at: null,
+            selected_board_profile_id: "bp-devkit",
+            selected_board_slug: devkit.slug,
+            board_instance_id: "bi-1",
+            pending_replacement_board_id: null,
+            installed_firmware_version: null,
+            firmware_install_status: "pending",
+            firmware_install_method: null,
+            pin_config: persistedPins,
+            display_type: persistedDisplay,
+            component_checklist: {},
+            assembly_checklist: {},
+            hardware_test_status: "untested",
+            hardware_tested_at: null,
+            timezone: "UTC",
+            settings: {},
+            last_activity_at: "2026-11-29T10:00:00Z",
+            created_at: "2026-11-29T09:00:00Z",
+            updated_at: "2026-11-29T10:10:00Z",
+          },
+          template: ATTENDLY_PROJECT_TEMPLATE,
+          board: null,
+          boardSpec: devkit,
+          pendingReplacementBoard: null,
+          pendingReplacementBoardSpec: null,
+          boardAssignments: [],
+          pinValidation: { valid: true, errors: [], warnings: [] },
+          wiringPlan: buildProjectBoardWiringPlan(
+            devkit,
+            ATTENDLY_PROJECT_TEMPLATE,
+            persistedPins,
+            persistedDisplay
+          ),
+          events: [],
+        });
+      }
+
+      if (url.endsWith(`/api/projects/${projectId}/wizard`) && method === "PATCH") {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patchPayloads.push(parsed);
+        if (parsed.setupStep === 3 && failNextPinPatch) {
+          failNextPinPatch = false;
+          return jsonResponse({ error: "Pin persistence temporarily failed" }, 500);
+        }
+        if (parsed.setupStep === 4 && failStep3NextPatch) {
+          failStep3NextPatch = false;
+          return jsonResponse({ error: "Step 3 save rejected" }, 500);
+        }
+        persistedPins = (parsed.pinConfig ?? persistedPins) as ProjectPinConfig;
+        persistedDisplay = (parsed.displayType ?? persistedDisplay) as "none" | "ssd1306_oled";
+        persistedStep = Number(parsed.setupStep ?? persistedStep);
+        return jsonResponse({
+          project: {
+            id: projectId,
+            account_id: "acct-1",
+            home_id: null,
+            template_id: ATTENDLY_PROJECT_TEMPLATE.id,
+            template_slug: "attendly",
+            name: "Main Gate Attendly",
+            status: "setup_in_progress",
+            setup_step: persistedStep,
+            setup_completed_at: null,
+            selected_board_profile_id: "bp-devkit",
+            selected_board_slug: devkit.slug,
+            board_instance_id: "bi-1",
+            pending_replacement_board_id: null,
+            installed_firmware_version: null,
+            firmware_install_status: "pending",
+            firmware_install_method: null,
+            pin_config: persistedPins,
+            display_type: persistedDisplay,
+            component_checklist: {},
+            assembly_checklist: {},
+            hardware_test_status: "untested",
+            hardware_tested_at: null,
+            timezone: "UTC",
+            settings: {},
+            last_activity_at: "2026-11-29T10:12:00Z",
+            created_at: "2026-11-29T09:00:00Z",
+            updated_at: "2026-11-29T10:12:00Z",
+          },
+          boardSpec: devkit,
+          pinValidation: { valid: true, errors: [], warnings: [] },
+          wiringPlan: buildProjectBoardWiringPlan(
+            devkit,
+            ATTENDLY_PROJECT_TEMPLATE,
+            persistedPins,
+            persistedDisplay
+          ),
+        });
+      }
+
+      if (url.includes("/api/projects/templates/attendly")) {
+        return jsonResponse({
+          template: ATTENDLY_PROJECT_TEMPLATE,
+          compatibleBoards: [
+            {
+              boardProfileId: "bp-devkit",
+              boardSpec: devkit,
+              ...evaluation,
+            },
+          ],
+          incompatibleBoards: [],
+        });
+      }
+
+      return jsonResponse({ releases: [], controllers: [], homes: [], boards: [] });
+    }) as typeof fetch;
+
+    const { unmount } = render(
+      <ProjectInstallWizardPage
+        projectId={projectId}
+        canManage
+        onNavigate={onNavigate}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("setup-step-3")).toBeInTheDocument();
+    });
+
+    // Open Pin Editor Modal for canonical `buzzer`
+    await user.click(screen.getByTestId("edit-pin-buzzer"));
+    const modal = screen.getByTestId("project-pin-editor-modal");
+    const modalBody = screen.getByTestId("project-pin-editor-body");
+
+    // Verify desktop & mobile single-scroll modal structure (no nested scrollbars, pinned header/footer)
+    expect(modal.className).toContain("max-h-[90dvh]");
+    expect(modal.className).toContain("w-[calc(100%-2rem)]");
+    expect(modal.className).toContain("sm:max-w-[min(calc(100%-2rem),42rem)]");
+    expect(modal.className).toContain("flex-col");
+    expect(modal.className).toContain("overflow-hidden");
+    expect(modal.className).not.toContain("overflow-y-auto");
+    expect(modalBody.className).toContain("min-h-0");
+    expect(modalBody.className).toContain("flex-1");
+    expect(modalBody.className).toContain("overflow-y-auto");
+    // Ensure GpioPinPicker inside body introduces zero extra nested scroll containers
+    expect(modalBody.querySelectorAll(".overflow-y-auto, .overflow-auto")).toHaveLength(0);
+
+    const pinInput = within(modal).getByRole("spinbutton");
+    const savePinBtn = screen.getByTestId("save-pin-assignment-btn");
+
+    // 1. Conflict enforcement: assigning pin already used by rc522_cs blocks saving
+    await user.clear(pinInput);
+    await user.type(pinInput, String(conflictingCsPin));
+    expect(savePinBtn).toBeDisabled();
+
+    // 2. Board restriction enforcement: input-only GPIO 34 and flash GPIO 6 are blocked for buzzer PWM
+    await user.clear(pinInput);
+    await user.type(pinInput, "34");
+    expect(savePinBtn).toBeDisabled();
+
+    await user.clear(pinInput);
+    await user.type(pinInput, "6");
+    expect(savePinBtn).toBeDisabled();
+
+    // 3. Valid free PWM pin: first save fails (500) -> modal stays open, selection preserved, inline error shown
+    await user.clear(pinInput);
+    await user.type(pinInput, String(targetNewBuzzerPin));
+    expect(savePinBtn).toBeEnabled();
+    await user.click(savePinBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("pin-editor-error")).toHaveTextContent(
+        /Pin persistence temporarily failed/i
+      );
+    });
+    expect(screen.getByTestId("project-pin-editor-modal")).toBeInTheDocument();
+    expect(pinInput).toHaveValue(targetNewBuzzerPin);
+    // Reverted wizard badge still holds original pin until save succeeds
+    expect(screen.getByTestId("pin-value-buzzer")).toHaveTextContent(
+      `GPIO ${evaluation.defaultPins.buzzer}`
+    );
+
+    // 4. Retry save succeeds -> persists canonical pinConfig, closes modal, updates badge & wiring diagram
+    await user.click(savePinBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId("project-pin-editor-modal")).not.toBeInTheDocument();
+    });
+
+    const successfulPinPatch = patchPayloads[1]!.pinConfig as Record<string, unknown>;
+    expect(successfulPinPatch.buzzer).toBe(targetNewBuzzerPin);
+    expect(successfulPinPatch).not.toHaveProperty("buzzerPin");
+    expect(screen.getByTestId("pin-value-buzzer")).toHaveTextContent(
+      `GPIO ${targetNewBuzzerPin}`
+    );
+    // Wiring diagram SVG + pin schedule immediately reflect the updated GPIO
+    const diagram = screen.getByTestId("project-board-wiring-diagram");
+    expect(diagram.textContent).toContain(`GPIO${targetNewBuzzerPin}`);
+
+    // 5. Toggle Optional OLED Display -> persists canonical display_sda & display_scl
+    const oledSwitch = screen.getByRole("switch");
+    await user.click(oledSwitch);
+    await waitFor(() => {
+      expect(screen.getByTestId("pin-row-display_sda")).toBeInTheDocument();
+      expect(screen.getByTestId("pin-row-display_scl")).toBeInTheDocument();
+    });
+    const oledPatch = patchPayloads[2]!;
+    expect(oledPatch.displayType).toBe("ssd1306_oled");
+    const oledPins = oledPatch.pinConfig as Record<string, unknown>;
+    expect(typeof oledPins.display_sda).toBe("number");
+    expect(typeof oledPins.display_scl).toBe("number");
+    expect(oledPins).not.toHaveProperty("i2cSda");
+    expect(oledPins).not.toHaveProperty("i2cScl");
+
+    // 6. Simulate leaving setup and resuming from My Projects -> restores Step 3 with board, wiring, custom buzzer pin, OLED pins, Back & Next
+    unmount();
+    invalidateApiCache();
+
+    render(
+      <ProjectInstallWizardPage
+        projectId={projectId}
+        canManage
+        onNavigate={onNavigate}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("setup-step-3")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("project-board-wiring-diagram").textContent).toContain(
+      `GPIO${targetNewBuzzerPin}`
+    );
+    expect(screen.getByTestId("pin-value-buzzer")).toHaveTextContent(
+      `GPIO ${targetNewBuzzerPin}`
+    );
+    expect(screen.getByTestId("pin-row-display_sda")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Back$/i })).toBeInTheDocument();
+    expect(screen.getByTestId("step3-continue-btn")).toBeEnabled();
+
+    // 7. Step 3 Next must NOT advance to Step 4 if backend save fails; advances once save succeeds
+    await user.click(screen.getByTestId("step3-continue-btn"));
+    await waitFor(() => {
+      expect(patchPayloads.some((p) => p.setupStep === 4)).toBe(true);
+    });
+    expect(screen.getByTestId("setup-step-3")).toBeInTheDocument();
+    expect(screen.queryByTestId("setup-step-4")).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId("step3-continue-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("setup-step-4")).toBeInTheDocument();
+    });
+  });
+
+  it("renders a non-blank recovery panel on Step 3 when saved board data is missing and supports Retry and Back to Board Selection", async () => {
+    const user = userEvent.setup();
+    const onNavigate = vi.fn();
+    const devkit = VERIFIED_BOARD_CATALOG.find((b) => b.slug === "esp32-devkitc-v4")!;
+    const evaluation = evaluateBoardForProjectTemplate(devkit, ATTENDLY_PROJECT_TEMPLATE);
+    const projectId = "99999999-9999-4999-8999-999999999999";
+    let getProjectCount = 0;
+
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+
+      if (url.endsWith(`/api/projects/${projectId}`)) {
+        getProjectCount += 1;
+        return jsonResponse({
+          project: {
+            id: projectId,
+            account_id: "acct-1",
+            home_id: null,
+            template_id: ATTENDLY_PROJECT_TEMPLATE.id,
+            template_slug: "attendly",
+            name: "Stuck Step 3 Project",
+            status: "setup_in_progress",
+            setup_step: 3,
+            setup_completed_at: null,
+            selected_board_profile_id: null,
+            selected_board_slug: null,
+            board_instance_id: null,
+            pending_replacement_board_id: null,
+            installed_firmware_version: null,
+            firmware_install_status: "pending",
+            firmware_install_method: null,
+            pin_config: evaluation.defaultPins,
+            display_type: "none",
+            component_checklist: {},
+            assembly_checklist: {},
+            hardware_test_status: "untested",
+            hardware_tested_at: null,
+            timezone: "UTC",
+            settings: {},
+            last_activity_at: "2026-11-29T10:00:00Z",
+            created_at: "2026-11-29T09:00:00Z",
+            updated_at: "2026-11-29T10:00:00Z",
+          },
+          template: ATTENDLY_PROJECT_TEMPLATE,
+          board: null,
+          boardSpec: null,
+          pendingReplacementBoard: null,
+          pendingReplacementBoardSpec: null,
+          boardAssignments: [],
+          pinValidation: null,
+          wiringPlan: null,
+          events: [],
+        });
+      }
+
+      if (url.includes("/api/projects/templates/attendly")) {
+        return jsonResponse({
+          template: ATTENDLY_PROJECT_TEMPLATE,
+          compatibleBoards: [
+            {
+              boardProfileId: "bp-devkit",
+              boardSpec: devkit,
+              ...evaluation,
+            },
+          ],
+          incompatibleBoards: [],
+        });
+      }
+
+      return jsonResponse({ releases: [], controllers: [], homes: [], boards: [] });
+    }) as typeof fetch;
+
+    render(
+      <ProjectInstallWizardPage
+        projectId={projectId}
+        canManage
+        onNavigate={onNavigate}
+      />
+    );
+
+    // Must render recovery UI instead of blank screen while preserving header & progress bar
+    await waitFor(() => {
+      expect(screen.getByTestId("step3-missing-board-recovery")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Stuck Step 3 Project — Setup/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("navigation", { name: "Project setup progress" })
+    ).toBeInTheDocument();
+
+    // Retry Loading Board re-fetches project data
+    const countBeforeRetry = getProjectCount;
+    await user.click(screen.getByTestId("recovery-retry-board-btn"));
+    await waitFor(() => {
+      expect(getProjectCount).toBeGreaterThan(countBeforeRetry);
+    });
+
+    // Back to Board Selection navigates cleanly to Step 2 with board choices ready
+    await user.click(screen.getByTestId("recovery-back-to-board-btn"));
+    expect(screen.getByTestId("setup-step-2")).toBeInTheDocument();
+    expect(screen.getByTestId("select-board-esp32-devkitc-v4")).toBeInTheDocument();
   });
 });
