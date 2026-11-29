@@ -172,6 +172,26 @@ export async function processDeviceProjectScan(params: {
     };
   }
 
+  if (project.status === "archived" || project.status === "disabled") {
+    const normalizedPausedUid = normalizeRfidUid(input.cardUid) ?? input.cardUid;
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        projectId: project.id,
+        eventId: input.eventId,
+        cardUid: normalizedPausedUid,
+        accepted: false,
+        eventType: "rejected",
+        rejectionReason: "Project is paused or archived.",
+        buzzerTone: "error_rejected",
+        displayLine1: "Project Paused",
+        displayLine2: "Not Active",
+        serverTimestamp: new Date().toISOString(),
+      },
+    };
+  }
+
   const normalizedUid = normalizeRfidUid(input.cardUid);
   if (!normalizedUid) {
     return {
