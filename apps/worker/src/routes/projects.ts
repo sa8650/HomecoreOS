@@ -3720,6 +3720,80 @@ export function createProjectRoutes(): Hono<AppEnv> {
   );
 
   /**
+   * POST /api/projects/:projectId/attendly/records/reset
+   * Resets attendance scan events and daily records for a project while preserving
+   * all registered users (project_employees) and RFID card assignments (project_rfid_cards).
+   */
+  app.post(
+    "/:projectId/attendly/records/reset",
+    requireStaffRole("owner", "administrator"),
+    async (c) => {
+      const body = (await c.req.json().catch(() => null)) as { confirm?: string } | null;
+      if (!body || body.confirm !== "RESET") {
+        return c.json(
+          { error: 'Explicit confirmation required. Pass { confirm: "RESET" }.' },
+          400
+        );
+      }
+
+      const auth = c.get("userAuth")!;
+      const db = c.get("db");
+      const deps = c.get("deps") ?? {};
+      const projectId = c.req.param("projectId");
+
+      const { data: projRow } = await db
+        .from("projects")
+        .select("id,name")
+        .eq("id", projectId)
+        .eq("account_id", auth.accountId)
+        .is("deleted_at", null)
+        .maybeSingle();
+
+      if (!projRow) return c.json({ error: "Project not found." }, 404);
+
+      const nowIso = new Date().toISOString();
+      await Promise.all([
+        db
+          .from("project_attendance_events")
+          .delete()
+          .eq("project_id", projectId)
+          .eq("account_id", auth.accountId),
+        db
+          .from("project_attendance_records")
+          .delete()
+          .eq("project_id", projectId)
+          .eq("account_id", auth.accountId),
+      ]);
+
+      await Promise.all([
+        db.from("project_events").insert({
+          project_id: projectId,
+          account_id: auth.accountId,
+          actor_user_id: auth.userId,
+          category: "attendance",
+          action: "attendance_log_reset",
+          severity: "warn",
+          summary:
+            "Attendance scan logs and daily records were reset. Registered users and RFID cards were preserved.",
+          metadata: { resetAt: nowIso },
+        }),
+        publishRealtimeEvents(c.env ?? {}, deps, auth.accountId, [
+          makeRealtimeEvent(
+            "project",
+            "updated",
+            projectId,
+            { attendanceResetAt: nowIso },
+            "confirmed",
+            nowIso
+          ),
+        ]),
+      ]);
+
+      return c.json({ ok: true, resetAt: nowIso });
+    }
+  );
+
+  /**
    * GET /api/projects/:projectId/attendly/reports/export
    * Exports CSV (`format=csv`) or structured summary JSON (`format=json`) for daily/weekly/monthly/custom ranges.
    */

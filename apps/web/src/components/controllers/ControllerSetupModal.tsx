@@ -248,6 +248,14 @@ export function ControllerSetupModal({
   catalogBoards = [],
   customBoardProfiles = [],
   canManage = true,
+  firmwareFamily = "homecoreos",
+  initialBoardSlug,
+  initialReleaseId,
+  initialEraseAll = false,
+  lockBoardSelection = false,
+  projectId,
+  boardInstanceId,
+  onFlashCompleted,
   onSuccess,
 }: {
   open: boolean;
@@ -261,6 +269,15 @@ export function ControllerSetupModal({
   customBoardProfiles?: BoardProfileItem[];
   /** Owners/admins may install factory firmware over USB. */
   canManage?: boolean;
+  /** Dedicated firmware family filter (`homecoreos` default, `homecoreos-access` for Projects). */
+  firmwareFamily?: "homecoreos" | "homecoreos-access";
+  initialBoardSlug?: string;
+  initialReleaseId?: string;
+  initialEraseAll?: boolean;
+  lockBoardSelection?: boolean;
+  projectId?: string;
+  boardInstanceId?: string;
+  onFlashCompleted?: (info: { version: string; chipDetected: string | null }) => void;
   onSuccess?: (message: string) => void;
 }) {
   const [view, setView] = useState<ControllerSetupView>(initialView);
@@ -1055,11 +1072,18 @@ export function ControllerSetupModal({
         {view === "flash" && (
           <>
             <UsbFlashWizard
-              key={initialFlashBoardSlug ?? "flash"}
+              key={`${initialBoardSlug ?? initialFlashBoardSlug ?? "flash"}:${firmwareFamily}:${initialReleaseId ?? ""}`}
               ref={flashRef}
               onStateChange={setFlashState}
               canManage={canManage}
-              initialBoardSlug={initialFlashBoardSlug}
+              firmwareFamily={firmwareFamily}
+              initialBoardSlug={initialBoardSlug ?? initialFlashBoardSlug}
+              initialReleaseId={initialReleaseId}
+              initialEraseAll={initialEraseAll}
+              lockBoardSelection={lockBoardSelection}
+              projectId={projectId}
+              boardInstanceId={boardInstanceId}
+              onFlashCompleted={onFlashCompleted}
               onBack={handleBackToEntry}
               onContinueToSetup={() => {
                 // Carry the board that was just flashed into setup, in the same

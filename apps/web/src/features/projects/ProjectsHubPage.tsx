@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  RiAddLine,
-  RiAlertLine,
-  RiArrowLeftLine,
   RiArrowRightLine,
   RiCheckboxCircleLine,
   RiCpuLine,
+  RiDeleteBinLine,
+  RiEditLine,
   RiHardDrive2Line,
-  RiInformationLine,
   RiLoader4Line,
+  RiMore2Fill,
   RiPlayCircleLine,
   RiRfidLine,
   RiShieldCheckLine,
@@ -17,15 +16,15 @@ import {
   RiUserFollowLine,
   RiWifiLine,
 } from "@remixicon/react";
-import { PROJECT_CATEGORY_LABELS, type ProjectCategory } from "@homecoreos/shared";
+import { PROJECT_CATEGORY_LABELS } from "@homecoreos/shared";
 import { toast } from "sonner";
 import { apiFetch, invalidateApiCache } from "@/lib/api";
 import { useLiveSync } from "@/lib/realtime/RealtimeProvider";
 import { useEffectiveTimezone } from "@/lib/timezone";
 import { PageHeroHeader } from "@/components/shared/PageHeroHeader";
-import { StatusAlert } from "@/components/shared/AppUi";
 import { Badge } from "@/components/reui/badge";
 import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Dialog,
   DialogContent,
@@ -34,49 +33,136 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { cn } from "cn";
-import type {
-  ProjectRecord,
-  TemplateCatalogSummary,
-  TemplateEvaluatedBoard,
-} from "./types";
+import type { FirmwareReleaseItem } from "@/features/types";
+import type { ProjectRecord, TemplateCatalogSummary } from "./types";
 
 export interface ProjectsHubPageProps {
   canManage: boolean;
   onNavigate: (path: string) => void;
 }
 
+type InstallationStatusLabel = "In Progress" | "Ready to Flash" | "Connecting" | "Completed";
+
+function deriveInstallationStatus(project: ProjectRecord): {
+  label: InstallationStatusLabel;
+  variant: "success" | "warning" | "info" | "outline";
+} {
+  if (project.status !== "setup_in_progress") {
+    return { label: "Completed", variant: "success" };
+  }
+  if (project.setup_step >= 6 || project.firmware_install_status === "installed") {
+    return { label: "Connecting", variant: "info" };
+  }
+  if (project.setup_step >= 4) {
+    return { label: "Ready to Flash", variant: "warning" };
+  }
+  return { label: "In Progress", variant: "outline" };
+}
+
+function formatLastUpdated(iso: string | null | undefined): string {
+  if (!iso) return "Just now";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "Recently";
+  const diffMin = Math.max(0, Math.round((Date.now() - ts) / 60_000));
+  if (diffMin < 1) return "Just now";
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.round(diffHr / 24);
+  if (diffDays < 30) return `${diffDays}d ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
+function ProjectCardArtwork({
+  name,
+  category,
+  compact = false,
+}: {
+  name: string;
+  category?: string;
+  compact?: boolean;
+}) {
+  return (
+    <div
+      className={cn(
+        "relative flex items-center justify-between overflow-hidden rounded-xl border border-border/70 bg-gradient-to-br from-teal-500/15 via-cyan-500/10 to-slate-500/5 px-4",
+        compact ? "h-24" : "h-32"
+      )}
+    >
+      <div className="z-10 flex items-center gap-3">
+        <div className="flex size-11 items-center justify-center rounded-xl border border-teal-500/30 bg-background/80 text-teal-600 shadow-xs dark:text-teal-400">
+          <RiRfidLine className="size-6" />
+        </div>
+        <div className="min-w-0">
+          <div className="text-xs font-semibold uppercase tracking-wider text-teal-700 dark:text-teal-300">
+            {category || "Access Control & Attendance"}
+          </div>
+          <div className="truncate text-sm font-semibold text-foreground">{name}</div>
+        </div>
+      </div>
+      <div className="flex items-center gap-1.5 text-teal-600/30 dark:text-teal-400/25">
+        <RiCpuLine className="size-8" />
+        <RiWifiLine className="size-6" />
+      </div>
+    </div>
+  );
+}
+
 export function ProjectsHubPage({ canManage, onNavigate }: ProjectsHubPageProps) {
   const effectiveTimezone = useEffectiveTimezone();
+  const [activeTab, setActiveTab] = useState<"my-projects" | "library">("my-projects");
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [templates, setTemplates] = useState<TemplateCatalogSummary[]>([]);
+  const [accessReleases, setAccessReleases] = useState<FirmwareReleaseItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
-  const [selectedCategory, setSelectedCategory] = useState<"all" | ProjectCategory>(
-    "all"
-  );
 
-  // Quick Start Project dialog state
-  const [startTemplate, setStartTemplate] = useState<TemplateCatalogSummary | null>(
-    null
-  );
-  const [newProjectName, setNewProjectName] = useState("");
-  const [newLocationLabel, setNewLocationLabel] = useState("");
-  const [creating, setCreating] = useState(false);
+  // Project Details Modal state
+  const [detailsTemplate, setDetailsTemplate] = useState<TemplateCatalogSummary | null>(null);
+  const [installing, setInstalling] = useState(false);
+
+  // Rename & Delete dialogs for My Projects
+  const [renameTarget, setRenameTarget] = useState<ProjectRecord | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ProjectRecord | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadHub = useCallback(async () => {
     try {
-      const [projRes, tplRes] = await Promise.all([
+      const [projRes, tplRes, fwRes] = await Promise.all([
         apiFetch<{ projects: ProjectRecord[] }>("/api/projects"),
         apiFetch<{ templates: TemplateCatalogSummary[] }>("/api/projects/templates"),
+        apiFetch<{ releases: FirmwareReleaseItem[] }>("/api/firmware/releases").catch(() => ({
+          releases: [] as FirmwareReleaseItem[],
+        })),
       ]);
       setProjects(projRes.projects);
       setTemplates(tplRes.templates);
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to load Projects catalog."
+      setAccessReleases(
+        (fwRes.releases ?? []).filter((r) => r.firmware_family === "homecoreos-access")
       );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load Projects.");
     } finally {
       setLoading(false);
     }
@@ -88,71 +174,96 @@ export function ProjectsHubPage({ canManage, onNavigate }: ProjectsHubPageProps)
 
   useLiveSync(loadHub, { kinds: ["project", "board"] });
 
-  const filteredTemplates = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return templates.filter((tpl) => {
-      if (selectedCategory !== "all" && tpl.category !== selectedCategory) return false;
-      if (!q) return true;
-      return (
-        tpl.name.toLowerCase().includes(q) ||
-        tpl.tagline.toLowerCase().includes(q) ||
-        tpl.shortDescription.toLowerCase().includes(q) ||
-        tpl.components.some((c) => c.name.toLowerCase().includes(q))
-      );
-    });
-  }, [search, selectedCategory, templates]);
-
   const filteredProjects = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return projects;
     return projects.filter(
       (p) =>
         p.name.toLowerCase().includes(q) ||
-        p.template_slug.toLowerCase().includes(q) ||
-        (p.board?.board_model ?? "").toLowerCase().includes(q)
+        (p.template?.name ?? p.template_slug).toLowerCase().includes(q) ||
+        (p.board?.board_model ?? p.selected_board_slug ?? "").toLowerCase().includes(q)
     );
   }, [projects, search]);
 
-  function openQuickStart(tpl: TemplateCatalogSummary) {
-    setStartTemplate(tpl);
-    setNewProjectName(tpl.defaultProjectName || tpl.name);
-    setNewLocationLabel("");
-  }
+  const filteredTemplates = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return templates;
+    return templates.filter(
+      (tpl) =>
+        tpl.name.toLowerCase().includes(q) ||
+        tpl.tagline.toLowerCase().includes(q) ||
+        tpl.shortDescription.toLowerCase().includes(q) ||
+        tpl.components.some((c) => c.name.toLowerCase().includes(q))
+    );
+  }, [search, templates]);
 
-  async function handleStartProject() {
-    if (!startTemplate || !newProjectName.trim()) return;
-    setCreating(true);
+  async function handleInstallProject(tpl: TemplateCatalogSummary) {
+    if (!canManage) {
+      toast.error("You do not have permission to install projects.");
+      return;
+    }
+    setInstalling(true);
     try {
       const res = await apiFetch<{ project: ProjectRecord }>("/api/projects", {
         method: "POST",
         body: JSON.stringify({
-          templateSlug: startTemplate.slug,
-          name: newProjectName.trim(),
-          locationLabel: newLocationLabel.trim(),
+          templateSlug: tpl.slug,
+          name: tpl.defaultProjectName || "Attendly",
           timezone: effectiveTimezone || "UTC",
         }),
       });
       invalidateApiCache("/api/projects");
-      toast.success(`Created "${res.project.name}" — starting hardware setup wizard.`);
-      setStartTemplate(null);
+      setDetailsTemplate(null);
       onNavigate(`/projects/${res.project.id}/setup`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not create project.");
+      toast.error(err instanceof Error ? err.message : "Could not initialize project.");
     } finally {
-      setCreating(false);
+      setInstalling(false);
     }
   }
 
-  const activeProjects = filteredProjects.filter((p) => p.status !== "setup_in_progress");
-  const draftProjects = filteredProjects.filter((p) => p.status === "setup_in_progress");
+  async function handleRenameProject() {
+    if (!renameTarget || !renameValue.trim()) return;
+    setRenaming(true);
+    try {
+      await apiFetch(`/api/projects/${renameTarget.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name: renameValue.trim() }),
+      });
+      invalidateApiCache("/api/projects");
+      toast.success("Project renamed.");
+      setRenameTarget(null);
+      await loadHub();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not rename project.");
+    } finally {
+      setRenaming(false);
+    }
+  }
+
+  async function handleDeleteProject() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await apiFetch(`/api/projects/${deleteTarget.id}`, { method: "DELETE" });
+      invalidateApiCache("/api/projects");
+      toast.success(`Deleted "${deleteTarget.name}".`);
+      setDeleteTarget(null);
+      await loadHub();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not delete project.");
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   return (
-    <div className="space-y-8 pb-10" data-testid="projects-hub-page">
+    <div className="space-y-6 pb-10" data-testid="projects-hub-page">
       <PageHeroHeader
         tone="teal"
-        ariaLabel="Hardware Projects Hub"
+        ariaLabel="HomecoreOS Projects"
         title="Projects"
-        subtitle="Build dedicated hardware systems on ESP32 boards — complete with verified wiring diagrams, isolated project firmware, guided setup, and cloud operational workspaces."
+        subtitle="Install dedicated hardware projects on compatible ESP32 boards with guided pin setup, HomecoreOS-Access firmware flashing, and focused project workspaces."
         leftIcons={[
           <RiRfidLine key="l1" className="size-full" />,
           <RiCpuLine key="l2" className="size-full" />,
@@ -165,717 +276,508 @@ export function ProjectsHubPage({ canManage, onNavigate }: ProjectsHubPageProps)
         ]}
         searchValue={search}
         onSearchChange={setSearch}
-        searchPlaceholder="Search installed projects, Attendly, RC522, ESP32..."
-        searchAriaLabel="Search projects and templates"
+        searchPlaceholder="Search your projects or Project Library..."
+        searchAriaLabel="Search projects"
       />
 
-      {loading ? (
-        <div className="flex items-center justify-center gap-2 rounded-2xl border border-border bg-card py-14 text-xs text-muted-foreground">
-          <RiLoader4Line className="size-4 animate-spin" />
-          Loading hardware projects...
-        </div>
-      ) : (
-        <>
-          {/* Section 1: Installed Active Projects */}
-          {activeProjects.length > 0 && (
-            <section className="space-y-3" aria-label="Installed Projects">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-base font-semibold text-foreground">
-                    Installed Projects
-                  </h2>
-                  <p className="text-xs text-muted-foreground">
-                    Dedicated ESP32 hardware terminals operating on your account.
-                  </p>
-                </div>
-                <Badge variant="outline" size="sm">
-                  {activeProjects.length} Active
-                </Badge>
-              </div>
+      <Tabs
+        value={activeTab}
+        onValueChange={(val) => setActiveTab(val as "my-projects" | "library")}
+        className="space-y-6"
+      >
+        <TabsList className="grid w-full max-w-md grid-cols-2">
+          <TabsTrigger value="my-projects" data-testid="tab-my-projects">
+            My Projects ({projects.length})
+          </TabsTrigger>
+          <TabsTrigger value="library" data-testid="tab-project-library">
+            Project Library ({templates.length})
+          </TabsTrigger>
+        </TabsList>
 
-              <div className="grid gap-4 md:grid-cols-2">
-                {activeProjects.map((proj) => {
-                  const boardOnline = proj.board?.status === "online";
-                  return (
-                    <div
-                      key={proj.id}
-                      className="flex flex-col justify-between rounded-2xl border border-border bg-card p-5 shadow-xs transition-colors hover:border-foreground/20"
-                    >
-                      <div className="space-y-3">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="truncate text-base font-semibold text-foreground">
-                                {proj.name}
-                              </span>
-                              <Badge
-                                variant={proj.status === "active" ? "success" : "warning"}
-                                size="sm"
-                              >
-                                {proj.status === "active" ? "Active" : "Paused"}
-                              </Badge>
+        {loading ? (
+          <div className="flex items-center justify-center gap-2 rounded-2xl border border-border bg-card py-14 text-xs text-muted-foreground">
+            <RiLoader4Line className="size-4 animate-spin" />
+            Loading projects...
+          </div>
+        ) : (
+          <>
+            {/* Tab 1: My Projects */}
+            <TabsContent value="my-projects" className="space-y-4">
+              {filteredProjects.length === 0 ? (
+                <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-border bg-card/50 px-6 py-14 text-center">
+                  <div className="flex size-12 items-center justify-center rounded-2xl bg-teal-500/10 text-teal-600 dark:text-teal-400">
+                    <RiRfidLine className="size-6" />
+                  </div>
+                  <div className="space-y-1">
+                    <h2 className="text-base font-semibold text-foreground">
+                      No projects installed yet
+                    </h2>
+                    <p className="max-w-md text-xs text-muted-foreground">
+                      Browse the Project Library to install Attendly – RFID Attendance Management
+                      System on a compatible ESP32 board.
+                    </p>
+                  </div>
+                  <Button size="sm" onClick={() => setActiveTab("library")}>
+                    Browse Project Library
+                    <RiArrowRightLine className="ml-1.5 size-3.5" />
+                  </Button>
+                </div>
+              ) : (
+                <div className="grid gap-4 md:grid-cols-2">
+                  {filteredProjects.map((proj) => {
+                    const statusInfo = deriveInstallationStatus(proj);
+                    const isCompleted = proj.status !== "setup_in_progress";
+                    const boardLabel =
+                      proj.board?.board_model ||
+                      proj.selected_board_slug ||
+                      "Board not selected yet";
+
+                    return (
+                      <div
+                        key={proj.id}
+                        data-testid={`my-project-card-${proj.id}`}
+                        className="flex flex-col justify-between rounded-2xl border border-border bg-card p-5 shadow-xs transition-colors hover:border-foreground/20"
+                      >
+                        <div className="space-y-4">
+                          <ProjectCardArtwork
+                            name={proj.name}
+                            category={proj.template?.name ?? "Attendly"}
+                            compact
+                          />
+
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h3 className="truncate text-base font-semibold text-foreground">
+                                  {proj.name}
+                                </h3>
+                                <Badge variant={statusInfo.variant} size="sm">
+                                  {statusInfo.label}
+                                </Badge>
+                              </div>
+                              <p className="text-xs text-muted-foreground">
+                                {proj.template?.name ?? "Attendly"} —{" "}
+                                {proj.template?.tagline ?? "RFID Attendance Management System"}
+                              </p>
                             </div>
-                            <p className="mt-0.5 text-xs text-muted-foreground">
-                              {proj.template?.name ?? "Attendly"} ·{" "}
-                              {proj.settings?.locationLabel || "Main Terminal"} ·{" "}
-                              {proj.timezone}
-                            </p>
+
+                            {canManage && (
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className="size-8 shrink-0"
+                                    aria-label={`More actions for ${proj.name}`}
+                                  >
+                                    <RiMore2Fill className="size-4" />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="end">
+                                  <DropdownMenuItem
+                                    onClick={() =>
+                                      onNavigate(
+                                        isCompleted
+                                          ? `/projects/${proj.id}`
+                                          : `/projects/${proj.id}/setup`
+                                      )
+                                    }
+                                  >
+                                    {isCompleted ? (
+                                      <>
+                                        <RiArrowRightLine className="mr-2 size-4" />
+                                        Enter Project
+                                      </>
+                                    ) : (
+                                      <>
+                                        <RiPlayCircleLine className="mr-2 size-4" />
+                                        Continue Setup
+                                      </>
+                                    )}
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    onClick={() => {
+                                      setRenameTarget(proj);
+                                      setRenameValue(proj.name);
+                                    }}
+                                  >
+                                    <RiEditLine className="mr-2 size-4" />
+                                    Rename Project
+                                  </DropdownMenuItem>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    className="text-destructive focus:text-destructive"
+                                    onClick={() => setDeleteTarget(proj)}
+                                  >
+                                    <RiDeleteBinLine className="mr-2 size-4" />
+                                    Delete Project
+                                  </DropdownMenuItem>
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            )}
                           </div>
 
-                          <Badge
-                            variant={boardOnline ? "success" : "outline"}
-                            size="sm"
-                            className="shrink-0"
-                          >
-                            <span
-                              className={cn(
-                                "mr-1.5 inline-block size-1.5 rounded-full",
-                                boardOnline ? "bg-emerald-500" : "bg-muted-foreground"
-                              )}
-                            />
-                            {boardOnline ? "Board Online" : "Board Offline"}
-                          </Badge>
+                          <div className="grid grid-cols-2 gap-2 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs">
+                            <div className="flex items-center gap-1.5 text-muted-foreground">
+                              <RiCpuLine className="size-3.5 shrink-0" />
+                              <span className="truncate">{boardLabel}</span>
+                            </div>
+                            <div className="flex items-center justify-end gap-1.5 text-muted-foreground">
+                              <RiTimeLine className="size-3.5 shrink-0" />
+                              <span>Updated {formatLastUpdated(proj.updated_at)}</span>
+                            </div>
+                          </div>
                         </div>
 
-                        {/* Live Today Attendance Snapshot */}
-                        {proj.metrics && (
-                          <div className="grid grid-cols-4 gap-2 rounded-xl border border-border/70 bg-muted/30 p-3 text-center">
-                            <div>
-                              <div className="font-mono text-sm font-semibold text-emerald-600 dark:text-emerald-400">
-                                {proj.metrics.presentToday}
-                              </div>
-                              <div className="text-[11px] text-muted-foreground">
-                                Present
-                              </div>
-                            </div>
-                            <div>
-                              <div className="font-mono text-sm font-semibold text-amber-600 dark:text-amber-400">
-                                {proj.metrics.lateToday}
-                              </div>
-                              <div className="text-[11px] text-muted-foreground">
-                                Late
-                              </div>
-                            </div>
-                            <div>
-                              <div className="font-mono text-sm font-semibold text-sky-600 dark:text-sky-400">
-                                {proj.metrics.checkedOutToday}
-                              </div>
-                              <div className="text-[11px] text-muted-foreground">
-                                Out
-                              </div>
-                            </div>
-                            <div>
-                              <div className="font-mono text-sm font-semibold text-foreground">
-                                {proj.metrics.activeEmployees}
-                              </div>
-                              <div className="text-[11px] text-muted-foreground">
-                                Staff
-                              </div>
-                            </div>
-                          </div>
-                        )}
-
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                          <span className="flex items-center gap-1.5">
-                            <RiCpuLine className="size-3.5" />
-                            {proj.board?.board_model ?? "No board assigned"}
+                        <div className="mt-4 flex items-center justify-between gap-2 border-t border-border/70 pt-3">
+                          <span className="text-[11px] text-muted-foreground">
+                            {isCompleted
+                              ? proj.board?.status === "online"
+                                ? "Board online"
+                                : "Board offline"
+                              : `Step ${Math.min(Math.max(proj.setup_step || 1, 1), 6)} of 6`}
                           </span>
-                          {proj.board?.firmware_version && (
-                            <span className="font-mono">
-                              HomecoreOS-Access v{proj.board.firmware_version}
-                            </span>
+
+                          {isCompleted ? (
+                            <Button
+                              size="sm"
+                              onClick={() => onNavigate(`/projects/${proj.id}`)}
+                            >
+                              Enter Project
+                              <RiArrowRightLine className="ml-1.5 size-3.5" />
+                            </Button>
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="default"
+                              onClick={() => onNavigate(`/projects/${proj.id}/setup`)}
+                            >
+                              Continue Setup
+                              <RiPlayCircleLine className="ml-1.5 size-3.5" />
+                            </Button>
                           )}
                         </div>
                       </div>
+                    );
+                  })}
+                </div>
+              )}
+            </TabsContent>
 
-                      <div className="mt-4 flex items-center justify-end gap-2 border-t border-border/70 pt-3">
-                        <Button
-                          size="sm"
-                          onClick={() => onNavigate(`/projects/${proj.id}`)}
-                        >
-                          Open Attendly Workspace
-                          <RiArrowRightLine className="ml-1.5 size-3.5" />
-                        </Button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-
-          {/* Section 2: Resumable In-Progress Setup Drafts */}
-          {draftProjects.length > 0 && (
-            <section className="space-y-3" aria-label="Setup In Progress">
-              <div>
-                <h2 className="text-base font-semibold text-foreground">
-                  Continue Hardware Installation
-                </h2>
-                <p className="text-xs text-muted-foreground">
-                  Saved project installation drafts you can resume at your exact wizard step.
-                </p>
-              </div>
-              <div className="grid gap-3 md:grid-cols-2">
-                {draftProjects.map((draft) => (
-                  <div
-                    key={draft.id}
-                    className="flex items-center justify-between gap-4 rounded-2xl border border-dashed border-border bg-card/70 px-5 py-4"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-semibold text-foreground">
-                          {draft.name}
-                        </span>
-                        <Badge variant="warning" size="sm">
-                          Step {draft.setup_step} of 7
-                        </Badge>
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        {draft.board?.board_model ?? "Board selection pending"} ·{" "}
-                        {draft.template?.name ?? "Attendly"}
-                      </p>
-                    </div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => onNavigate(`/projects/${draft.id}/setup`)}
-                    >
-                      Resume Setup
-                      <RiArrowRightLine className="ml-1.5 size-3.5" />
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
-
-          {/* Section 3: Project Templates Catalog */}
-          <section className="space-y-4" aria-label="Available Hardware Project Templates">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-base font-semibold text-foreground">
-                  Hardware Project Catalog
-                </h2>
-                <p className="text-xs text-muted-foreground">
-                  Turnkey ESP32 hardware appliances with step-by-step wiring, dedicated firmware, and full cloud software.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Button
-                  size="sm"
-                  variant={selectedCategory === "all" ? "default" : "outline"}
-                  onClick={() => setSelectedCategory("all")}
-                >
-                  All Categories
-                </Button>
-                {(
-                  Object.entries(PROJECT_CATEGORY_LABELS) as Array<
-                    [ProjectCategory, string]
-                  >
-                ).map(([catKey, label]) => (
-                  <Button
-                    key={catKey}
-                    size="sm"
-                    variant={selectedCategory === catKey ? "default" : "outline"}
-                    onClick={() => setSelectedCategory(catKey)}
-                  >
-                    {label}
-                  </Button>
-                ))}
-              </div>
-            </div>
-
-            {filteredTemplates.length === 0 ? (
-              <div className="rounded-2xl border border-border bg-card px-6 py-10 text-center text-xs text-muted-foreground">
-                No project templates match this filter yet. More hardware appliances (Keypad Door Access, Environmental Station, Smart Utility Meter) plug into this catalog architecture next.
-              </div>
-            ) : (
-              <div className="grid gap-5 lg:grid-cols-2">
-                {filteredTemplates.map((tpl) => (
-                  <article
-                    key={tpl.id}
-                    className="flex flex-col justify-between rounded-2xl border border-border bg-card p-6 shadow-xs"
-                  >
-                    <div className="space-y-4">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Badge variant="info" size="sm">
-                              {tpl.categoryLabel}
-                            </Badge>
-                            <Badge variant="outline" size="sm">
-                              {tpl.difficulty}
-                            </Badge>
-                            <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                              <RiTimeLine className="size-3.5" />~{tpl.estimatedMinutes} min build
-                            </span>
-                          </div>
-                          <h3 className="pt-1 text-lg font-bold tracking-tight text-foreground">
-                            {tpl.name} — {tpl.tagline}
-                          </h3>
-                        </div>
-                      </div>
-
-                      <p className="text-xs leading-relaxed text-muted-foreground">
-                        {tpl.shortDescription}
-                      </p>
-
-                      {/* Key Hardware Specs Strip */}
-                      <div className="grid grid-cols-3 gap-2 rounded-xl border border-border/80 bg-muted/30 p-3 text-xs">
-                        <div>
-                          <div className="text-[11px] text-muted-foreground">
-                            Compatible Boards
-                          </div>
-                          <div className="mt-0.5 font-semibold text-foreground">
-                            {tpl.compatibleBoardCount} Wi-Fi ESP32 Models
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] text-muted-foreground">
-                            Dedicated Firmware
-                          </div>
-                          <div className="mt-0.5 font-mono font-semibold text-foreground">
-                            {tpl.firmware.displayName}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[11px] text-muted-foreground">
-                            Core Peripherals
-                          </div>
-                          <div className="mt-0.5 font-semibold text-foreground">
-                            RC522 + Buzzer + OLED
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Required Hardware Chips */}
-                      <div className="flex flex-wrap gap-1.5">
-                        {tpl.components.map((comp) => (
-                          <span
-                            key={comp.id}
-                            className={cn(
-                              "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px]",
-                              comp.required
-                                ? "border-border bg-muted/40 text-foreground"
-                                : "border-dashed border-border text-muted-foreground"
-                            )}
-                          >
-                            {comp.name}
-                            {!comp.required && " (Optional)"}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-border/80 pt-4">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => onNavigate(`/projects/templates/${tpl.slug}`)}
+            {/* Tab 2: Project Library */}
+            <TabsContent value="library" className="space-y-4">
+              {filteredTemplates.length === 0 ? (
+                <div className="rounded-2xl border border-border bg-card p-10 text-center text-xs text-muted-foreground">
+                  No published projects match your search.
+                </div>
+              ) : (
+                <div className="grid gap-4 md:grid-cols-2">
+                  {filteredTemplates.map((tpl) => {
+                    const categoryLabel =
+                      PROJECT_CATEGORY_LABELS[tpl.category] ?? tpl.category;
+                    return (
+                      <div
+                        key={tpl.id}
+                        role="button"
+                        tabIndex={0}
+                        data-testid={`library-project-card-${tpl.slug}`}
+                        onClick={() => setDetailsTemplate(tpl)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setDetailsTemplate(tpl);
+                          }
+                        }}
+                        className="group flex cursor-pointer flex-col justify-between rounded-2xl border border-border bg-card p-5 text-left shadow-xs transition-all hover:border-teal-500/50 hover:shadow-sm"
                       >
-                        View Hardware Guide & Specs
-                      </Button>
+                        <div className="space-y-4">
+                          <ProjectCardArtwork name={tpl.name} category={categoryLabel} />
 
-                      {canManage && (
-                        <Button size="sm" onClick={() => openQuickStart(tpl)}>
-                          <RiAddLine className="mr-1 size-4" />
-                          Install {tpl.name}
-                        </Button>
-                      )}
-                    </div>
-                  </article>
-                ))}
-              </div>
-            )}
-          </section>
-        </>
-      )}
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <h3 className="text-base font-semibold text-foreground group-hover:text-teal-600 dark:group-hover:text-teal-400">
+                                {tpl.name}
+                              </h3>
+                              <Badge variant="outline" size="sm">
+                                {categoryLabel}
+                              </Badge>
+                            </div>
+                            <p className="text-xs leading-relaxed text-muted-foreground">
+                              {tpl.shortDescription}
+                            </p>
+                          </div>
 
-      {/* Start New Project Installation Modal */}
+                          <div className="grid gap-2 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-muted-foreground">Compatible Boards</span>
+                              <span className="font-medium text-foreground">
+                                {tpl.compatibleBoardCount} ESP32 boards
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-muted-foreground">Required Components</span>
+                              <span className="truncate font-medium text-foreground">
+                                {tpl.components
+                                  .filter((c) => c.required)
+                                  .map((c) => c.name)
+                                  .join(", ")}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-muted-foreground">Dedicated Firmware</span>
+                              <Badge variant="info" size="sm">
+                                HomecoreOS-Access
+                              </Badge>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="mt-4 flex items-center justify-end border-t border-border/70 pt-3">
+                          <span className="inline-flex items-center text-xs font-medium text-teal-600 dark:text-teal-400">
+                            View Project Details
+                            <RiArrowRightLine className="ml-1 size-3.5" />
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </TabsContent>
+          </>
+        )}
+      </Tabs>
+
+      {/* Project Details Modal */}
       <Dialog
-        open={Boolean(startTemplate)}
-        onOpenChange={(open) => !open && setStartTemplate(null)}
+        open={Boolean(detailsTemplate)}
+        onOpenChange={(open) => !open && setDetailsTemplate(null)}
       >
-        <DialogContent className="sm:max-w-md">
+        <DialogContent
+          className="max-h-[88vh] max-w-2xl overflow-y-auto"
+          data-testid="project-details-modal"
+        >
+          {detailsTemplate && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="text-lg">{detailsTemplate.name}</DialogTitle>
+                <DialogDescription>{detailsTemplate.tagline}</DialogDescription>
+              </DialogHeader>
+
+              <div className="space-y-5 py-2">
+                <ProjectCardArtwork
+                  name={detailsTemplate.name}
+                  category={
+                    PROJECT_CATEGORY_LABELS[detailsTemplate.category] ??
+                    detailsTemplate.category
+                  }
+                />
+
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {detailsTemplate.shortDescription}
+                </p>
+
+                {/* Features & Capabilities */}
+                <div className="space-y-2">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Features & Capabilities
+                  </h4>
+                  <ul className="grid gap-1.5 sm:grid-cols-2">
+                    {detailsTemplate.features.map((feat) => (
+                      <li
+                        key={feat.id}
+                        className="flex items-start gap-2 text-xs text-foreground"
+                      >
+                        <RiCheckboxCircleLine className="mt-0.5 size-3.5 shrink-0 text-emerald-500" />
+                        <span>{feat.title}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+
+                {/* Required Hardware Components */}
+                <div className="space-y-2">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Required Hardware Components
+                  </h4>
+                  <div className="divide-y divide-border/70 rounded-xl border border-border">
+                    {detailsTemplate.components.map((comp) => (
+                      <div
+                        key={comp.id}
+                        className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                      >
+                        <div>
+                          <div className="font-medium text-foreground">{comp.name}</div>
+                          <div className="text-[11px] text-muted-foreground">
+                            {comp.notes}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <Badge variant={comp.required ? "outline" : "secondary"} size="sm">
+                            Qty {comp.quantity} · {comp.required ? "Required" : "Optional"}
+                          </Badge>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Supported Boards */}
+                <div className="space-y-2">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Supported Boards ({detailsTemplate.compatibleBoardCount})
+                  </h4>
+                  <div className="flex flex-wrap gap-1.5">
+                    {detailsTemplate.compatibleBoards.slice(0, 12).map((b) => (
+                      <Badge key={b.boardProfileId} variant="outline" size="sm">
+                        {b.manufacturer} {b.model}
+                      </Badge>
+                    ))}
+                    {detailsTemplate.compatibleBoards.length > 12 && (
+                      <Badge variant="secondary" size="sm">
+                        +{detailsTemplate.compatibleBoards.length - 12} more
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+
+                {/* Available Firmware Versions */}
+                <div className="space-y-2">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    Available Firmware (HomecoreOS-Access)
+                  </h4>
+                  {accessReleases.length > 0 ? (
+                    <div className="flex flex-wrap gap-2">
+                      {accessReleases.slice(0, 5).map((rel) => (
+                        <Badge key={rel.id} variant="info" size="sm">
+                          v{rel.version} ({rel.channel})
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      Dedicated <span className="font-medium text-foreground">HomecoreOS-Access</span>{" "}
+                      firmware is selected automatically during setup for your chosen ESP32 board.
+                    </p>
+                  )}
+                </div>
+
+                {/* Hardware Requirements & Wiring Overview */}
+                <div className="rounded-xl border border-border/70 bg-muted/30 p-3.5 text-xs space-y-1.5">
+                  <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                    <RiToolsLine className="size-3.5" />
+                    Hardware Requirements & Wiring Overview
+                  </div>
+                  <p className="text-muted-foreground">
+                    Requires an ESP32 board with Wi-Fi, SPI bus (RC522 RFID reader at 3.3V — never
+                    5V), and 1 digital output for the feedback buzzer. Optional I2C OLED display is
+                    supported on boards with spare I2C pins. Exact board-specific GPIO assignments
+                    and SVG wiring instructions are generated during Step 3 of Setup.
+                  </p>
+                </div>
+              </div>
+
+              <DialogFooter className="gap-2">
+                <Button variant="outline" onClick={() => setDetailsTemplate(null)}>
+                  Close
+                </Button>
+                <Button
+                  disabled={!canManage || installing}
+                  onClick={() => void handleInstallProject(detailsTemplate)}
+                  data-testid="install-project-btn"
+                >
+                  {installing ? (
+                    <>
+                      <RiLoader4Line className="mr-1.5 size-4 animate-spin" />
+                      Initializing...
+                    </>
+                  ) : (
+                    <>
+                      Install Project
+                      <RiArrowRightLine className="ml-1.5 size-4" />
+                    </>
+                  )}
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Rename Project Dialog */}
+      <Dialog
+        open={Boolean(renameTarget)}
+        onOpenChange={(open) => !open && setRenameTarget(null)}
+      >
+        <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>
-              Install {startTemplate?.name ?? "Project"} Hardware System
-            </DialogTitle>
+            <DialogTitle>Rename Project</DialogTitle>
             <DialogDescription>
-              Create your permanent project workspace. You will select your exact ESP32 board, inspect the pin-to-pin wiring diagram, flash{" "}
-              <code className="font-mono">HomecoreOS-Access</code>, and pair your reader step by step.
+              Update the display name for this project instance. Your project ID, board assignment,
+              users, and attendance records remain unchanged.
             </DialogDescription>
           </DialogHeader>
-
-          <div className="space-y-3 py-2">
-            <div className="space-y-1.5">
-              <label
-                htmlFor="new-project-name"
-                className="text-xs font-medium text-foreground"
-              >
-                Project Name
-              </label>
-              <Input
-                id="new-project-name"
-                value={newProjectName}
-                onChange={(e) => setNewProjectName(e.target.value)}
-                placeholder="e.g., Main Office Attendly"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="new-project-location"
-                className="text-xs font-medium text-foreground"
-              >
-                Terminal Location (Optional)
-              </label>
-              <Input
-                id="new-project-location"
-                value={newLocationLabel}
-                onChange={(e) => setNewLocationLabel(e.target.value)}
-                placeholder="e.g., Ground Floor Reception"
-              />
-            </div>
-          </div>
-
+          <Input
+            value={renameValue}
+            onChange={(e) => setRenameValue(e.target.value)}
+            placeholder="Project name"
+          />
           <DialogFooter>
-            <Button variant="outline" onClick={() => setStartTemplate(null)}>
+            <Button variant="outline" onClick={() => setRenameTarget(null)}>
               Cancel
             </Button>
             <Button
-              disabled={!newProjectName.trim() || creating}
-              onClick={() => void handleStartProject()}
+              disabled={renaming || !renameValue.trim()}
+              onClick={() => void handleRenameProject()}
             >
-              {creating ? (
-                <>
-                  <RiLoader4Line className="mr-1.5 size-4 animate-spin" />
-                  Creating...
-                </>
-              ) : (
-                <>
-                  Launch 7-Step Setup Wizard
-                  <RiArrowRightLine className="ml-1.5 size-4" />
-                </>
-              )}
+              {renaming ? "Saving..." : "Save Name"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Delete Project Confirmation */}
+      <AlertDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => !open && setDeleteTarget(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete "{deleteTarget?.name}"?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This permanently removes the project instance and its associated attendance records,
+              registered users, and RFID card assignments. This action does not erase your ESP32
+              board firmware.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              disabled={deleting}
+              onClick={() => void handleDeleteProject()}
+            >
+              {deleting ? "Deleting..." : "Delete Project"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
 
-// =============================================================================
-// PROJECT TEMPLATE DETAIL PAGE (/projects/templates/:slug)
-// =============================================================================
-
+/**
+ * Legacy route shim: redirects `/projects/templates/:slug` back to the unified Projects page.
+ */
 export function ProjectTemplateDetailPage({
-  slug,
-  canManage,
   onNavigate,
 }: {
   slug: string;
   canManage: boolean;
   onNavigate: (path: string) => void;
 }) {
-  const effectiveTimezone = useEffectiveTimezone();
-  const [loading, setLoading] = useState(true);
-  const [creating, setCreating] = useState(false);
-  const [detail, setDetail] = useState<{
-    template: TemplateCatalogSummary;
-    compatibleBoards: TemplateEvaluatedBoard[];
-    incompatibleBoards: TemplateEvaluatedBoard[];
-  } | null>(null);
-
   useEffect(() => {
-    let cancelled = false;
-    async function load() {
-      setLoading(true);
-      try {
-        const res = await apiFetch<{
-          template: TemplateCatalogSummary;
-          compatibleBoards: TemplateEvaluatedBoard[];
-          incompatibleBoards: TemplateEvaluatedBoard[];
-        }>(`/api/projects/templates/${slug}`);
-        if (!cancelled) setDetail(res);
-      } catch (err) {
-        toast.error(
-          err instanceof Error ? err.message : "Could not load project template."
-        );
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, [slug]);
-
-  async function handleStartQuickInstall(boardProfileId?: string) {
-    if (!detail) return;
-    setCreating(true);
-    try {
-      const res = await apiFetch<{ project: ProjectRecord }>("/api/projects", {
-        method: "POST",
-        body: JSON.stringify({
-          templateSlug: detail.template.slug,
-          name: detail.template.defaultProjectName || detail.template.name,
-          timezone: effectiveTimezone || "UTC",
-          ...(boardProfileId ? { boardProfileId } : {}),
-        }),
-      });
-      invalidateApiCache("/api/projects");
-      onNavigate(`/projects/${res.project.id}/setup`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not create project.");
-    } finally {
-      setCreating(false);
-    }
-  }
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center gap-2 py-20 text-xs text-muted-foreground">
-        <RiLoader4Line className="size-4 animate-spin" />
-        Loading template specification...
-      </div>
-    );
-  }
-
-  if (!detail) {
-    return (
-      <StatusAlert tone="danger" title="Template not found">
-        The requested hardware project template could not be loaded.
-      </StatusAlert>
-    );
-  }
-
-  const { template, compatibleBoards, incompatibleBoards } = detail;
-
-  return (
-    <div className="space-y-6 pb-12" data-testid="project-template-detail-page">
-      {/* Top Breadcrumb & Primary CTA */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Button variant="outline" size="sm" onClick={() => onNavigate("/projects")}>
-          <RiArrowLeftLine className="mr-1.5 size-4" />
-          Back to Projects
-        </Button>
-
-        {canManage && (
-          <Button
-            disabled={creating}
-            onClick={() => void handleStartQuickInstall()}
-          >
-            <RiPlayCircleLine className="mr-1.5 size-4" />
-            {creating ? "Starting Wizard..." : `Start ${template.name} Installation`}
-          </Button>
-        )}
-      </div>
-
-      {/* Header Card */}
-      <div className="rounded-2xl border border-border bg-card p-6 shadow-xs">
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="info" size="sm">
-            {template.categoryLabel}
-          </Badge>
-          <Badge variant="outline" size="sm">
-            {template.difficulty}
-          </Badge>
-          <Badge variant="outline" size="sm">
-            ~{template.estimatedMinutes} minutes
-          </Badge>
-          <Badge variant="success" size="sm">
-            Firmware: {template.firmware.displayName}
-          </Badge>
-        </div>
-
-        <h1 className="mt-3 text-2xl font-bold tracking-tight text-foreground">
-          {template.name} — {template.tagline}
-        </h1>
-        <p className="mt-2 max-w-3xl text-sm leading-relaxed text-muted-foreground">
-          {template.overview}
-        </p>
-
-        <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {template.features.map((feat) => (
-            <div
-              key={feat.id}
-              className="rounded-xl border border-border/80 bg-muted/25 p-3.5"
-            >
-              <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                <RiCheckboxCircleLine className="size-4 shrink-0 text-emerald-500" />
-                {feat.title}
-              </div>
-              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                {feat.description}
-              </p>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Required Hardware Bill of Materials */}
-      <div className="rounded-2xl border border-border bg-card p-6 shadow-xs">
-        <div className="flex items-center gap-2">
-          <RiToolsLine className="size-4 text-teal-600 dark:text-teal-400" />
-          <h2 className="text-base font-semibold text-foreground">
-            Required & Optional Hardware Components
-          </h2>
-        </div>
-        <p className="mt-1 text-xs text-muted-foreground">
-          Verify operating voltages before wiring. In particular, MFRC522 modules must only be powered from 3.3V.
-        </p>
-
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-border bg-muted/30 text-[11px] uppercase tracking-wider text-muted-foreground">
-                <th className="px-3.5 py-2.5">Component</th>
-                <th className="px-3.5 py-2.5">Qty</th>
-                <th className="px-3.5 py-2.5">Status</th>
-                <th className="px-3.5 py-2.5">Voltage</th>
-                <th className="px-3.5 py-2.5">Interface</th>
-                <th className="px-3.5 py-2.5">Purpose & Engineering Notes</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {template.components.map((comp) => (
-                <tr key={comp.id}>
-                  <td className="px-3.5 py-3 font-semibold text-foreground">
-                    {comp.name}
-                  </td>
-                  <td className="px-3.5 py-3 font-mono">{comp.quantityLabel}</td>
-                  <td className="px-3.5 py-3">
-                    <Badge
-                      variant={comp.required ? "default" : "outline"}
-                      size="sm"
-                    >
-                      {comp.required ? "Required" : "Optional"}
-                    </Badge>
-                  </td>
-                  <td className="px-3.5 py-3 font-mono text-foreground">
-                    {comp.operatingVoltage}
-                  </td>
-                  <td className="px-3.5 py-3 text-muted-foreground">
-                    {comp.interfaceLabel}
-                  </td>
-                  <td className="px-3.5 py-3 text-muted-foreground">
-                    <div>{comp.purpose}</div>
-                    {comp.notes && (
-                      <div className="mt-0.5 text-[11px] text-amber-600 dark:text-amber-400">
-                        {comp.notes}
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Dedicated Firmware Isolation Card */}
-      <div className="rounded-2xl border border-border bg-card p-6 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <RiHardDrive2Line className="size-4 text-teal-600 dark:text-teal-400" />
-            <h2 className="text-base font-semibold text-foreground">
-              Dedicated Project Firmware: {template.firmware.displayName}
-            </h2>
-          </div>
-          <code className="rounded-md bg-muted px-2.5 py-1 font-mono text-xs text-foreground">
-            {template.firmware.artifactPattern}
-          </code>
-        </div>
-        <ul className="mt-3 space-y-1.5 text-xs text-muted-foreground">
-          {template.firmware.notes.map((note, idx) => (
-            <li key={idx} className="flex items-start gap-2">
-              <RiInformationLine className="mt-0.5 size-3.5 shrink-0 text-teal-500" />
-              <span>{note}</span>
-            </li>
-          ))}
-        </ul>
-      </div>
-
-      {/* Compatible ESP32 Boards Matrix */}
-      <div className="rounded-2xl border border-border bg-card p-6 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold text-foreground">
-              Compatible ESP32 Boards ({compatibleBoards.length})
-            </h2>
-            <p className="text-xs text-muted-foreground">
-              Click any compatible board to start {template.name} with its conflict-free pinout pre-configured.
-            </p>
-          </div>
-        </div>
-
-        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {compatibleBoards.map((b) => (
-            <div
-              key={b.boardProfileId}
-              className="flex flex-col justify-between rounded-xl border border-border bg-muted/20 p-4"
-            >
-              <div>
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="text-xs font-semibold text-foreground">
-                      {b.boardSpec.manufacturer} {b.boardSpec.model}
-                    </div>
-                    <div className="font-mono text-[11px] text-muted-foreground">
-                      {b.boardSpec.chip_variant} · {b.boardSpec.flash_size_mb}MB Flash
-                    </div>
-                  </div>
-                  <Badge
-                    variant={b.tier === "recommended" ? "success" : "info"}
-                    size="sm"
-                  >
-                    {b.tier === "recommended" ? "Recommended" : "Compatible"}
-                  </Badge>
-                </div>
-                <div className="mt-2 text-[11px] text-muted-foreground">
-                  {b.safePinCount} safe digital GPIOs ·{" "}
-                  {b.supportsOptionalDisplay ? "SPI + I2C OLED Ready" : "SPI + Buzzer"}
-                </div>
-              </div>
-
-              {canManage && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="mt-3 w-full"
-                  disabled={creating}
-                  onClick={() => void handleStartQuickInstall(b.boardProfileId)}
-                >
-                  Build on {b.boardSpec.model}
-                </Button>
-              )}
-            </div>
-          ))}
-        </div>
-
-        {incompatibleBoards.length > 0 && (
-          <div className="mt-5 rounded-xl border border-border/70 bg-muted/30 p-4">
-            <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-              <RiAlertLine className="size-4 text-amber-500" />
-              Excluded Catalog Boards ({incompatibleBoards.length})
-            </div>
-            <div className="mt-2 space-y-1.5 text-xs text-muted-foreground">
-              {incompatibleBoards.map((ib) => (
-                <div key={ib.boardProfileId}>
-                  <strong className="text-foreground">
-                    {ib.boardSpec.manufacturer} {ib.boardSpec.model}:
-                  </strong>{" "}
-                  {ib.reasons.join(" ")}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
-  );
+    onNavigate("/projects");
+  }, [onNavigate]);
+  return null;
 }
