@@ -127,6 +127,10 @@ function invalidateCacheForMutation(path: string): void {
     invalidateApiCache("/api/planner");
     return;
   }
+  if (path.startsWith("/api/projects")) {
+    invalidateApiCache("/api/projects", "/api/board-instances", "/api/activity");
+    return;
+  }
   if (path.startsWith("/api/automations")) {
     invalidateApiCache("/api/automations", "/api/activity");
     if (

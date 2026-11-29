@@ -792,7 +792,191 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
       expect(res.status).toBe(404);
     }
 
+    // Outsider cannot PATCH Step 1 wizard state of another account's project
+    const outsiderPatch = await req(`/api/projects/${projectId}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: outsiderCookie },
+      body: JSON.stringify({ name: "Hijacked Project", setupStep: 2 }),
+    });
+    expect(outsiderPatch.status).toBe(404);
+
     // Account ID sanity check
     expect(accountId).toBeTruthy();
+  });
+
+  it("persists Step 1 project naming on PATCH /wizard, enforces validation/auth/RBAC, prevents duplicates, and surfaces DB failures", async () => {
+    // 1. Initialize a fresh Attendly project (setup_step = 1)
+    const beforeListRes = await req("/api/projects", {
+      headers: { Cookie: ownerCookie },
+    });
+    const beforeCount = (
+      (await beforeListRes.json()) as { projects: Array<{ id: string }> }
+    ).projects.length;
+
+    const createRes = await req("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        templateSlug: "attendly",
+        name: "Attendly",
+        timezone: "UTC",
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      project: { id: string; name: string; setup_step: number; status: string };
+    };
+    const step1ProjectId = created.project.id;
+    expect(step1ProjectId).toBeTruthy();
+    expect(created.project.setup_step).toBe(1);
+    expect(created.project.status).toBe("setup_in_progress");
+
+    // Verify no duplicate bypass `/setup` endpoint was invented
+    const legacySetupRes = await req(`/api/projects/${step1ProjectId}/setup`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ name: "Should Not Route", setupStep: 2 }),
+    });
+    expect(legacySetupRes.status).toBe(404);
+
+    // 2. Unauthenticated Step 1 submission -> 401
+    const unauthRes = await req(`/api/projects/${step1ProjectId}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "No Session", setupStep: 2 }),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    // 3. Viewer staff member cannot update Step 1 setup -> 403
+    const addViewerRes = await req("/api/account/staff", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        email: "projects-viewer@example.com",
+        fullName: "Projects Viewer",
+        password: "ViewerPassword123!",
+        role: "viewer",
+      }),
+    });
+    expect(addViewerRes.status).toBe(201);
+
+    const viewerLogin = await req("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "projects-viewer@example.com",
+        password: "ViewerPassword123!",
+      }),
+    });
+    expect(viewerLogin.status).toBe(200);
+    const viewerCookie = extractCookie(viewerLogin, "hc_user_session");
+
+    const viewerPatch = await req(`/api/projects/${step1ProjectId}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: viewerCookie },
+      body: JSON.stringify({ name: "Viewer Rename", setupStep: 2 }),
+    });
+    expect(viewerPatch.status).toBe(403);
+
+    // 4. Invalid Step 1 inputs -> 400 with clear error message, DB unchanged
+    for (const invalidPayload of [
+      { name: "", setupStep: 2 },
+      { name: "    ", setupStep: 2 },
+      { name: "A".repeat(121), setupStep: 2 },
+    ]) {
+      const badRes = await req(`/api/projects/${step1ProjectId}/wizard`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+        body: JSON.stringify(invalidPayload),
+      });
+      expect(badRes.status).toBe(400);
+      const badJson = (await badRes.json()) as { error: string };
+      expect(badJson.error).toContain("Project name must be between 1 and 120 characters");
+    }
+
+    const badStepRes = await req(`/api/projects/${step1ProjectId}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ name: "Valid Name", setupStep: 99 }),
+    });
+    expect(badStepRes.status).toBe(400);
+
+    // 5. Valid Step 1 submission persists trimmed name + setup_step = 2
+    const patchRes = await req(`/api/projects/${step1ProjectId}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ name: "  HQ Main Gate Attendly  ", setupStep: 2 }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as {
+      project: { id: string; name: string; setup_step: number; status: string };
+    };
+    expect(patched.project.id).toBe(step1ProjectId);
+    expect(patched.project.name).toBe("HQ Main Gate Attendly");
+    expect(patched.project.setup_step).toBe(2);
+    expect(patched.project.status).toBe("setup_in_progress");
+
+    // 6. Verify real database persistence & resume fetch
+    const dbRow = await dbHarness.pg.query<{ id: string; name: string; setup_step: number }>(
+      `SELECT id, name, setup_step FROM public.projects WHERE id = $1`,
+      [step1ProjectId]
+    );
+    expect(dbRow.rows).toHaveLength(1);
+    expect(dbRow.rows[0]?.name).toBe("HQ Main Gate Attendly");
+    expect(dbRow.rows[0]?.setup_step).toBe(2);
+
+    const resumeRes = await req(`/api/projects/${step1ProjectId}`, {
+      headers: { Cookie: ownerCookie },
+    });
+    expect(resumeRes.status).toBe(200);
+    const resumed = (await resumeRes.json()) as {
+      project: { id: string; name: string; setup_step: number };
+    };
+    expect(resumed.project.id).toBe(step1ProjectId);
+    expect(resumed.project.name).toBe("HQ Main Gate Attendly");
+    expect(resumed.project.setup_step).toBe(2);
+
+    // 7. Repeated Step 1 submissions update the same project and never create duplicates
+    const repeatPatch = await req(`/api/projects/${step1ProjectId}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ name: "HQ Main Gate Attendly v2", setupStep: 2 }),
+    });
+    expect(repeatPatch.status).toBe(200);
+
+    const afterListRes = await req("/api/projects", {
+      headers: { Cookie: ownerCookie },
+    });
+    const afterProjects = (
+      (await afterListRes.json()) as { projects: Array<{ id: string; name: string }> }
+    ).projects;
+    expect(afterProjects.length).toBe(beforeCount + 1);
+    expect(afterProjects.find((p) => p.id === step1ProjectId)?.name).toBe(
+      "HQ Main Gate Attendly v2"
+    );
+
+    // 8. Database write failure returns HTTP 500 instead of silent 200 { project: null }
+    await dbHarness.pg.exec(`
+      CREATE FUNCTION public.test_reject_project_wizard_update() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'simulated project setup write failure'; END $$;
+      CREATE TRIGGER test_reject_project_wizard_update BEFORE UPDATE ON public.projects
+      FOR EACH ROW EXECUTE FUNCTION public.test_reject_project_wizard_update();
+    `);
+    try {
+      const failWriteRes = await req(`/api/projects/${step1ProjectId}/wizard`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+        body: JSON.stringify({ name: "Should Fail Write", setupStep: 2 }),
+      });
+      expect(failWriteRes.status).toBe(500);
+      const failBody = (await failWriteRes.json()) as { error?: string; project?: unknown };
+      expect(failBody.error).toBeTruthy();
+      expect(failBody.project).toBeUndefined();
+    } finally {
+      await dbHarness.pg.exec(`
+        DROP TRIGGER test_reject_project_wizard_update ON public.projects;
+        DROP FUNCTION public.test_reject_project_wizard_update();
+      `);
+    }
   });
 });
