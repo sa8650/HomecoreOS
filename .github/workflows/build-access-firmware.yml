@@ -12,6 +12,19 @@ on:
       - "firmware/test/**"
       - "packages/shared/src/board-capabilities.data.json"
       - ".github/workflows/build-access-firmware.yml"
+  # Build on pull requests too: compiling only after a merge to main is how a
+  # firmware source error (an undeclared `session_id` in access_main.c) reached
+  # main and broke the Access matrix there instead of failing its own PR.
+  pull_request:
+    paths:
+      - "firmware/access/**"
+      - "firmware/main/**"
+      - "firmware/boards/**"
+      - "firmware/partitions/**"
+      - "firmware/scripts/**"
+      - "firmware/test/**"
+      - "packages/shared/src/board-capabilities.data.json"
+      - ".github/workflows/build-access-firmware.yml"
   workflow_dispatch:
     inputs:
       version:
