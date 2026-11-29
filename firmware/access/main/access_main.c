@@ -89,44 +89,69 @@ static void dispatch_scan_event_to_cloud(const hc_access_scan_decision_t *dec) {
     );
     cJSON_free(payload);
 
-    if (http_err == ESP_OK && resp_buf) {
-        cJSON *resp = cJSON_Parse(resp_buf);
-        if (resp) {
-            cJSON *acc_j = cJSON_GetObjectItem(resp, "accepted");
-            cJSON *tone_j = cJSON_GetObjectItem(resp, "buzzerTone");
-            cJSON *l1_j = cJSON_GetObjectItem(resp, "displayLine1");
-            cJSON *l2_j = cJSON_GetObjectItem(resp, "displayLine2");
+    cJSON *resp = (http_err == ESP_OK && resp_buf) ? cJSON_Parse(resp_buf) : NULL;
+    if (resp) {
+        cJSON *acc_j = cJSON_GetObjectItem(resp, "accepted");
+        cJSON *tone_j = cJSON_GetObjectItem(resp, "buzzerTone");
+        cJSON *l1_j = cJSON_GetObjectItem(resp, "displayLine1");
+        cJSON *l2_j = cJSON_GetObjectItem(resp, "displayLine2");
 
-            hc_buzzer_pattern_t buzz = HC_BUZZER_NONE;
-            bool matched = false;
-            hc_access_lock();
-            matched = hc_access_on_backend_result(
-                hc_access_runtime_ptr(),
-                dec->event_id,
-                cJSON_IsBool(acc_j) && cJSON_IsTrue(acc_j),
-                cJSON_IsString(tone_j) ? tone_j->valuestring : NULL,
-                cJSON_IsString(l1_j) ? l1_j->valuestring : NULL,
-                cJSON_IsString(l2_j) ? l2_j->valuestring : NULL,
-                monotonic_ms(),
-                &buzz
-            );
-            hc_access_unlock();
+        hc_buzzer_pattern_t buzz = HC_BUZZER_NONE;
+        bool matched = false;
+        hc_access_lock();
+        matched = hc_access_on_backend_result(
+            hc_access_runtime_ptr(),
+            dec->event_id,
+            cJSON_IsBool(acc_j) && cJSON_IsTrue(acc_j),
+            cJSON_IsString(tone_j) ? tone_j->valuestring : NULL,
+            cJSON_IsString(l1_j) ? l1_j->valuestring : NULL,
+            cJSON_IsString(l2_j) ? l2_j->valuestring : NULL,
+            monotonic_ms(),
+            &buzz
+        );
+        hc_access_unlock();
 
-            if (matched && buzz != HC_BUZZER_NONE) {
-                hc_access_buzzer_play(buzz);
-            }
-            hc_board_log_record(
-                HC_BOARD_LOG_KIND_DEVICE,
-                (cJSON_IsBool(acc_j) && cJSON_IsTrue(acc_j))
-                    ? HC_BOARD_LOG_STATUS_EXECUTED
-                    : HC_BOARD_LOG_STATUS_REJECTED,
-                HC_BOARD_LOG_METHOD_MQTT,
-                dec->formatted_uid,
-                cJSON_IsString(tone_j) ? tone_j->valuestring : "scan",
-                dec->event_id
-            );
-            cJSON_Delete(resp);
+        if (matched && buzz != HC_BUZZER_NONE) {
+            hc_access_buzzer_play(buzz);
         }
+        hc_board_log_record(
+            HC_BOARD_LOG_KIND_DEVICE,
+            (cJSON_IsBool(acc_j) && cJSON_IsTrue(acc_j))
+                ? HC_BOARD_LOG_STATUS_EXECUTED
+                : HC_BOARD_LOG_STATUS_REJECTED,
+            HC_BOARD_LOG_METHOD_MQTT,
+            dec->formatted_uid,
+            cJSON_IsString(tone_j) ? tone_j->valuestring : "scan",
+            dec->event_id
+        );
+        cJSON_Delete(resp);
+    } else {
+        hc_buzzer_pattern_t buzz = HC_BUZZER_NONE;
+        bool matched = false;
+        hc_access_lock();
+        matched = hc_access_on_backend_result(
+            hc_access_runtime_ptr(),
+            dec->event_id,
+            false,
+            "offline_error",
+            "Server Error",
+            "Tap Card Again",
+            monotonic_ms(),
+            &buzz
+        );
+        hc_access_unlock();
+
+        if (matched && buzz != HC_BUZZER_NONE) {
+            hc_access_buzzer_play(buzz);
+        }
+        hc_board_log_record(
+            HC_BOARD_LOG_KIND_DEVICE,
+            HC_BOARD_LOG_STATUS_FAILED,
+            HC_BOARD_LOG_METHOD_MQTT,
+            dec->formatted_uid,
+            "http_error",
+            dec->event_id
+        );
     }
     free(resp_buf);
 }
