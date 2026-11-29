@@ -9,7 +9,6 @@ import {
 } from "@homecoreos/shared";
 import { z } from "zod";
 import type { WorkerBindings } from "../config/env";
-import { captureBoardLog, createBoardLogCollector } from "./board-log";
 import type { CustomFetch, DbClient } from "./db";
 import { EmqxClient, buildControllerTopicPrefix, isEmqxConfigured } from "./emqx";
 import { makeRealtimeEvent, publishRealtimeEvents } from "./realtime";
@@ -230,8 +229,6 @@ export async function processDeviceProjectScan(params: {
 
   const serverNow = new Date();
   const nowIso = serverNow.toISOString();
-  const collector = createBoardLogCollector();
-
   // Refresh board live communication timestamp
   await db
     .from("board_instances")
@@ -374,21 +371,6 @@ export async function processDeviceProjectScan(params: {
         server_received_at: nowIso,
       });
 
-      await captureBoardLog(
-        { db, env, deps, collector },
-        {
-          accountId,
-          boardInstanceId,
-          category: "device",
-          severity: "warning",
-          status: "rejected",
-          method: "mqtt",
-          source: boardInstanceId,
-          message: `RFID registration rejected: ${conflictMsg}`,
-          dedupeKey: `proj:enroll-conflict:${project.id}:${input.eventId}`,
-        }
-      );
-
       await publishProjectBoardScanResult(
         env,
         deps,
@@ -398,7 +380,6 @@ export async function processDeviceProjectScan(params: {
         conflictResp
       );
       await publishRealtimeEvents(env, deps, accountId, [
-        ...collector.events,
         makeRealtimeEvent(
           "project",
           "updated",
@@ -554,21 +535,6 @@ export async function processDeviceProjectScan(params: {
       server_received_at: nowIso,
     });
 
-    await captureBoardLog(
-      { db, env, deps, collector },
-      {
-        accountId,
-        boardInstanceId,
-        category: "device",
-        severity: "success",
-        status: "executed",
-        method: "mqtt",
-        source: boardInstanceId,
-        message: `RFID card ${normalizedUid} enrolled for ${emp.full_name}.`,
-        dedupeKey: `proj:enroll-ok:${project.id}:${input.eventId}`,
-      }
-    );
-
     await publishProjectBoardScanResult(
       env,
       deps,
@@ -578,7 +544,6 @@ export async function processDeviceProjectScan(params: {
       enrollResp
     );
     await publishRealtimeEvents(env, deps, accountId, [
-      ...collector.events,
       makeRealtimeEvent(
         "project",
         "updated",
@@ -663,21 +628,6 @@ export async function processDeviceProjectScan(params: {
         .eq("id", project.id),
     ]);
 
-    await captureBoardLog(
-      { db, env, deps, collector },
-      {
-        accountId,
-        boardInstanceId,
-        category: "device",
-        severity: "warning",
-        status: "rejected",
-        method: "mqtt",
-        source: boardInstanceId,
-        message: `Scan rejected (${normalizedUid}): ${reason}`,
-        dedupeKey: `proj:scan-rej:${project.id}:${input.eventId}`,
-      }
-    );
-
     await publishProjectBoardScanResult(
       env,
       deps,
@@ -687,7 +637,6 @@ export async function processDeviceProjectScan(params: {
       rejResp
     );
     await publishRealtimeEvents(env, deps, accountId, [
-      ...collector.events,
       makeRealtimeEvent(
         "project",
         "state",
@@ -923,23 +872,6 @@ export async function processDeviceProjectScan(params: {
       .eq("id", project.id),
   ]);
 
-  await captureBoardLog(
-    { db, env, deps, collector },
-    {
-      accountId,
-      boardInstanceId,
-      category: "device",
-      severity: evalResult.accepted ? "success" : "info",
-      status: evalResult.accepted ? "executed" : "rejected",
-      method: "mqtt",
-      source: boardInstanceId,
-      message: evalResult.accepted
-        ? `${employee.full_name} (${employee.employee_code}): ${evalResult.eventType.replace(/_/g, " ")} at ${evalResult.localTimeLabel}.`
-        : `${employee.full_name}: ${evalResult.rejectionReason ?? evalResult.eventType}`,
-      dedupeKey: `proj:scan:${project.id}:${input.eventId}`,
-    }
-  );
-
   await publishProjectBoardScanResult(
     env,
     deps,
@@ -950,7 +882,6 @@ export async function processDeviceProjectScan(params: {
   );
 
   await publishRealtimeEvents(env, deps, accountId, [
-    ...collector.events,
     makeRealtimeEvent(
       "project",
       "state",
@@ -1003,8 +934,6 @@ export async function processDeviceHardwareTestAck(params: {
   const passed = Boolean(input.rc522Ok && input.buzzerOk && input.displayOk && familyOk);
   const nextStatus = passed ? "passed" : "failed";
 
-  const collector = createBoardLogCollector();
-
   await Promise.all([
     db
       .from("projects")
@@ -1026,26 +955,9 @@ export async function processDeviceHardwareTestAck(params: {
         : `Hardware connectivity check reported issue (RC522=${input.rc522Ok}, Buzzer=${input.buzzerOk}, Display=${input.displayOk}).`,
       metadata: input as unknown as Record<string, unknown>,
     }),
-    captureBoardLog(
-      { db, env, deps, collector },
-      {
-        accountId,
-        boardInstanceId,
-        category: "device",
-        severity: passed ? "success" : "warning",
-        status: passed ? "executed" : "failed",
-        method: "http",
-        source: boardInstanceId,
-        message: passed
-          ? `Hardware self-test passed (RC522 ${input.rc522VersionHex ?? "ready"}).`
-          : `Hardware self-test failed (RC522=${input.rc522Ok}, Buzzer=${input.buzzerOk}, Display=${input.displayOk}).`,
-        dedupeKey: `proj:hwtest:${project.id}:${input.requestId ?? nowIso}`,
-      }
-    ),
   ]);
 
   await publishRealtimeEvents(env, deps, accountId, [
-    ...collector.events,
     makeRealtimeEvent(
       "project",
       "updated",

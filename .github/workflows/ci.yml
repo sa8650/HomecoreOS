@@ -29,8 +29,6 @@ jobs:
         run: |
           gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_connectivity_logic.c firmware/main/connectivity_logic.c -o /tmp/test_connectivity_logic
           /tmp/test_connectivity_logic
-          gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_board_log.c firmware/main/board_log.c -o /tmp/test_board_log
-          /tmp/test_board_log
           gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main firmware/access/main/access_logic.c firmware/test/test_access_logic.c -o /tmp/test_access_logic
           /tmp/test_access_logic
       - name: Run test suites

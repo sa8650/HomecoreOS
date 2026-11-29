@@ -121,6 +121,20 @@ The same facts are posted with the heartbeat (`up`, `heap`, `bu`, `os`, `oe`,
 `es`, `els`, `sw`, `sb`) and stored in `board_instances`, so the Worker can
 diagnose a board that is offline.
 
+## Console output
+
+The firmware keeps no serial log stream, buffer, queue or task: nothing is
+forwarded off the board and no customer-facing log is generated from UART
+output. `CONFIG_HOMECORE_LOG_LEVEL` defaults to **WARN**, so the ESP-IDF log
+calls that remain (lifecycle, recovery, outage/recovery transitions and command
+failures) are the only ones a production image ever formats; INFO/DEBUG lines
+are discarded by ESP-IDF before their arguments are built.
+
+The one console line that must always be printed is the `[HC_SETUP]` banner,
+once per SoftAP/BLE bring-up. The browser's post-flash USB boot inspection reads
+it to prove the freshly flashed image came up. The user-facing history lives in
+the **Activity Log** in the console, not on the serial port.
+
 ## Entering recovery
 
 Hold BOOT / Recovery for 3 seconds while HomecoreOS is running: this opens

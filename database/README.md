@@ -30,6 +30,11 @@ Applied migrations:
 | `0007_pairing_identity_reuse.sql` | `resolve_pairing_board(...)` safely reuses an existing board identity for a same-account setup slot, with ownership checks and no destructive merge of boards that already hold inventory or assignments. |
 | `0008_board_recovery_health.sql` | Additive nullable health facts on `board_instances` (partition, uptime, heap, backend URL, OTA state, ESP-NOW state, and Wi-Fi/BLE capability) for server-side recovery diagnosis. |
 | `0009_physical_sensor_instances.sql` | Adds `physical_sensor_instances`, links measurement entities through `sensors.physical_sensor_id`, stores driver configuration, and backfills existing sensor bindings without replacing sensor IDs or telemetry history. |
+| `0010_espnow_link_telemetry.sql` | Additive nullable ESP-NOW link telemetry and the Controller-reported Node roster on `board_instances` (peer RSSI, RF channel, sequence, report timestamp, link state). |
+| `0011_binding_authority.sql` | Worker-authorized Controller/Node binding with a persistent binding id and monotonic generation, so a higher generation stays authoritative even while the device is offline. |
+| `0012_board_log_events.sql` | (Removed) The former per-board live Log table, its indexes and its two housekeeping functions — dropped again by `0014`. |
+| `0013_projects_and_attendly.sql` | Projects & Attendly: hardware project records, board bindings, RFID card enrollment, attendance events, policy settings and replacement/OTA audit history. |
+| `0014_remove_board_log_events.sql` | Removes the per-board live Log storage: drops `board_log_events`, its sequence and the `prune_board_log_events` / `trim_board_log_events` functions. `activity_logs` and every board, device and firmware table are untouched. |
 
 ## Verifying the schema
 

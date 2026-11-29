@@ -6,12 +6,10 @@
 #include "access_display.h"
 #include "access_logic.h"
 #include "access_mqtt.h"
-#include "board_log.h"
 #include "cJSON.h"
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
-#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -34,17 +32,6 @@ static hc_prov_button_tracker_t s_btn_tracker;
 
 static uint32_t monotonic_ms(void) {
     return (uint32_t)(esp_timer_get_time() / 1000LL);
-}
-
-static const char *reset_reason_token(esp_reset_reason_t reason) {
-    switch (reason) {
-        case ESP_RST_POWERON: return "power_on";
-        case ESP_RST_EXT: return "external";
-        case ESP_RST_SW: return "software";
-        case ESP_RST_PANIC: return "panic";
-        case ESP_RST_BROWNOUT: return "brownout";
-        default: return "other";
-    }
 }
 
 static void init_recovery_button(void) {
@@ -114,16 +101,6 @@ static void dispatch_scan_event_to_cloud(const hc_access_scan_decision_t *dec) {
         if (matched && buzz != HC_BUZZER_NONE) {
             hc_access_buzzer_play(buzz);
         }
-        hc_board_log_record(
-            HC_BOARD_LOG_KIND_DEVICE,
-            (cJSON_IsBool(acc_j) && cJSON_IsTrue(acc_j))
-                ? HC_BOARD_LOG_STATUS_EXECUTED
-                : HC_BOARD_LOG_STATUS_REJECTED,
-            HC_BOARD_LOG_METHOD_MQTT,
-            dec->formatted_uid,
-            cJSON_IsString(tone_j) ? tone_j->valuestring : "scan",
-            dec->event_id
-        );
         cJSON_Delete(resp);
     } else {
         hc_buzzer_pattern_t buzz = HC_BUZZER_NONE;
@@ -144,14 +121,6 @@ static void dispatch_scan_event_to_cloud(const hc_access_scan_decision_t *dec) {
         if (matched && buzz != HC_BUZZER_NONE) {
             hc_access_buzzer_play(buzz);
         }
-        hc_board_log_record(
-            HC_BOARD_LOG_KIND_DEVICE,
-            HC_BOARD_LOG_STATUS_FAILED,
-            HC_BOARD_LOG_METHOD_MQTT,
-            dec->formatted_uid,
-            "http_error",
-            dec->event_id
-        );
     }
     free(resp_buf);
 }
@@ -184,18 +153,6 @@ void app_main(void) {
         hc_get_runtime_fw_version(),
         HOMECORE_BOARD_SLUG,
         HOMECORE_PARTITION_SCHEME
-    );
-
-    uint32_t session_id = esp_random();
-    if (session_id == 0) session_id = 1;
-    hc_board_log_init(session_id);
-    hc_board_log_record(
-        HC_BOARD_LOG_KIND_SYSTEM,
-        HC_BOARD_LOG_STATUS_BOOT,
-        NULL,
-        HOMECORE_BOARD_SLUG,
-        reset_reason_token(esp_reset_reason()),
-        NULL
     );
 
     ESP_ERROR_CHECK(hc_nvs_init());

@@ -67,16 +67,18 @@ config HOMECORE_PSRAM_SIZE_MB
 config HOMECORE_LOG_LEVEL
     int "Console log level for HomecoreOS components (0=none 1=error 2=warn 3=info 4=debug 5=verbose)"
     range 0 5
-    default 3
+    default 2
     help
-        Level applied to every HomecoreOS log tag at boot. A line above this
-        level is discarded by ESP-IDF before its arguments are formatted, so a
-        production image that runs at WARN (2) pays no formatting cost for the
-        ESP_LOGI/ESP_LOGD calls it never prints. Raising it to DEBUG (4) shows
-        the per-command and per-reconnect detail used for bench debugging.
+        Level applied to every HomecoreOS log tag at boot. The default is WARN,
+        so a production image keeps the UART console quiet: ESP-IDF discards a
+        suppressed call before its arguments are formatted, which costs nothing
+        at runtime. Every lifecycle line the firmware still writes is at WARN or
+        above, so a factory image shows exactly those.
 
-        The per-board Log is unaffected: it is built from the bounded RAM fact
-        ring and travels inside the heartbeat, not over the serial console.
+        Raise it to INFO (3) for a bench session (version banner, role, boot
+        summary), or DEBUG (4) for per-command and per-reconnect detail. Nothing
+        is forwarded off the board either way: there is no serial log stream,
+        buffer, queue or task in this firmware.
 
 menu "HomecoreOS Sensor Drivers"
 

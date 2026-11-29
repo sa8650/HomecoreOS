@@ -3,7 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "board_log.h"
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -212,14 +211,6 @@ static bool nodes_upsert_validated(const hc_espnow_rx_t *frame) {
             if (was_stale) {
                 s_report_requested = true;
                 ESP_LOGI(TAG, "Node re-linked: %s (%s) rssi=%d ch=%u", id, mac, frame->rssi, (unsigned)frame->channel);
-                hc_board_log_record(
-                    HC_BOARD_LOG_KIND_COMM,
-                    HC_BOARD_LOG_STATUS_LINK_UP,
-                    HC_BOARD_LOG_METHOD_ESPNOW,
-                    id,
-                    "node re-linked",
-                    NULL
-                );
             }
             return true;
         }
@@ -236,14 +227,6 @@ static bool nodes_upsert_validated(const hc_espnow_rx_t *frame) {
     slot->last_seen_ms = rx_now;
     s_report_requested = true;
     ESP_LOGI(TAG, "Node linked: %s (%s) rssi=%d ch=%u", id, mac, frame->rssi, (unsigned)frame->channel);
-    hc_board_log_record(
-        HC_BOARD_LOG_KIND_COMM,
-        HC_BOARD_LOG_STATUS_LINK_UP,
-        HC_BOARD_LOG_METHOD_ESPNOW,
-        id,
-        "node linked",
-        NULL
-    );
     return true;
 }
 
@@ -350,22 +333,6 @@ static void on_controller_frame(const hc_espnow_rx_t *frame) {
             return;
         }
 
-        /* The Controller's acknowledgement reached this Node: the Node's own
-         * transmission is now acknowledged. Per-acknowledgement facts are
-         * deliberately not written — an ACK arrives every couple of seconds
-         * and would push every other fact out of the ring. The first ACK that
-         * restores a fresh link is recorded once, because that is the moment
-         * the acknowledgement is operationally meaningful. */
-        if (!s_controller_fresh) {
-            hc_board_log_record(
-                HC_BOARD_LOG_KIND_COMM,
-                HC_BOARD_LOG_STATUS_ACKNOWLEDGED,
-                HC_BOARD_LOG_METHOD_ESPNOW,
-                ack_ctrl_id[0] ? ack_ctrl_id : (s_cfg ? s_cfg->assigned_controller_id : NULL),
-                "controller ack",
-                NULL
-            );
-        }
         s_last_ack_rx_seq = frame->seq;
         s_controller_cloud_healthy = ack_cloud_healthy;
         s_peer_binding_generation = ack_generation ? ack_generation : s_peer_binding_generation;
@@ -392,37 +359,21 @@ static void on_controller_frame(const hc_espnow_rx_t *frame) {
         // Dedupe on the *Controller's* command window, not on this Node's own
         // link epoch (each side counts its own transitions).
         bool accept = hc_role_accept_command(epoch, seq, &s_remote_epoch, &s_cmd_seq);
-        char relay_command_id[HC_BOARD_LOG_COMMAND_LEN] = {0};
         /* Bounded in-memory command ID dedupe survives route changes without a
          * flash write; replayed toggles after a failover are rejected. */
         {
             cJSON *cid_j = cJSON_GetObjectItem(root, "cid");
             cJSON *gen_j = cJSON_GetObjectItem(root, "gen");
             if (cJSON_IsString(cid_j) && cid_j->valuestring) {
-                snprintf(relay_command_id, sizeof(relay_command_id), "%s", cid_j->valuestring);
                 uint32_t cmd_gen = cJSON_IsNumber(gen_j)
                     ? (uint32_t)gen_j->valuedouble
                     : s_cfg->binding_generation;
                 if (!hc_command_dedupe_accept(&s_command_dedupe, cmd_gen, cid_j->valuestring)) {
+                    /* A replayed frame after a link transition is never
+                     * executed. */
                     accept = false;
                 }
             }
-        }
-        {
-            /* The Node received a command frame over ESP-NOW. A frame that is
-             * a replay or that fails the dedupe window is reported as such and
-             * is never executed. */
-            const char *cmd_name = cJSON_IsString(cmd_j) && cmd_j->valuestring
-                ? cmd_j->valuestring
-                : NULL;
-            hc_board_log_record(
-                HC_BOARD_LOG_KIND_COMMAND,
-                accept ? HC_BOARD_LOG_STATUS_RECEIVED : HC_BOARD_LOG_STATUS_DUPLICATE,
-                HC_BOARD_LOG_METHOD_ESPNOW,
-                cmd_name,
-                accept ? "relayed command" : "replayed command",
-                relay_command_id
-            );
         }
 
         if (s_cfg && s_cmd_seq > s_cfg->last_cmd_seq) {
@@ -483,18 +434,14 @@ static void on_controller_frame(const hc_espnow_rx_t *frame) {
                             kind_j->valuestring,
                             hc_cmd_outcome_status(outcome)
                         );
-                        hc_board_log_record(
-                            HC_BOARD_LOG_KIND_COMMAND,
-                            hc_cmd_outcome_status(outcome),
-                            HC_BOARD_LOG_METHOD_ESPNOW,
-                            kind_j->valuestring,
-                            outcome == HC_CMD_APPLIED
-                                ? "relayed command applied"
-                                : (outcome == HC_CMD_REJECTED
-                                       ? "relayed command rejected"
-                                       : "relayed command failed"),
-                            relay_command_id
-                        );
+                        if (outcome != HC_CMD_APPLIED) {
+                            ESP_LOGW(
+                                TAG,
+                                "Relayed %s command was not applied: %s",
+                                kind_j->valuestring,
+                                hc_cmd_outcome_status(outcome)
+                            );
+                        }
                         cJSON_free(payload_str);
                     }
                 }
@@ -735,16 +682,6 @@ esp_err_t hc_role_relay_command_to_node(homecore_config_t *cfg, const char *node
             ++s_tx_seq,
             json
         );
-        /* Only a transmission is claimed here. Whether the Node received,
-         * acknowledged or executed it is reported by the Node itself. */
-        hc_board_log_record(
-            HC_BOARD_LOG_KIND_COMMAND,
-            sent == ESP_OK ? HC_BOARD_LOG_STATUS_SENT : HC_BOARD_LOG_STATUS_FAILED,
-            HC_BOARD_LOG_METHOD_ESPNOW,
-            node_id,
-            sent == ESP_OK ? "command transmitted" : "command not transmitted",
-            NULL
-        );
         return sent;
     }
     ESP_LOGW(TAG, "Node %s is not linked to this Controller", node_id);
@@ -856,16 +793,6 @@ static void node_tick(homecore_config_t *cfg, uint32_t elapsed_ms) {
             hc_node_link_name(prev_link),
             hc_node_link_name(s_state.link),
             s_state.standalone ? "active" : "off"
-        );
-        hc_board_log_record(
-            HC_BOARD_LOG_KIND_COMM,
-            s_state.link == HC_NODE_LINKED
-                ? HC_BOARD_LOG_STATUS_LINK_UP
-                : HC_BOARD_LOG_STATUS_LINK_DOWN,
-            HC_BOARD_LOG_METHOD_ESPNOW,
-            cfg->assigned_controller_id[0] ? cfg->assigned_controller_id : NULL,
-            hc_node_link_name(s_state.link),
-            NULL
         );
         if (prev_link == HC_NODE_LINKED && s_state.link != HC_NODE_LINKED && cfg->espnow_channel == 0) {
             // The Controller may have moved to another Wi-Fi channel while it

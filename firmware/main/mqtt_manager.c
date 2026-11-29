@@ -1,4 +1,3 @@
-#include "board_log.h"
 #include "homecore_config.h"
 
 #include <stdio.h>
@@ -56,22 +55,6 @@ void hc_mqtt_stop(void) {
         esp_mqtt_client_destroy(s_client);
         s_client = NULL;
     }
-}
-
-/* Extracts the command id the Worker attached to a command, so a receiver-side
-   fact can be tied back to the exact command that caused it. */
-static void extract_command_id(const char *data, int len, char *out, size_t out_len) {
-    if (!out || out_len == 0) return;
-    out[0] = '\0';
-    if (!data || len <= 0) return;
-    cJSON *root = cJSON_ParseWithLength(data, (size_t)len);
-    if (!root) return;
-    cJSON *cid_j = cJSON_GetObjectItem(root, "cid");
-    if (!cJSON_IsString(cid_j)) cid_j = cJSON_GetObjectItem(root, "command_id");
-    if (cJSON_IsString(cid_j) && cid_j->valuestring) {
-        snprintf(out, out_len, "%s", cid_j->valuestring);
-    }
-    cJSON_Delete(root);
 }
 
 /* Applies a switch/device command payload. Shared by the MQTT handlers and by
@@ -143,53 +126,17 @@ static hc_cmd_outcome_t apply_device_command(const char *data, int len) {
 }
 
 static void handle_switch_cmd(const char *data, int len) {
-    char command_id[HC_BOARD_LOG_COMMAND_LEN];
-    extract_command_id(data, len, command_id, sizeof(command_id));
-    /* "received" is a receiver-side fact: the broker delivered this command to
-     * this board. It is never derived from a publish on the Worker side. */
-    hc_board_log_record(
-        HC_BOARD_LOG_KIND_COMMAND,
-        HC_BOARD_LOG_STATUS_RECEIVED,
-        HC_BOARD_LOG_METHOD_MQTT,
-        NULL,
-        "switch",
-        command_id
-    );
     hc_cmd_outcome_t outcome = apply_switch_command(data, len);
-    hc_board_log_record(
-        HC_BOARD_LOG_KIND_COMMAND,
-        hc_cmd_outcome_status(outcome),
-        HC_BOARD_LOG_METHOD_MQTT,
-        NULL,
-        outcome == HC_CMD_APPLIED
-            ? "switch applied"
-            : (outcome == HC_CMD_REJECTED ? "switch rejected" : "switch failed"),
-        command_id
-    );
+    if (outcome != HC_CMD_APPLIED) {
+        ESP_LOGW(TAG, "Switch command not applied: %s", hc_cmd_outcome_status(outcome));
+    }
 }
 
 static void handle_device_cmd(const char *data, int len) {
-    char command_id[HC_BOARD_LOG_COMMAND_LEN];
-    extract_command_id(data, len, command_id, sizeof(command_id));
-    hc_board_log_record(
-        HC_BOARD_LOG_KIND_COMMAND,
-        HC_BOARD_LOG_STATUS_RECEIVED,
-        HC_BOARD_LOG_METHOD_MQTT,
-        NULL,
-        "device",
-        command_id
-    );
     hc_cmd_outcome_t outcome = apply_device_command(data, len);
-    hc_board_log_record(
-        HC_BOARD_LOG_KIND_COMMAND,
-        hc_cmd_outcome_status(outcome),
-        HC_BOARD_LOG_METHOD_MQTT,
-        NULL,
-        outcome == HC_CMD_APPLIED
-            ? "device applied"
-            : (outcome == HC_CMD_REJECTED ? "device rejected" : "device failed"),
-        command_id
-    );
+    if (outcome != HC_CMD_APPLIED) {
+        ESP_LOGW(TAG, "Device command not applied: %s", hc_cmd_outcome_status(outcome));
+    }
 }
 
 hc_cmd_outcome_t hc_command_apply_outcome(const char *kind, const char *json) {
@@ -210,18 +157,6 @@ static void handle_system_cmd(const char *data, int len) {
     if (cJSON_IsString(act_j) && act_j->valuestring) {
         const char *action = act_j->valuestring;
         ESP_LOGW(TAG, "Received remote system action: %s", action);
-        {
-            char command_id[HC_BOARD_LOG_COMMAND_LEN];
-            extract_command_id(data, len, command_id, sizeof(command_id));
-            hc_board_log_record(
-                HC_BOARD_LOG_KIND_COMMAND,
-                HC_BOARD_LOG_STATUS_RECEIVED,
-                HC_BOARD_LOG_METHOD_MQTT,
-                NULL,
-                action,
-                command_id
-            );
-        }
 
         if (strcmp(action, "restart") == 0) {
             cJSON_Delete(root);
@@ -424,14 +359,6 @@ static void handle_system_cmd(const char *data, int len) {
                                 node_j->valuestring,
                                 n,
                                 (unsigned)HC_ESPNOW_MAX_PAYLOAD
-                            );
-                            hc_board_log_record(
-                                HC_BOARD_LOG_KIND_COMMAND,
-                                HC_BOARD_LOG_STATUS_FAILED,
-                                HC_BOARD_LOG_METHOD_ESPNOW,
-                                node_j->valuestring,
-                                "relay frame too large",
-                                cid[0] ? cid : NULL
                             );
                         } else if (n > 0) {
                             esp_err_t relay =

@@ -121,7 +121,7 @@ export const ATTENDLY_PROJECT_TEMPLATE: Readonly<ProjectTemplateDefinition> = {
     supportsOta: true,
     notes: [
       "Uses dedicated HomecoreOS-Access application firmware (separate from standard Controller/Node smart-home firmware).",
-      "Shares HomecoreOS Wi-Fi Setup AP, BLE Security 1 provisioning, BOOT 3s recovery, per-board live Log, and dual-OTA rollback.",
+      "Shares HomecoreOS Wi-Fi Setup AP, BLE Security 1 provisioning, BOOT 3s recovery, and dual-OTA rollback.",
       "ESP8266 and ESP32-H2 boards are excluded from HomecoreOS-Access.",
     ],
   },

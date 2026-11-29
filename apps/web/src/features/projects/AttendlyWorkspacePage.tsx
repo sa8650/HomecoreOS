@@ -10,7 +10,6 @@ import {
   RiEditLine,
   RiFileListLine,
   RiHardDrive2Line,
-  RiHistoryLine,
   RiLoader4Line,
   RiPlayCircleLine,
   RiPrinterLine,
@@ -35,10 +34,6 @@ import {
 import { toast } from "sonner";
 import { apiFetch, invalidateApiCache } from "@/lib/api";
 import { useLiveSync } from "@/lib/realtime/RealtimeProvider";
-import {
-  BoardLogDialog,
-  type BoardLogDialogBoard,
-} from "@/components/boards/BoardLogDialog";
 import { StatusAlert } from "@/components/shared/AppUi";
 import { Badge } from "@/components/reui/badge";
 import { Button } from "@/components/ui/button";
@@ -232,7 +227,6 @@ export function AttendlyWorkspacePage({
   const [hwDisplayType, setHwDisplayType] = useState<AttendlyDisplayType>("none");
   const [hwPins, setHwPins] = useState<ProjectPinConfig>({});
   const [savingHwPins, setSavingHwPins] = useState(false);
-  const [logDialogOpen, setLogDialogOpen] = useState(false);
   const [replaceDialogOpen, setReplaceDialogOpen] = useState(false);
   const [otaBusy, setOtaBusy] = useState(false);
 
@@ -343,7 +337,7 @@ export function AttendlyWorkspacePage({
     async () => {
       await Promise.all([loadWorkspaceCore(), loadAttendanceRecords()]);
     },
-    { kinds: ["project", "board", "log"], minIntervalMs: 1_000 }
+    { kinds: ["project", "board"], minIntervalMs: 1_000 }
   );
 
   // Poll active RFID enrollment session while awaiting card tap
@@ -858,18 +852,6 @@ export function AttendlyWorkspacePage({
 
   const { project, template, board, boardSpec } = detail;
   const boardOnline = board?.status === "online";
-  const boardForLog: BoardLogDialogBoard | null = board
-    ? {
-        id: board.id,
-        name: board.name,
-        status: board.status,
-        mqttConnected: board.mqtt_connected,
-        wifiConnected: board.wifi_connected,
-        lastCommunicationAt: board.last_communication_at,
-        lastHeartbeatAt: board.last_heartbeat_at,
-      }
-    : null;
-
   return (
     <div className="space-y-6 pb-14" data-testid="attendly-workspace-page">
       {/* Workspace Header */}
@@ -2057,21 +2039,11 @@ export function AttendlyWorkspacePage({
                   Dedicated ESP32 Reader Hardware
                 </h2>
                 <p className="text-xs text-muted-foreground">
-                  Live telemetry, GPIO pin configuration, board logs, OTA firmware updates, and zero-data-loss board replacement.
+                  Live telemetry, GPIO pin configuration, OTA firmware updates, and zero-data-loss board replacement.
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {board && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setLogDialogOpen(true)}
-                  >
-                    <RiHistoryLine className="mr-1.5 size-4" />
-                    Live Board Log
-                  </Button>
-                )}
                 <Button
                   size="sm"
                   variant="outline"
@@ -2755,13 +2727,6 @@ export function AttendlyWorkspacePage({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      {/* Live Per-Board Log Dialog */}
-      <BoardLogDialog
-        board={boardForLog}
-        open={logDialogOpen}
-        onOpenChange={setLogDialogOpen}
-      />
 
       {/* Replace ESP32 Board Dialog */}
       <ReplaceBoardDialog
