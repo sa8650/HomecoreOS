@@ -66,6 +66,7 @@ export function useUsbFlashSession() {
       /** Board Library profiles to recommend from when the board does not match. */
       candidateBoards?: UsbFlashTargetBoardSpec[];
       boardInstanceId?: string;
+      projectId?: string;
       eraseAll?: boolean;
     }) => {
       setFlashing(true);
@@ -90,6 +91,7 @@ export function useUsbFlashSession() {
           targetBoard: params.targetBoard,
           candidateBoards: params.candidateBoards,
           boardInstanceId: params.boardInstanceId,
+          projectId: params.projectId,
           eraseAll: params.eraseAll,
           callbacks: {
             onStage: setFlashStage,

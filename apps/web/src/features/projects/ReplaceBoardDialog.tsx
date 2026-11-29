@@ -101,22 +101,22 @@ export function ReplaceBoardDialog({
     setBusy(true);
     try {
       const res = await apiFetch<{
-        replacementBoard: { id: string; board_model: string };
-        pinConfig: ProjectPinConfig;
-        boardSpec: BoardProfileSpec;
+        stagingBoard: { id: string; board_model: string };
+        proposedPinConfig: ProjectPinConfig;
+        stagingBoardSpec: BoardProfileSpec;
       }>(`/api/projects/${projectId}/replace-board/start`, {
         method: "POST",
         body: JSON.stringify({
-          boardProfileId: selectedBoardId,
+          newBoardProfileId: selectedBoardId,
           displayType,
         }),
       });
-      setStagedBoardInstanceId(res.replacementBoard.id);
-      setStagedBoardSpec(res.boardSpec);
-      setStagedPins(res.pinConfig);
+      setStagedBoardInstanceId(res.stagingBoard.id);
+      setStagedBoardSpec(res.stagingBoardSpec);
+      setStagedPins(res.proposedPinConfig);
       setStep(2);
       toast.success(
-        `Staged replacement board (${res.replacementBoard.board_model}). All employees, RFID cards, and attendance records remain intact.`
+        `Staged replacement board (${res.stagingBoard.board_model}). All employees, RFID cards, and attendance records remain intact.`
       );
     } catch (err) {
       toast.error(
@@ -131,14 +131,14 @@ export function ReplaceBoardDialog({
     if (!stagedBoardInstanceId) return;
     setBusy(true);
     try {
-      const res = await apiFetch<{ pairingCode: string }>(
+      const res = await apiFetch<{ code: string }>(
         `/api/projects/${projectId}/pairing-code`,
         {
           method: "POST",
-          body: JSON.stringify({ boardInstanceId: stagedBoardInstanceId }),
+          body: JSON.stringify({ target: "replacement" }),
         }
       );
-      setPairingCode(res.pairingCode);
+      setPairingCode(res.code);
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Could not generate pairing code."
@@ -285,6 +285,7 @@ export function ReplaceBoardDialog({
                 firmwareFamily="homecoreos-access"
                 initialBoardSlug={stagedBoardSpec.slug}
                 boardInstanceId={stagedBoardInstanceId ?? undefined}
+                projectId={projectId}
                 onContinueToSetup={() => setStep(3)}
                 onBack={() => setStep(1)}
               />

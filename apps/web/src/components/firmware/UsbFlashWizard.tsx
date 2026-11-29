@@ -121,6 +121,8 @@ export const UsbFlashWizard = forwardRef<
     firmwareFamily?: "homecoreos" | "homecoreos-access";
     /** Optional dedicated board instance ID to link USB flash history to. */
     boardInstanceId?: string;
+    /** Optional project to mark firmware-installed on success (Access flows). */
+    projectId?: string;
     /** Optional callback fired immediately after a successful verified USB flash. */
     onFlashCompleted?: (info: { version: string; chipDetected: string | null }) => void;
     /** Step 3 / navigation: carry on to provisioning after a successful flash. */
@@ -140,6 +142,7 @@ export const UsbFlashWizard = forwardRef<
     initialBoardSlug,
     firmwareFamily = "homecoreos",
     boardInstanceId,
+    projectId,
     onFlashCompleted,
     onContinueToSetup,
     onBack,
@@ -373,6 +376,7 @@ export const UsbFlashWizard = forwardRef<
         // Used to recommend the right board when the connected one differs.
         candidateBoards: boards,
         boardInstanceId,
+        projectId,
         eraseAll,
       });
       if (result.boardCheck?.forced) {

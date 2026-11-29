@@ -881,10 +881,32 @@ export function createFirmwareRoutes() {
       if (parsed.data.boardInstanceId) {
         const { data: ctrl } = await db
           .from("board_instances")
-          .select("id")
+          .select("id,board_purpose")
           .eq("id", parsed.data.boardInstanceId)
           .eq("account_id", auth.accountId)
           .maybeSingle();
+
+        // Cross-family USB flashes are rejected even when no projectId is
+        // supplied (e.g. flashing via the generic USB wizard): a project
+        // board must only ever receive HomecoreOS-Access, and vice versa.
+        if (ctrl && parsed.data.status === "succeeded") {
+          const purpose =
+            (ctrl as { board_purpose?: string | null }).board_purpose ??
+            "smart_home";
+          const expectedFamily =
+            purpose === "project" ? "homecoreos-access" : "homecoreos";
+          if (relFamily !== expectedFamily) {
+            return c.json(
+              {
+                error:
+                  expectedFamily === "homecoreos-access"
+                    ? "Project boards require dedicated HomecoreOS-Access firmware and cannot run standard smart-device firmware."
+                    : "Smart-home boards require standard HomecoreOS firmware and cannot run HomecoreOS-Access project firmware.",
+              },
+              400
+            );
+          }
+        }
 
         if (ctrl) {
           await db.from("firmware_update_history").insert({

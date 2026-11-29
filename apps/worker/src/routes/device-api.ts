@@ -2870,7 +2870,7 @@ export function createDeviceApiRoutes() {
       input: parsed.data,
     });
 
-    return c.json(result.body, result.status as 200 | 400 | 403 | 409);
+    return c.json(result.body, result.status as 200 | 400 | 403 | 409 | 503);
   });
 
   /**
