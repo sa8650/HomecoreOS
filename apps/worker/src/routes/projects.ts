@@ -2612,6 +2612,15 @@ export function createProjectRoutes(): Hono<AppEnv> {
       const projectId = c.req.param("projectId");
       const input = parsed.data;
 
+      const { data: projRow } = await db
+        .from("projects")
+        .select("id")
+        .eq("id", projectId)
+        .eq("account_id", auth.accountId)
+        .is("deleted_at", null)
+        .maybeSingle();
+      if (!projRow) return c.json({ error: "Project not found." }, 404);
+
       const { data: existingEmps } = await db
         .from("project_employees")
         .select("id,employee_code")
@@ -3146,6 +3155,27 @@ export function createProjectRoutes(): Hono<AppEnv> {
       const deps = c.get("deps") ?? {};
       const projectId = c.req.param("projectId");
       const input = parsed.data;
+
+      const { data: projRow } = await db
+        .from("projects")
+        .select("id")
+        .eq("id", projectId)
+        .eq("account_id", auth.accountId)
+        .is("deleted_at", null)
+        .maybeSingle();
+      if (!projRow) return c.json({ error: "Project not found." }, 404);
+
+      if (input.employeeId) {
+        const { data: empRow } = await db
+          .from("project_employees")
+          .select("id")
+          .eq("id", input.employeeId)
+          .eq("project_id", projectId)
+          .eq("account_id", auth.accountId)
+          .is("deleted_at", null)
+          .maybeSingle();
+        if (!empRow) return c.json({ error: "Employee not found." }, 404);
+      }
 
       const normalizedUid = normalizeRfidUid(input.cardUid);
       if (!normalizedUid) {

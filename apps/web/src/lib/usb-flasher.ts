@@ -448,6 +448,8 @@ export async function flashFreshControllerViaUsb(params: {
   /** Board Library profiles to recommend from when the board does not match. */
   candidateBoards?: UsbFlashTargetBoardSpec[];
   boardInstanceId?: string;
+  /** Project to mark firmware-installed on success (HomecoreOS-Access flows). */
+  projectId?: string;
   eraseAll?: boolean;
   baudRate?: number;
   callbacks: UsbFlashCallbacks;
@@ -463,6 +465,7 @@ export async function flashFreshControllerViaUsb(params: {
     targetBoard,
     candidateBoards = [],
     boardInstanceId,
+    projectId,
     eraseAll = false,
     baudRate = 460800,
     callbacks,
@@ -743,6 +746,7 @@ export async function flashFreshControllerViaUsb(params: {
       body: JSON.stringify({
         releaseId: release.id,
         boardInstanceId,
+        projectId,
         status: "succeeded",
         chipDetected,
         detectedFlashSizeMb: detectedFlashSizeMb ?? undefined,
@@ -769,6 +773,7 @@ export async function flashFreshControllerViaUsb(params: {
       body: JSON.stringify({
         releaseId: release.id,
         boardInstanceId,
+        projectId,
         status: "failed",
         chipDetected,
         detectedFlashSizeMb: detectedFlashSizeMb ?? undefined,

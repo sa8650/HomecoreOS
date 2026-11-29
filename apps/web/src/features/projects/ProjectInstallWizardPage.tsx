@@ -179,7 +179,7 @@ export function ProjectInstallWizardPage({
     setSaving(true);
     try {
       const res = await apiFetch<{ project: ProjectDetailResponse["project"] }>(
-        `/api/projects/${projectId}`,
+        `/api/projects/${projectId}/wizard`,
         {
           method: "PATCH",
           body: JSON.stringify({
@@ -204,8 +204,8 @@ export function ProjectInstallWizardPage({
     if (!canManage) return;
     setSaving(true);
     try {
-      await apiFetch(`/api/projects/${projectId}/select-board`, {
-        method: "POST",
+      await apiFetch(`/api/projects/${projectId}/wizard`, {
+        method: "PATCH",
         body: JSON.stringify({
           boardProfileId: boardEntry.boardProfileId,
           displayType,
@@ -260,12 +260,13 @@ export function ProjectInstallWizardPage({
   ) {
     setSaving(true);
     try {
-      await apiFetch(`/api/projects/${projectId}/firmware-status`, {
-        method: "POST",
+      await apiFetch(`/api/projects/${projectId}/wizard`, {
+        method: "PATCH",
         body: JSON.stringify({
-          status: "installed",
-          firmwareVersion: version,
-          method,
+          firmwareInstallStatus: "installed",
+          installedFirmwareVersion: version,
+          firmwareInstallMethod:
+            method === "web_serial" ? "usb_webserial" : "preinstalled",
         }),
       });
       invalidateApiCache("/api/projects");
@@ -284,14 +285,14 @@ export function ProjectInstallWizardPage({
     setGeneratingCode(true);
     try {
       const res = await apiFetch<{
-        pairingCode: string;
+        code: string;
         expiresAt: string;
       }>(`/api/projects/${projectId}/pairing-code`, {
         method: "POST",
       });
-      setPairingCode(res.pairingCode);
+      setPairingCode(res.code);
       setPairingExpiresAt(res.expiresAt);
-      return res.pairingCode;
+      return res.code;
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Could not generate pairing code."
@@ -376,13 +377,17 @@ export function ProjectInstallWizardPage({
     setTestingHardware(true);
     try {
       const res = await apiFetch<{
-        dispatched: boolean;
-        message: string;
-        boardOnline: boolean;
+        ok: boolean;
+        dispatchedOverMqtt: boolean;
+        hardwareTestStatus: string;
       }>(`/api/projects/${projectId}/hardware-test`, {
         method: "POST",
       });
-      toast.info(res.message);
+      toast.info(
+        res.dispatchedOverMqtt
+          ? "Hardware self-test dispatched to the ESP32 reader over MQTT."
+          : "Hardware self-test queued; the board will run it when it reconnects."
+      );
       await loadWizardData();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Hardware test failed.");
@@ -1017,6 +1022,7 @@ export function ProjectInstallWizardPage({
               firmwareFamily="homecoreos-access"
               initialBoardSlug={boardSpec?.slug}
               boardInstanceId={project.board_instance_id ?? undefined}
+              projectId={projectId}
               onFlashCompleted={(info) => {
                 void handleMarkFirmwareInstalled(info.version, "web_serial");
               }}

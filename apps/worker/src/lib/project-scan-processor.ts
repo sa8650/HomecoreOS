@@ -172,7 +172,14 @@ export async function processDeviceProjectScan(params: {
     };
   }
 
-  if (project.status === "archived" || project.status === "disabled") {
+  // The projects table only allows setup_in_progress / active / paused.
+  // Paused projects must reject scans (with a valid ledger event type);
+  // setup_in_progress still allows live enrollment capture during install.
+  if (
+    project.status === "paused" ||
+    project.status === "archived" ||
+    project.status === "disabled"
+  ) {
     const normalizedPausedUid = normalizeRfidUid(input.cardUid) ?? input.cardUid;
     return {
       status: 200,
@@ -182,7 +189,7 @@ export async function processDeviceProjectScan(params: {
         eventId: input.eventId,
         cardUid: normalizedPausedUid,
         accepted: false,
-        eventType: "rejected",
+        eventType: "rejected_policy",
         rejectionReason: "Project is paused or archived.",
         buzzerTone: "error_rejected",
         displayLine1: "Project Paused",

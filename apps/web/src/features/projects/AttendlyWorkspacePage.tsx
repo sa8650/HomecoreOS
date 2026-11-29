@@ -294,22 +294,21 @@ export function AttendlyWorkspacePage({
   const loadAttendanceRecords = useCallback(async () => {
     try {
       const params = new URLSearchParams();
-      if (dateFrom) params.set("dateFrom", dateFrom);
-      if (dateTo) params.set("dateTo", dateTo);
+      if (dateFrom) params.set("from", dateFrom);
+      if (dateTo) params.set("to", dateTo);
       if (filterStatus) params.set("status", filterStatus);
       if (filterEmployeeId) params.set("employeeId", filterEmployeeId);
       if (filterDepartment) params.set("department", filterDepartment);
 
-      const [recRes, scanRes] = await Promise.all([
-        apiFetch<{ records: AttendlyAttendanceRecordRow[] }>(
-          `/api/projects/${projectId}/attendly/records?${params.toString()}`
-        ),
-        apiFetch<{ scans: AttendlyScanEventRow[] }>(
-          `/api/projects/${projectId}/attendly/scans?limit=80`
-        ),
-      ]);
+      // The records endpoint returns daily rows together with the raw scan
+      // ledger (scanEvents) and the manual-adjustment audit trail. Reuse it
+      // instead of a separate scans endpoint.
+      const recRes = await apiFetch<{
+        records: AttendlyAttendanceRecordRow[];
+        scanEvents: AttendlyScanEventRow[];
+      }>(`/api/projects/${projectId}/attendly/records?${params.toString()}`);
       setRecords(recRes.records);
-      setRawScans(scanRes.scans);
+      setRawScans(recRes.scanEvents ?? []);
     } catch {
       // non-fatal during background refresh
     }
@@ -488,15 +487,17 @@ export function AttendlyWorkspacePage({
     }
     setSavingEmployee(true);
     try {
-      const payload = {
+      // The Worker schema requires strings (not null) for department/roleTitle;
+      // omit empty optionals so the server defaults apply.
+      const payload: Record<string, unknown> = {
         employeeCode: empCode.trim(),
         fullName: empName.trim(),
-        department: empDept.trim() || null,
-        roleTitle: empRole.trim() || null,
         email: empEmail.trim() || null,
         phone: empPhone.trim() || null,
         status: empStatus,
       };
+      if (empDept.trim()) payload.department = empDept.trim();
+      if (empRole.trim()) payload.roleTitle = empRole.trim();
       if (editingEmployee) {
         await apiFetch(
           `/api/projects/${projectId}/attendly/employees/${editingEmployee.id}`,
@@ -559,7 +560,6 @@ export function AttendlyWorkspacePage({
           method: "POST",
           body: JSON.stringify({
             employeeId: enrollEmployeeId,
-            durationSeconds: 90,
           }),
         }
       );
@@ -596,15 +596,17 @@ export function AttendlyWorkspacePage({
     }
     setSavingCard(true);
     try {
-      await apiFetch(`/api/projects/${projectId}/attendly/cards`, {
+      const payload: Record<string, unknown> = {
+        cardUid: manualCardUid.trim(),
+        employeeId: manualCardEmpId || null,
+        cardTech: manualCardTech,
+      };
+      if (manualCardLabel.trim()) {
+        payload.cardLabel = manualCardLabel.trim();
+      }
+      await apiFetch(`/api/projects/${projectId}/attendly/cards/manual`, {
         method: "POST",
-        body: JSON.stringify({
-          cardUid: manualCardUid.trim(),
-          cardLabel: manualCardLabel.trim() || null,
-          employeeId: manualCardEmpId || null,
-          cardTech: manualCardTech,
-          status: "active",
-        }),
+        body: JSON.stringify(payload),
       });
       invalidateApiCache("/api/projects");
       toast.success("Registered RFID card.");
@@ -696,18 +698,22 @@ export function AttendlyWorkspacePage({
   async function handleSavePolicy() {
     setSavingPolicy(true);
     try {
-      await apiFetch(`/api/projects/${projectId}/attendly/policy`, {
+      // Policy lives in the project's settings JSONB; reuse the existing
+      // project PATCH endpoint instead of a dedicated policy route.
+      await apiFetch(`/api/projects/${projectId}`, {
         method: "PATCH",
         body: JSON.stringify({
-          workStartTime,
-          workEndTime,
-          attendanceMode,
-          lateGraceMinutes,
-          earlyDepartureGraceMinutes,
-          minCheckoutIntervalMinutes,
-          scanDebounceSeconds,
-          workingDays,
-          holidays,
+          settings: {
+            workStartTime,
+            workEndTime,
+            attendanceMode,
+            lateGraceMinutes,
+            earlyDepartureGraceMinutes,
+            minCheckoutIntervalMinutes,
+            scanDebounceSeconds,
+            workingDays,
+            holidays,
+          },
         }),
       });
       invalidateApiCache("/api/projects");
@@ -723,13 +729,24 @@ export function AttendlyWorkspacePage({
   async function handleDownloadCsv() {
     try {
       const params = new URLSearchParams();
-      if (dateFrom) params.set("dateFrom", dateFrom);
-      if (dateTo) params.set("dateTo", dateTo);
+      if (dateFrom) params.set("from", dateFrom);
+      if (dateTo) params.set("to", dateTo);
       if (filterDepartment) params.set("department", filterDepartment);
+      params.set("format", "csv");
 
-      const csvText = await apiFetch<string>(
-        `/api/projects/${projectId}/attendly/export.csv?${params.toString()}`
+      // apiFetch only parses JSON; the CSV export is text/csv, so fetch it
+      // directly with credentials and surface Worker JSON errors.
+      const response = await fetch(
+        `/api/projects/${projectId}/attendly/reports/export?${params.toString()}`,
+        { credentials: "include" }
       );
+      if (!response.ok) {
+        const errBody = (await response.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        throw new Error(errBody?.error ?? `CSV export failed (${response.status})`);
+      }
+      const csvText = await response.text();
       const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -776,7 +793,7 @@ export function AttendlyWorkspacePage({
       await apiFetch("/api/firmware/ota/start", {
         method: "POST",
         body: JSON.stringify({
-          controllerId: detail.project.board_instance_id,
+          boardInstanceId: detail.project.board_instance_id,
           releaseId,
         }),
       });
@@ -2059,11 +2076,18 @@ export function AttendlyWorkspacePage({
                   size="sm"
                   variant="outline"
                   onClick={async () => {
-                    const res = await apiFetch<{ message: string }>(
-                      `/api/projects/${projectId}/hardware-test`,
-                      { method: "POST" }
+                    const res = await apiFetch<{
+                      ok: boolean;
+                      dispatchedOverMqtt: boolean;
+                      hardwareTestStatus: string;
+                    }>(`/api/projects/${projectId}/hardware-test`, {
+                      method: "POST",
+                    });
+                    toast.info(
+                      res.dispatchedOverMqtt
+                        ? "Hardware self-test dispatched to the ESP32 reader over MQTT."
+                        : "Hardware self-test queued; the board will run it when it reconnects."
                     );
-                    toast.info(res.message);
                   }}
                 >
                   <RiPlayCircleLine className="mr-1.5 size-4" />

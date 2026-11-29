@@ -553,11 +553,7 @@ describe("Projects Hub, 7-Step Hardware Wizard, Wiring Diagram & Attendly UI", (
       }
 
       if (url.includes("/attendly/records") && method === "GET") {
-        return jsonResponse({ records: [] });
-      }
-
-      if (url.includes("/attendly/scans") && method === "GET") {
-        return jsonResponse({ scans: [] });
+        return jsonResponse({ records: [], scanEvents: [], adjustments: [] });
       }
 
       if (url.endsWith("/attendly/enrollments") && method === "POST") {
