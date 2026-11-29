@@ -6,6 +6,12 @@ on:
     paths:
       - "firmware/**"
       - ".github/workflows/build-firmware.yml"
+  # Compile pull requests as well, so a firmware source error fails its own PR
+  # rather than breaking main after the merge.
+  pull_request:
+    paths:
+      - "firmware/**"
+      - ".github/workflows/build-firmware.yml"
   workflow_dispatch:
     inputs:
       version:

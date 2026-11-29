@@ -10,6 +10,7 @@
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -179,6 +180,12 @@ void app_main(void) {
         s_config.recovery_boot_req = false;
     }
 
+    /* Namespaces this boot's attendance event ids: hc_access_runtime_init()
+     * folds it into every generated event_id so an event replayed or retried
+     * after a reboot can never collide with one from an earlier session. It is
+     * unrelated to console output; the firmware keeps no log state. */
+    uint32_t session_id = esp_random();
+    if (session_id == 0) session_id = 1;
     ESP_ERROR_CHECK(hc_access_bridge_init(session_id));
 
     bool allow_portal = (s_prov_state.mode != HC_PROV_MODE_NORMAL);
