@@ -1,0 +1,147 @@
+menu "HomecoreOS-Access Board & Project Configuration"
+
+config HOMECORE_FW_VERSION
+    string "HomecoreOS-Access Firmware Version"
+    default "1.0.0"
+    help
+        Semantic firmware version embedded into HomecoreOS-Access pairing, heartbeats, and MQTT status.
+
+config HOMECORE_FIRMWARE_FAMILY
+    string "Firmware Family Identifier"
+    default "homecoreos-access"
+    help
+        Identifies this binary as dedicated HomecoreOS-Access project firmware rather than standard Controller/Node firmware.
+
+config HOMECORE_BOARD_SLUG
+    string "Target Board Library Profile Slug"
+    default "esp32-s3-devkitc-1-n16r8"
+    help
+        Board Library profile slug identifying exact hardware pinout, flash, and PSRAM layout.
+
+config HOMECORE_PARTITION_SCHEME
+    string "Partition Scheme Identifier"
+    default "dual_ota_16mb"
+    help
+        Partition table identifier matching the selected partitions CSV.
+
+config HOMECORE_BOOT_BUTTON_GPIO
+    int "BOOT / Recovery Button GPIO"
+    range 0 48
+    default 28 if IDF_TARGET_ESP32C5
+    default 9 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61
+    default 0
+    help
+        Active-low BOOT / Recovery GPIO pin on this development board.
+
+config HOMECORE_ROLE_DEFAULT
+    string "Default transport mode"
+    default "controller"
+
+config HOMECORE_ESPNOW_CHANNEL
+    int "Reserved channel compatibility field"
+    range 0 13
+    default 0
+
+config HOMECORE_FLASH_SIZE_MB
+    int "Target SPI Flash Size (MB)"
+    range 2 64
+    default 16 if IDF_TARGET_ESP32S3
+    default 8 if IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61
+    default 4
+
+config HOMECORE_PSRAM_SIZE_MB
+    int "Target PSRAM Size (MB)"
+    range 0 32
+    default 8 if IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32C5
+    default 2 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32C61
+    default 0
+
+config HOMECORE_LOG_LEVEL
+    int "Console log level (0=none 1=error 2=warn 3=info 4=debug 5=verbose)"
+    range 0 5
+    default 3
+
+config HOMECORE_I2C_DEFAULT_SDA_GPIO
+    int "Default I2C SDA GPIO (-1 if unavailable)"
+    range -1 48
+    default 1 if IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32S2
+    default 0 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61
+    default 21
+
+config HOMECORE_I2C_DEFAULT_SCL_GPIO
+    int "Default I2C SCL GPIO (-1 if unavailable)"
+    range -1 48
+    default 2 if IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32S2
+    default 1 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61
+    default 22
+
+# Overlay compatibility symbols (ignored by HomecoreOS-Access application layer;
+# retained so firmware/boards/*.sdkconfig overlays apply cleanly without warnings)
+config HOMECORE_DRIVER_DHT11
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_DHT22
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_DS18B20
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_BME280
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_SHT3X
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_AHT20
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_TMP117
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_BH1750
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_VEML7700
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_SGP30
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_INA219
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_INA226
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_PIR
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_LD2410
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_REED
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_WATER_LEAK
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_RAIN
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_ADC_VOLTAGE
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_MQ2
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_MQ135
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_SOIL_MOISTURE
+    bool "Overlay compat symbol"
+    default n
+config HOMECORE_DRIVER_WATER_LEVEL
+    bool "Overlay compat symbol"
+    default n
+
+endmenu

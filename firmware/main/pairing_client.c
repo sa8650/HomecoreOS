@@ -191,6 +191,7 @@ esp_err_t hc_pairing_claim_if_needed(homecore_config_t *cfg) {
         );
     }
     cJSON_AddStringToObject(req_json, "firmwareVersion", hc_get_runtime_fw_version());
+    cJSON_AddStringToObject(req_json, "firmwareFamily", HOMECORE_FIRMWARE_FAMILY);
     cJSON_AddStringToObject(req_json, "chipVariant", CONFIG_IDF_TARGET);
     cJSON_AddStringToObject(req_json, "boardSlug", HOMECORE_BOARD_SLUG);
     cJSON_AddStringToObject(req_json, "partitionScheme", HOMECORE_PARTITION_SCHEME);
@@ -325,6 +326,7 @@ esp_err_t hc_http_post_heartbeat(homecore_config_t *cfg) {
     cJSON_AddStringToObject(root, "s", cfg->wifi_ssid);
     cJSON_AddStringToObject(root, "ip", ip_str);
     cJSON_AddStringToObject(root, "v", hc_get_runtime_fw_version());
+    cJSON_AddStringToObject(root, "ff", HOMECORE_FIRMWARE_FAMILY);
     cJSON_AddStringToObject(root, "b", HOMECORE_BOARD_SLUG);
     cJSON_AddStringToObject(root, "ps", HOMECORE_PARTITION_SCHEME);
     cJSON_AddBoolToObject(root, "w", hc_wifi_is_connected());
@@ -401,4 +403,14 @@ esp_err_t hc_http_post_heartbeat(homecore_config_t *cfg) {
 esp_err_t hc_http_post_telemetry(const homecore_config_t *cfg, const char *json_payload) {
     if (!cfg || !cfg->paired || !json_payload) return ESP_ERR_INVALID_STATE;
     return perform_http_json(cfg, HTTP_METHOD_POST, "/api/device/telemetry", json_payload, true, NULL);
+}
+
+esp_err_t hc_http_post_authenticated_json(
+    const homecore_config_t *cfg,
+    const char *path,
+    const char *json_payload,
+    char **out_resp_buf
+) {
+    if (!cfg || !cfg->paired || !path || !json_payload) return ESP_ERR_INVALID_STATE;
+    return perform_http_json(cfg, HTTP_METHOD_POST, path, json_payload, true, out_resp_buf);
 }

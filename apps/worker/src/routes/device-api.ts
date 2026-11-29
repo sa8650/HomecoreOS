@@ -48,6 +48,12 @@ import {
   resetAttempts,
 } from "../lib/rate-limit";
 import { requireDeviceBearerAuth } from "../middleware/auth";
+import {
+  deviceHardwareTestAckSchema,
+  deviceProjectScanSchema,
+  processDeviceHardwareTestAck,
+  processDeviceProjectScan,
+} from "../lib/project-scan-processor";
 import type { AppEnv } from "../types/context";
 
 const pairSchema = z.object({
@@ -61,6 +67,7 @@ const pairSchema = z.object({
   physicalConfirmationMethod: z
     .enum(["button_press", "local_portal", "ble_recovery", "recovery_console"])
     .optional(),
+  firmwareFamily: z.string().trim().max(48).optional(),
   firmwareVersion: z.string().trim().max(64).optional(),
   chipVariant: z.string().trim().max(64).optional(),
   boardSlug: z.string().trim().max(120).optional(),
@@ -105,6 +112,8 @@ const heartbeatSchema = z
     ip: z.string().trim().max(64).optional(),
     firmwareVersion: z.string().trim().max(64).optional(),
     v: z.string().trim().max(64).optional(),
+    firmwareFamily: z.string().trim().max(48).optional(),
+    ff: z.string().trim().max(48).optional(),
     wifiConnected: z.boolean().optional(),
     w: z.boolean().optional(),
     mqttConnected: z.boolean().optional(),
@@ -2835,6 +2844,61 @@ export function createDeviceApiRoutes() {
     });
   });
 
+  /**
+   * POST /api/device/project/scan
+   * Device-authenticated RFID card scan or live enrollment capture from HomecoreOS-Access.
+   */
+  app.post("/project/scan", requireDeviceBearerAuth(), async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = deviceProjectScanSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid project scan payload.", details: parsed.error.flatten() },
+        400
+      );
+    }
+
+    const dev = c.get("deviceAuth")!;
+    const db = c.get("db");
+    const deps = c.get("deps") ?? {};
+    const result = await processDeviceProjectScan({
+      db,
+      env: c.env ?? {},
+      deps,
+      accountId: dev.accountId,
+      boardInstanceId: dev.boardInstanceId,
+      input: parsed.data,
+    });
+
+    return c.json(result.body, result.status as 200 | 400 | 403 | 409);
+  });
+
+  /**
+   * POST /api/device/project/hardware-test-ack
+   * Device-authenticated hardware self-test report from HomecoreOS-Access.
+   */
+  app.post("/project/hardware-test-ack", requireDeviceBearerAuth(), async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = deviceHardwareTestAckSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: "Invalid hardware test report." }, 400);
+    }
+
+    const dev = c.get("deviceAuth")!;
+    const db = c.get("db");
+    const deps = c.get("deps") ?? {};
+    const result = await processDeviceHardwareTestAck({
+      db,
+      env: c.env ?? {},
+      deps,
+      accountId: dev.accountId,
+      boardInstanceId: dev.boardInstanceId,
+      input: parsed.data,
+    });
+
+    return c.json(result.body, result.status as 200 | 400 | 404);
+  });
+
   return app;
 }
 
@@ -2930,7 +2994,7 @@ async function handlePairOrRecover(
   const { data: ctrlData } = await db
     .from("board_instances")
     .select(
-      "id,name,connection_history,pairing_status,board_instance_identity_secret_hash,board_role,board_profile_id,custom_board_profile_id"
+      "id,name,connection_history,pairing_status,board_instance_identity_secret_hash,board_role,board_purpose,board_profile_id,custom_board_profile_id"
     )
     .eq("id", boardInstanceId)
     .eq("account_id", accountId)
@@ -2940,6 +3004,28 @@ async function handlePairOrRecover(
 
   if (!ctrlData) {
     return c.json({ error: "Target controller no longer exists." }, 404);
+  }
+
+  const targetPurpose =
+    (ctrlData as { board_purpose?: string | null }).board_purpose ?? "smart_home";
+  const reportedFamily = input.firmwareFamily?.trim().toLowerCase() ?? null;
+  if (targetPurpose === "project" && reportedFamily && reportedFamily !== "homecoreos-access") {
+    return c.json(
+      {
+        error:
+          "This project board requires dedicated HomecoreOS-Access firmware; standard smart-device firmware cannot be paired to Attendly.",
+      },
+      400
+    );
+  }
+  if (targetPurpose !== "project" && reportedFamily === "homecoreos-access") {
+    return c.json(
+      {
+        error:
+          "HomecoreOS-Access project firmware cannot be paired to a standard smart-home board.",
+      },
+      400
+    );
   }
 
 
@@ -3107,6 +3193,7 @@ async function handlePairOrRecover(
           .board_instance_identity_secret_hash ??
         null,
       firmware_version: input.firmwareVersion ?? null,
+      ...(reportedFamily ? { reported_firmware_family: reportedFamily } : {}),
       installed_firmware_release_id: pairMatchedReleaseId,
       reported_board_slug: input.boardSlug ?? null,
       detected_flash_size_mb: input.flashSizeMb ?? null,
@@ -3217,9 +3304,7 @@ async function handlePairOrRecover(
     });
   }
 
-  // The console learns about the new board immediately (pairing modal, My Boards,
-  // and the 2D floor plan) instead of waiting for its next poll.
-  await publishRealtimeEvents(c.env ?? {}, deps, accountId, [
+  const realtimeBatch: RealtimeEvent[] = [
     makeRealtimeEvent(
       "board",
       "updated",
@@ -3233,7 +3318,46 @@ async function handlePairOrRecover(
       },
       "confirmed"
     ),
-  ]);
+  ];
+
+  if (targetPurpose === "project") {
+    const { data: linkedProj } = await db
+      .from("projects")
+      .select("id")
+      .eq("account_id", accountId)
+      .or(`board_instance_id.eq.${boardInstanceId},pending_replacement_board_id.eq.${boardInstanceId}`)
+      .is("deleted_at", null)
+      .limit(1)
+      .maybeSingle();
+    if (linkedProj) {
+      const projId = (linkedProj as { id: string }).id;
+      await db
+        .from("projects")
+        .update({
+          ...(input.firmwareVersion ? { installed_firmware_version: input.firmwareVersion } : {}),
+          firmware_install_status: "installed",
+          last_activity_at: now,
+        })
+        .eq("id", projId);
+      realtimeBatch.push(
+        makeRealtimeEvent(
+          "project",
+          "updated",
+          projId,
+          {
+            boardInstanceId,
+            pairingStatus: "paired",
+            firmwareVersion: input.firmwareVersion ?? null,
+          },
+          "confirmed"
+        )
+      );
+    }
+  }
+
+  // The console learns about the new board immediately (pairing modal, My Boards,
+  // Projects wizard, and the 2D floor plan) instead of waiting for its next poll.
+  await publishRealtimeEvents(c.env ?? {}, deps, accountId, realtimeBatch);
 
   return c.json({
     board_instance_id: boardInstanceId,

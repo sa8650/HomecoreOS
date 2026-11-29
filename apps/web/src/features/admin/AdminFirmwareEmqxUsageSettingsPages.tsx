@@ -193,6 +193,7 @@ export function AdminFirmwarePage({
   const [name, setName] = useState("HomecoreOS Firmware");
   const [version, setVersion] = useState("");
   const [channel, setChannel] = useState("stable");
+  const [firmwareFamily, setFirmwareFamily] = useState<"homecoreos" | "homecoreos-access">("homecoreos");
   const [releaseNotes, setReleaseNotes] = useState("");
   const [hardwareVerified, setHardwareVerified] = useState(false);
   const [singleBoardIds, setSingleBoardIds] = useState<string[]>([]);
@@ -423,6 +424,10 @@ export function AdminFirmwarePage({
 
       fd.append("hardwareVerified", String(hardwareVerified));
       fd.append("publish", String(publishNow));
+      fd.append("firmwareFamily", firmwareFamily);
+      if (firmwareFamily === "homecoreos-access") {
+        fd.append("projectTemplateSlug", "attendly");
+      }
 
       await apiUploadWithProgress("/api/admin/firmware/release", fd, setUploadProgress);
       const publishedFlag = publishNow;
@@ -976,6 +981,27 @@ export function AdminFirmwarePage({
               <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                 Release Information
               </h3>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <FormField id="fw-family" label="Firmware Family">
+                  <select
+                    id="fw-family"
+                    value={firmwareFamily}
+                    onChange={(e) => {
+                      const next = e.target.value as "homecoreos" | "homecoreos-access";
+                      setFirmwareFamily(next);
+                      if (next === "homecoreos-access" && name === "HomecoreOS Firmware") {
+                        setName("HomecoreOS-Access Firmware");
+                      } else if (next === "homecoreos" && name === "HomecoreOS-Access Firmware") {
+                        setName("HomecoreOS Firmware");
+                      }
+                    }}
+                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-xs text-foreground"
+                  >
+                    <option value="homecoreos">HomecoreOS (Smart Home)</option>
+                    <option value="homecoreos-access">HomecoreOS-Access (Attendly Project)</option>
+                  </select>
+                </FormField>
+              </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <FormField id="fw-name" label="Release Name">
                   <Input

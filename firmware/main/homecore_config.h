@@ -46,6 +46,14 @@ static inline void hc_format_mac(const uint8_t mac[6], char *out, size_t out_len
 #define HOMECORE_FW_VERSION "1.2.0"
 #endif
 
+#ifndef HOMECORE_FIRMWARE_FAMILY
+#ifdef CONFIG_HOMECORE_FIRMWARE_FAMILY
+#define HOMECORE_FIRMWARE_FAMILY CONFIG_HOMECORE_FIRMWARE_FAMILY
+#else
+#define HOMECORE_FIRMWARE_FAMILY "homecoreos"
+#endif
+#endif
+
 #ifdef CONFIG_HOMECORE_BOARD_SLUG
 #define HOMECORE_BOARD_SLUG CONFIG_HOMECORE_BOARD_SLUG
 #else
@@ -261,6 +269,12 @@ esp_err_t hc_pairing_claim_if_needed(homecore_config_t *cfg);
 esp_err_t hc_http_fetch_config(homecore_config_t *cfg);
 esp_err_t hc_http_post_heartbeat(homecore_config_t *cfg);
 esp_err_t hc_http_post_telemetry(const homecore_config_t *cfg, const char *json_payload);
+esp_err_t hc_http_post_authenticated_json(
+    const homecore_config_t *cfg,
+    const char *path,
+    const char *json_payload,
+    char **out_resp_buf
+);
 
 // GPIO / IO / Sensor & Offline Local Automation Manager
 esp_err_t hc_io_init(const char *initial_json);

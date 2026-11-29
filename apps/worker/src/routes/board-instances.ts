@@ -196,14 +196,24 @@ export function createBoardInstanceRoutes() {
         : Promise.resolve(null),
     ]);
 
+    const purposeFilter = (c.req.query("purpose") ?? "smart_home").trim().toLowerCase();
+
+    let boardsQuery = db
+      .from("board_instances")
+      .select("*")
+      .eq("account_id", auth.accountId)
+      .is("deleted_at", null)
+      .is("permanently_deleted_at", null);
+
+    if (purposeFilter !== "all") {
+      boardsQuery = boardsQuery.eq(
+        "board_purpose",
+        purposeFilter === "project" ? "project" : "smart_home"
+      );
+    }
+
     const [ctrlRes, credsRes] = await Promise.all([
-      db
-        .from("board_instances")
-        .select("*")
-        .eq("account_id", auth.accountId)
-        .is("deleted_at", null)
-        .is("permanently_deleted_at", null)
-        .order("created_at", { ascending: false }),
+      boardsQuery.order("created_at", { ascending: false }),
       db
         .from("mqtt_credentials_metadata")
         .select(

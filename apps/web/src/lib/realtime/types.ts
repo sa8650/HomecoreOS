@@ -14,7 +14,8 @@ export type RealtimeEntity =
   | "automation"
   | "notification"
   | "home"
-  | "log";
+  | "log"
+  | "project";
 
 export type RealtimeEventAction =
   | "created"
@@ -72,6 +73,7 @@ export interface RealtimeSnapshot {
     sensors: RealtimeSnapshotEntity[];
     automations: RealtimeSnapshotEntity[];
     homes: RealtimeSnapshotEntity[];
+    projects?: RealtimeSnapshotEntity[];
   };
 }
 
@@ -133,6 +135,7 @@ export const REALTIME_CACHE_PREFIXES: Record<RealtimeEntity, string[]> = {
   automation: ["/api/automations", "/api/activity"],
   notification: ["/api/notifications"],
   log: ["/api/board-logs"],
+  project: ["/api/projects", "/api/activity"],
   home: [
     "/api/homes",
     "/api/switches",
@@ -150,4 +153,5 @@ export const SNAPSHOT_ENTITY_KINDS = {
   sensors: "sensor",
   automations: "automation",
   homes: "home",
+  projects: "project",
 } as const satisfies Record<keyof RealtimeSnapshot["entities"], RealtimeEntity>;

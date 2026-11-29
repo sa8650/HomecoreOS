@@ -1,0 +1,128 @@
+name: Build HomecoreOS-Access Project Firmware
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "firmware/access/**"
+      - "firmware/main/**"
+      - "firmware/boards/**"
+      - "firmware/partitions/**"
+      - ".github/workflows/build-access-firmware.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "HomecoreOS-Access semantic version (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+      channel:
+        description: "Release channel"
+        required: true
+        type: choice
+        options:
+          - stable
+          - beta
+          - development
+        default: "stable"
+      board_slug:
+        description: "Target compatible ESP32 board slug or 'all'"
+        required: true
+        default: "all"
+
+jobs:
+  verify-access-host-tests:
+    name: HomecoreOS-Access Host C Tests & Board Matrix Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run HomecoreOS-Access host C unit tests & verifiers
+        shell: bash
+        run: |
+          set -eu
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main firmware/access/main/access_logic.c firmware/test/test_access_logic.c -o /tmp/test_access_logic
+          /tmp/test_access_logic
+          python3 firmware/scripts/verify_access_firmware.py
+          python3 -m unittest -v firmware/scripts/test_verify_access_firmware.py
+
+  prepare-matrix:
+    name: Resolve HomecoreOS-Access Compatible ESP32 Matrix
+    needs: verify-access-host-tests
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      version: ${{ steps.set-matrix.outputs.version }}
+      channel: ${{ steps.set-matrix.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate compatible board matrix from canonical registry
+        id: set-matrix
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BOARD_SLUG: ${{ github.event.inputs.board_slug || '' }}
+          INPUT_VERSION: ${{ github.event.inputs.version || '' }}
+          INPUT_CHANNEL: ${{ github.event.inputs.channel || '' }}
+        run: |
+          python3 firmware/scripts/verify_access_firmware.py --emit-github-matrix
+
+  build-access-board-matrix:
+    name: Build HomecoreOS-Access ${{ matrix.board_slug }} (${{ matrix.chip_family }})
+    needs: prepare-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build ESP-IDF HomecoreOS-Access (${{ matrix.board_slug }})
+        uses: espressif/esp-idf-ci-action@v1
+        env:
+          HOMECORE_FW_VERSION: ${{ needs.prepare-matrix.outputs.version }}
+        with:
+          esp_idf_version: ${{ matrix.idf_version }}
+          target: ${{ matrix.chip_family }}
+          path: firmware/access
+          command: |
+            set -eu
+            set -o pipefail
+            HOMECORE_FW_VERSION="${{ needs.prepare-matrix.outputs.version }}"
+            export HOMECORE_FW_VERSION
+            rm -rf sdkconfig sdkconfig.version build
+            python3 ../scripts/verify_firmware_image.py --write-sdkconfig-version "${HOMECORE_FW_VERSION}" --out sdkconfig.version
+            SDKCFG="sdkconfig.defaults;../boards/${{ matrix.board_slug }}.sdkconfig;sdkconfig.version"
+            BUILD_LOG="build.log"
+            : > "${BUILD_LOG}"
+            { idf.py -DSDKCONFIG_DEFAULTS="${SDKCFG}" -DPROJECT_VER="${HOMECORE_FW_VERSION}" set-target "${{ matrix.chip_family }}" && idf.py -DSDKCONFIG_DEFAULTS="${SDKCFG}" -DPROJECT_VER="${HOMECORE_FW_VERSION}" build; } 2>&1 | tee -a "${BUILD_LOG}"
+            cd build
+            esptool.py --chip "${{ matrix.chip_family }}" merge_bin -o homecoreos-access-usb-factory.bin "@flash_args"
+
+      - name: Package HomecoreOS-Access release artifacts
+        shell: bash
+        run: |
+          set -eu
+          VERSION="${{ needs.prepare-matrix.outputs.version }}"
+          CHANNEL="${{ needs.prepare-matrix.outputs.channel }}"
+          BOARD_SLUG="${{ matrix.board_slug }}"
+          DIST_DIR="${{ github.workspace }}/access-firmware-dist/${BOARD_SLUG}"
+          mkdir -p "${DIST_DIR}"
+
+          USB_BIN="HomecoreOS-Access-${BOARD_SLUG}-v${VERSION}.bin"
+          OTA_BIN="HomecoreOS-Access-${BOARD_SLUG}-v${VERSION}-ota.bin"
+          cp firmware/access/build/homecoreos-access-usb-factory.bin "${DIST_DIR}/${USB_BIN}"
+          cp firmware/access/build/homecoreos-access.bin "${DIST_DIR}/${OTA_BIN}"
+
+          python3 firmware/scripts/verify_access_firmware.py \
+            --write-manifest "${DIST_DIR}/HomecoreOS-Access-${BOARD_SLUG}-manifest.json" \
+            --board "${BOARD_SLUG}" \
+            --version "${VERSION}" \
+            --channel "${CHANNEL}" \
+            --usb-bin "${DIST_DIR}/${USB_BIN}" \
+            --ota-bin "${DIST_DIR}/${OTA_BIN}"
+
+      - name: Upload HomecoreOS-Access artifact (${{ matrix.board_slug }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: homecoreos-access-${{ matrix.board_slug }}-v${{ needs.prepare-matrix.outputs.version }}
+          path: access-firmware-dist/${{ matrix.board_slug }}/
+          if-no-files-found: error

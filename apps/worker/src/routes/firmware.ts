@@ -39,6 +39,7 @@ const usbBoardCheckSchema = z.object({
 const usbFlashLogSchema = z.object({
   releaseId: z.string().uuid(),
   boardInstanceId: z.string().uuid().optional(),
+  projectId: z.string().uuid().optional(),
   status: z.enum(["succeeded", "failed"]),
   chipDetected: z.string().max(120).optional(),
   detectedFlashSizeMb: z.number().int().min(1).max(64).optional(),
@@ -51,6 +52,7 @@ interface ControllerCompatRow {
   id: string;
   name: string;
   status: string;
+  board_purpose?: string | null;
   board_profile_id: string | null;
   custom_board_profile_id: string | null;
   board_model: string;
@@ -64,6 +66,8 @@ interface ReleaseRow {
   version: string;
   channel: string;
   chip_family: string;
+  firmware_family?: string | null;
+  project_template_slug?: string | null;
   target_board_slug?: string | null;
   partition_scheme?: string | null;
   psram_mode?: string | null;
@@ -91,6 +95,13 @@ export function createFirmwareRoutes() {
     const boardSlug = (c.req.query("boardSlug") ?? "").trim();
     const version = (c.req.query("version") ?? "").trim().toLowerCase();
     const search = (c.req.query("search") ?? "").trim().toLowerCase();
+    const firmwareFamilyParam = (c.req.query("firmwareFamily") ?? "").trim().toLowerCase();
+    const requestedFamily =
+      firmwareFamilyParam === "all"
+        ? "all"
+        : firmwareFamilyParam === "homecoreos-access"
+          ? "homecoreos-access"
+          : "homecoreos";
 
     const { data: releases } = await db
       .from("firmware_releases")
@@ -100,6 +111,8 @@ export function createFirmwareRoutes() {
       .order("published_at", { ascending: false });
 
     const relList = ((releases ?? []) as ReleaseRow[]).filter((r) => {
+      const rowFamily = (r.firmware_family ?? "homecoreos").toLowerCase();
+      if (requestedFamily !== "all" && rowFamily !== requestedFamily) return false;
       if (chip && r.chip_family.toLowerCase() !== chip) return false;
       if (channel && r.channel.toLowerCase() !== channel) return false;
       if (version && r.version.toLowerCase() !== version) return false;
@@ -536,6 +549,21 @@ export function createFirmwareRoutes() {
         return c.json({ error: "Selected release does not include an OTA image." }, 400);
       }
 
+      const expectedFamily =
+        ctrlRow.board_purpose === "project" ? "homecoreos-access" : "homecoreos";
+      const releaseFamily = (release.firmware_family ?? "homecoreos").toLowerCase();
+      if (releaseFamily !== expectedFamily) {
+        return c.json(
+          {
+            error:
+              expectedFamily === "homecoreos-access"
+                ? "Project boards require dedicated HomecoreOS-Access firmware and cannot run standard smart-device firmware."
+                : "Smart-home boards require standard HomecoreOS firmware and cannot run HomecoreOS-Access project firmware.",
+          },
+          400
+        );
+      }
+
       // Resolve full board profile & validate release compatibility strictly
       const compatBoard = await resolveControllerCompatBoard(db, ctrlRow);
       const { data: relFiles } = await db
@@ -818,12 +846,37 @@ export function createFirmwareRoutes() {
 
       const { data: rel } = await db
         .from("firmware_releases")
-        .select("version")
+        .select("version,firmware_family")
         .eq("id", parsed.data.releaseId)
         .maybeSingle();
 
       const targetVersion =
         (rel as { version?: string } | null)?.version ?? "usb-factory";
+      const relFamily =
+        ((rel as { firmware_family?: string | null } | null)?.firmware_family ?? "homecoreos").toLowerCase();
+
+      if (parsed.data.projectId && parsed.data.status === "succeeded") {
+        if (relFamily !== "homecoreos-access") {
+          return c.json(
+            {
+              error:
+                "Project installation requires dedicated HomecoreOS-Access firmware; standard smart-device firmware is rejected.",
+            },
+            400
+          );
+        }
+        await db
+          .from("projects")
+          .update({
+            installed_firmware_version: targetVersion,
+            firmware_install_status: "installed",
+            firmware_install_method: "usb_webserial",
+            last_activity_at: new Date().toISOString(),
+          })
+          .eq("id", parsed.data.projectId)
+          .eq("account_id", auth.accountId)
+          .is("deleted_at", null);
+      }
 
       if (parsed.data.boardInstanceId) {
         const { data: ctrl } = await db

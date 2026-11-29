@@ -656,6 +656,8 @@ export interface FirmwareReleaseItem {
   name: string;
   version: string;
   channel: FirmwareChannel;
+  firmware_family?: "homecoreos" | "homecoreos-access";
+  project_template_slug?: string | null;
   chip_family: ChipFamily;
   target_board_slug?: string | null;
   partition_scheme?: PartitionScheme | string | null;

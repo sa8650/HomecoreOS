@@ -117,6 +117,12 @@ export const UsbFlashWizard = forwardRef<
      * existing controller (its Board Library profile slug).
      */
     initialBoardSlug?: string;
+    /** Dedicated firmware family filter (`homecoreos` default, `homecoreos-access` for Projects). */
+    firmwareFamily?: "homecoreos" | "homecoreos-access";
+    /** Optional dedicated board instance ID to link USB flash history to. */
+    boardInstanceId?: string;
+    /** Optional callback fired immediately after a successful verified USB flash. */
+    onFlashCompleted?: (info: { version: string; chipDetected: string | null }) => void;
     /** Step 3 / navigation: carry on to provisioning after a successful flash. */
     onContinueToSetup: () => void;
     /** Back to the action picker (only reachable while nothing is streaming). */
@@ -128,7 +134,17 @@ export const UsbFlashWizard = forwardRef<
     onStateChange?: (state: UsbFlashWizardState) => void;
   }
 >(function UsbFlashWizard(
-  { canManage, initialReleaseId, initialBoardSlug, onContinueToSetup, onBack, onStateChange },
+  {
+    canManage,
+    initialReleaseId,
+    initialBoardSlug,
+    firmwareFamily = "homecoreos",
+    boardInstanceId,
+    onFlashCompleted,
+    onContinueToSetup,
+    onBack,
+    onStateChange,
+  },
   ref
 ) {
   const [data, setData] = useState<LoadedData>({ releases: [], boards: [] });
@@ -165,8 +181,12 @@ export const UsbFlashWizard = forwardRef<
 
   const loadReleases = useCallback(async (force = false) => {
     try {
+      const releasesUrl =
+        firmwareFamily === "homecoreos-access"
+          ? "/api/firmware/releases?firmwareFamily=homecoreos-access"
+          : "/api/firmware/releases";
       const [relRes, catRes, custRes] = await Promise.all([
-        cachedGet<{ releases: FirmwareReleaseItem[] }>("/api/firmware/releases", {
+        cachedGet<{ releases: FirmwareReleaseItem[] }>(releasesUrl, {
           ttlMs: 60_000,
           force,
         }),
@@ -189,7 +209,7 @@ export const UsbFlashWizard = forwardRef<
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [firmwareFamily]);
 
   useEffect(() => {
     void loadReleases();
@@ -352,6 +372,7 @@ export const UsbFlashWizard = forwardRef<
         targetBoard: usbTargetBoard,
         // Used to recommend the right board when the connected one differs.
         candidateBoards: boards,
+        boardInstanceId,
         eraseAll,
       });
       if (result.boardCheck?.forced) {
@@ -361,8 +382,12 @@ export const UsbFlashWizard = forwardRef<
       } else {
         toast.success(`Firmware installed cleanly on ${result.chipDetected}.`);
       }
+      onFlashCompleted?.({
+        version: selectedUsbRelease.version,
+        chipDetected: result.chipDetected ?? null,
+      });
       setUsbStep(3);
-      invalidateApiCache("/api/firmware", "/api/board-instances");
+      invalidateApiCache("/api/firmware", "/api/board-instances", "/api/projects");
       await loadReleases(true);
     } catch (err) {
       if (err instanceof UsbBoardMismatchError && err.cancelledByUser) {
