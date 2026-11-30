@@ -809,7 +809,7 @@ def cmd_verify_package(args: argparse.Namespace) -> None:
 def cmd_verify_kconfig(kconfig_path: str) -> None:
     """Structural check of the project's Kconfig fragment.
 
-    ESP-IDF parses this file inside every one of the 21 board builds, and a
+    ESP-IDF parses this file inside every one of the 20 board builds, and a
     single unbalanced `menu`/`endmenu` (or an `endmenu` moved inside a nested
     menu) aborts the build before a byte is compiled. Catching it here turns a
     21-job matrix failure into a few-second gate.

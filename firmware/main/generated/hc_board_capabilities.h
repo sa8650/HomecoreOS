@@ -59,7 +59,6 @@ static const hc_board_capability_t HC_BOARD_CAPABILITIES[] = {
     { "seeed-xiao-esp32c5", "esp32c5", "esp-idf v5.5.2", "esp_idf", true, true, true, true, true, true, true, true, 250, 12, 4, 8, 0, 4096, 16, 30, 2000, 10000, 45000, 15000, 6144, 8, 8, 512, true, false },
     { "esp32-c61-devkitc-1", "esp32c61", "esp-idf v5.5.2", "esp_idf", true, true, true, true, true, true, true, true, 250, 10, 4, 6, 0, 4096, 16, 30, 2000, 10000, 45000, 15000, 6144, 8, 2, 512, true, false },
     { "esp8684-devkitm-1", "esp32c2", "esp-idf v5.4", "esp_idf", true, true, true, true, true, true, true, true, 250, 6, 1, 2, 0, 2048, 8, 60, 2000, 10000, 45000, 15000, 4096, 4, 0, 400, true, false },
-    { "esp32-h2-devkitm-1", "esp32h2", "esp-idf v5.4", "esp_idf", false, false, false, true, false, true, false, false, 0, 0, 0, 0, 0, 2048, 8, 60, 2000, 10000, 45000, 15000, 4096, 4, 0, 512, false, false },
     { "nodemcu-esp8266", "esp8266", "ESP8266 RTOS SDK via PlatformIO espressif8266 v4.x", "arduino_esp8266", true, true, false, false, true, true, false, true, 0, 0, 0, 0, 0, 2048, 8, 60, 2000, 10000, 45000, 15000, 4096, 4, 0, 160, true, false },
 };
 

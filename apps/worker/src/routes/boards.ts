@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { gpioPinSchema } from "../lib/board-schemas";
 import {
-  SUPPORTED_CHIP_FAMILIES,
+  SELECTABLE_CHIP_FAMILIES,
   evaluateReleaseCompatibilityForBoard,
   resolveBoardFirmwareCompatibility,
   validateBoardProfileSpec,
@@ -22,7 +22,7 @@ const customBoardSchema = z.object({
   manufacturer: z.string().trim().min(1).max(80),
   model: z.string().trim().min(1).max(120),
   revision: z.string().trim().min(1).max(32).default("v1.0"),
-  chipFamily: z.enum(SUPPORTED_CHIP_FAMILIES),
+  chipFamily: z.enum(SELECTABLE_CHIP_FAMILIES),
   chipVariant: z.string().trim().min(1).max(80),
   flashSizeMb: z.number().int().min(2).max(64),
   psramSizeMb: z.number().int().min(0).max(32),

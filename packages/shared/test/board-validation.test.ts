@@ -180,7 +180,6 @@ describe("ESP32-S3 N16R8 GPIO & Board Profile Validation", () => {
   it("resolves official hardware specifications for catalog and custom boards", () => {
     const s3 = VERIFIED_BOARD_CATALOG.find((b) => b.slug === "esp32-s3-devkitc-1-n16r8")!;
     const xiao = VERIFIED_BOARD_CATALOG.find((b) => b.slug === "seeed-xiao-esp32s3")!;
-    const h2 = VERIFIED_BOARD_CATALOG.find((b) => b.slug === "esp32-h2-devkitm-1")!;
 
     expect(resolveBoardHardwareSpecs(s3)).toMatchObject({
       processor: "Dual-Core Xtensa LX7 (240 MHz)",
@@ -200,10 +199,20 @@ describe("ESP32-S3 N16R8 GPIO & Board Profile Validation", () => {
       hasUartBridge: false,
     });
 
-    expect(resolveBoardHardwareSpecs(h2)).toMatchObject({
+    /* The deprecated ESP32-H2 is not in the seed catalogue any more, but its
+     * chip family is still recognised, so a legacy record keeps its hardware
+     * facts instead of rendering blanks. */
+    expect(VERIFIED_BOARD_CATALOG.some((b) => b.slug === "esp32-h2-devkitm-1")).toBe(false);
+    expect(
+      resolveBoardHardwareSpecs({
+        chip_family: "esp32h2",
+        chip_variant: "ESP32-H2-MINI-1-N4",
+        flash_size_mb: 4,
+        psram_size_mb: 0,
+      } as Parameters<typeof resolveBoardHardwareSpecs>[0])
+    ).toMatchObject({
       wireless: "BLE 5.3, Zigbee / Thread (No Wi-Fi)",
       memory: "4MB Flash",
-      modulePackage: "mini",
     });
   });
 });

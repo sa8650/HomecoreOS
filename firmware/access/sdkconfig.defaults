@@ -22,6 +22,11 @@ CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 CONFIG_BT_NIMBLE_MAX_BONDS=1
+# The NimBLE host task runs the encrypted recovery command handler, which keeps
+# a 512-byte command line plus a HC_RECOVERY_RESPONSE_MAX (1280) answer buffer on
+# its stack. The 4096-byte default leaves too little headroom for the JSON and
+# mbedTLS frames around it.
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=256
 CONFIG_BT_NIMBLE_LOG_LEVEL_ERROR=y
 

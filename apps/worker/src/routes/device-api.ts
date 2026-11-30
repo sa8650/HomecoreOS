@@ -52,6 +52,35 @@ import {
 } from "../lib/project-scan-processor";
 import type { AppEnv } from "../types/context";
 
+/**
+ * Tokens an already-flashed image may still send for the same physical act.
+ *
+ * The firmware normalises these before posting (`hc_pairing_normalize_recovery_method`),
+ * but a board that was flashed before that fix still sends the raw stored token —
+ * and `boot_button` is what the Access image used to persist. The whole request
+ * failed validation, so pairing never completed on those boards. Accepting the
+ * old tokens here maps them to the one canonical value, which is also what the
+ * audit trail records.
+ */
+const PHYSICAL_CONFIRMATION_METHOD_ALIASES: Record<string, string> = {
+  boot_button: "button_press",
+  boot_btn: "button_press",
+  boot: "button_press",
+  button: "button_press",
+  recovery_button: "button_press",
+  portal: "local_portal",
+  softap: "local_portal",
+  wifi_portal: "local_portal",
+  ble: "ble_recovery",
+  console: "recovery_console",
+  usb: "recovery_console",
+};
+
+const physicalConfirmationMethodSchema = z.preprocess((value) => {
+  if (typeof value !== "string") return value;
+  return PHYSICAL_CONFIRMATION_METHOD_ALIASES[value.trim().toLowerCase()] ?? value;
+}, z.enum(["button_press", "local_portal", "ble_recovery", "recovery_console"]));
+
 const pairSchema = z.object({
   pairingCode: z
     .string()
@@ -60,9 +89,7 @@ const pairSchema = z.object({
   macAddress: z.string().trim().max(32).optional(),
   identityKey: z.string().trim().min(16).max(256).optional(),
   physicalConfirmed: z.boolean().optional(),
-  physicalConfirmationMethod: z
-    .enum(["button_press", "local_portal", "ble_recovery", "recovery_console"])
-    .optional(),
+  physicalConfirmationMethod: physicalConfirmationMethodSchema.optional(),
   firmwareFamily: z.string().trim().max(48).optional(),
   firmwareVersion: z.string().trim().max(64).optional(),
   chipVariant: z.string().trim().max(64).optional(),
@@ -90,12 +117,7 @@ const recoverPairSchema = pairSchema.extend({
         "Physical confirmation via controller recovery button or local setup webpage is required.",
     }),
   }),
-  physicalConfirmationMethod: z.enum([
-    "button_press",
-    "local_portal",
-    "ble_recovery",
-    "recovery_console",
-  ]),
+  physicalConfirmationMethod: physicalConfirmationMethodSchema,
 });
 
 const heartbeatSchema = z
@@ -133,6 +155,44 @@ const heartbeatSchema = z
     os: z.boolean().optional(),
     otaError: z.string().max(200).nullable().optional(),
     oe: z.string().max(200).nullable().optional(),
+    /**
+     * Sanitized pairing diagnostics.
+     *
+     * A board that cannot finish pairing reports *where* it stopped. The values
+     * are fixed token sets (stage/reason) or sentences composed by the Worker or
+     * the firmware; a pairing code, MQTT password, device token or Wi-Fi password
+     * is never accepted into these fields, and everything is length-bounded.
+     */
+    pairingStage: z.string().trim().max(40).optional(),
+    pstage: z.string().trim().max(40).optional(),
+    pairingFailing: z.boolean().optional(),
+    pfail: z.boolean().optional(),
+    pairingReason: z.string().trim().max(40).optional(),
+    preason: z.string().trim().max(40).optional(),
+    pairingHttpStatus: z.number().int().min(0).max(599).optional(),
+    phttp: z.number().int().min(0).max(599).optional(),
+    pairingMessage: z.string().max(160).optional(),
+    pmsg: z.string().max(160).optional(),
+    pairingFirmwareMessage: z.string().max(160).optional(),
+    pfw: z.string().max(160).optional(),
+    pairingMqttError: z.string().max(120).optional(),
+    pmqtt: z.string().max(120).optional(),
+    pairingCodeCleared: z.boolean().optional(),
+    pclear: z.boolean().optional(),
+    pairingAttempts: z.number().int().min(0).max(1000).optional(),
+    patt: z.number().int().min(0).max(1000).optional(),
+    /** Minimum free heap since boot: a falling floor is a leak. */
+    minFreeHeapBytes: z.number().int().min(0).max(4_000_000_000).optional(),
+    hmin: z.number().int().min(0).max(4_000_000_000).optional(),
+    /** esp_reset_reason() as an integer; a brownout loop is a power fault. */
+    resetReason: z.number().int().min(0).max(15).optional(),
+    rst: z.number().int().min(0).max(15).optional(),
+    /** Bytes of stack left at the deepest point on the supervision task. */
+    stackHighWaterBytes: z.number().int().min(0).max(1_000_000).optional(),
+    stk: z.number().int().min(0).max(1_000_000).optional(),
+    /** First peripheral failure since boot, e.g. "rc522_no_response". */
+    peripheralError: z.string().trim().max(96).nullable().optional(),
+    perr: z.string().trim().max(96).nullable().optional(),
     /** Running image facts used by repair/recovery diagnostics. */
     uptimeSec: z.number().int().min(0).max(4_000_000_000).optional(),
     up: z.number().int().min(0).max(4_000_000_000).optional(),
@@ -243,6 +303,19 @@ const heartbeatSchema = z
     otaError: d.otaError !== undefined ? d.otaError : d.oe,
     uptimeSec: d.uptimeSec ?? d.up,
     freeHeapBytes: d.freeHeapBytes ?? d.heap,
+    minFreeHeapBytes: d.minFreeHeapBytes ?? d.hmin,
+    resetReason: d.resetReason ?? d.rst,
+    stackHighWaterBytes: d.stackHighWaterBytes ?? d.stk,
+    peripheralError: d.peripheralError !== undefined ? d.peripheralError : d.perr,
+    pairingStage: d.pairingStage ?? d.pstage,
+    pairingFailing: d.pairingFailing ?? d.pfail,
+    pairingReason: d.pairingReason ?? d.preason,
+    pairingHttpStatus: d.pairingHttpStatus ?? d.phttp,
+    pairingMessage: d.pairingMessage ?? d.pmsg,
+    pairingFirmwareMessage: d.pairingFirmwareMessage ?? d.pfw,
+    pairingMqttError: d.pairingMqttError ?? d.pmqtt,
+    pairingCodeCleared: d.pairingCodeCleared ?? d.pclear,
+    pairingAttempts: d.pairingAttempts ?? d.patt,
     backendUrl: d.backendUrl !== undefined ? d.backendUrl : d.bu,
     supportsWifi: d.supportsWifi ?? d.sw,
     supportsBle: d.supportsBle ?? d.sb,
@@ -267,6 +340,54 @@ const heartbeatSchema = z
     peerCh: d.peerCh,
     nodes: d.nodes,
   }));
+
+/**
+ * Pairing stages that mean "nothing is failing".
+ *
+ * The firmware reports its current stage on every heartbeat (so a recovered
+ * board can clear a stored failure). Anything not in this set and not flagged
+ * `pairingFailing: false` is treated as a failure.
+ */
+const SUCCESS_PAIRING_STAGES = new Set([
+  "idle",
+  "claimed",
+  "verified",
+  "paired",
+  "ready",
+  "normal",
+]);
+
+/**
+ * Keeps a pairing stage/reason a bounded, printable token.
+ *
+ * The firmware sends fixed token sets, but the value reaches this Worker from a
+ * device that could be running anything: strip control characters, refuse
+ * anything that is not a plain token, and bound the length.
+ */
+function truncateToken(value: string | undefined | null, max: number): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.trim().toLowerCase().replace(/[^a-z0-9_.:-]/g, "_").slice(0, max);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
+ * Keeps a human sentence from a device printable and bounded.
+ *
+ * These strings are shown to users, so a device (or a compromised image) must
+ * not be able to inject markup or control sequences into the console, and must
+ * not be able to grow the database without limit.
+ */
+function sanitizePairingText(value: string | undefined | null, max: number): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/[<>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+  return cleaned.length > 0 ? cleaned : null;
+}
 
 const configAckSchema = z.object({
   revision: z.number().int().min(1),
@@ -629,6 +750,7 @@ export function createDeviceApiRoutes() {
       supports_wifi: parsed.data.supportsWifi,
       supports_ble: parsed.data.supportsBle,
     };
+
     let healthReported = false;
     for (const [key, value] of Object.entries(health)) {
       if (value !== undefined) {
@@ -637,6 +759,67 @@ export function createDeviceApiRoutes() {
       }
     }
     if (healthReported) updates.health_reported_at = now;
+
+    /**
+     * Health facts that belong together (min heap, reset reason, stack, first
+     * peripheral error). Written as one object only when the board reported at
+     * least one of them, so an older image never overwrites a newer report with
+     * nulls.
+     */
+    const healthFacts = {
+      minFreeHeapBytes: parsed.data.minFreeHeapBytes,
+      resetReason: parsed.data.resetReason,
+      stackHighWaterBytes: parsed.data.stackHighWaterBytes,
+      peripheralError:
+        parsed.data.peripheralError === undefined
+          ? undefined
+          : parsed.data.peripheralError?.trim() || null,
+    };
+    if (Object.values(healthFacts).some((value) => value !== undefined)) {
+      updates.health_telemetry = { ...healthFacts, at: now };
+      updates.health_reported_at = now;
+      healthReported = true;
+    }
+
+    /**
+     * Pairing diagnostics.
+     *
+     * `pairingFailing === false` clears any stored failure: a board that started
+     * working must stop showing an old stage in the console. A `stage` without a
+     * `failing` flag is treated as "not failing" only when it is a success token,
+     * otherwise the failure is kept — losing a real failure is worse than showing
+     * a stale one for one more beat.
+     */
+    if (parsed.data.pairingStage !== undefined || parsed.data.pairingFailing !== undefined) {
+      const failing =
+        parsed.data.pairingFailing ??
+        (parsed.data.pairingStage !== undefined && !SUCCESS_PAIRING_STAGES.has(parsed.data.pairingStage));
+      if (!failing) {
+        updates.pairing_diagnostics = null;
+      } else {
+        updates.pairing_diagnostics = {
+          stage: truncateToken(parsed.data.pairingStage, 40) ?? "pairing_failed",
+          reason: truncateToken(parsed.data.pairingReason, 40) ?? null,
+          httpStatus: parsed.data.pairingHttpStatus ?? 0,
+          message: sanitizePairingText(parsed.data.pairingMessage, 160),
+          firmwareMessage: sanitizePairingText(parsed.data.pairingFirmwareMessage, 160),
+          mqttError: sanitizePairingText(parsed.data.pairingMqttError, 120),
+          codeCleared: parsed.data.pairingCodeCleared === true,
+          attempts: parsed.data.pairingAttempts ?? 0,
+          at: now,
+        };
+        /* A failing pairing is the useful `last_error` when the board does not
+         * send one: it is what the console shows next to the board. */
+        if (!parsed.data.lastError) {
+          const described = sanitizePairingText(parsed.data.pairingMessage, 160)
+            ?? sanitizePairingText(parsed.data.pairingFirmwareMessage, 160);
+          if (described) {
+            updates.last_error = described;
+            updates.last_error_at = now;
+          }
+        }
+      }
+    }
 
     // Unified role reporting. The role itself stays user-owned: a device may only
     // confirm what the console told it to run, never promote (or demote) itself.
@@ -2850,6 +3033,9 @@ async function handlePairOrRecover(
         : {}),
       last_error: null,
       last_error_at: null,
+      /* Pairing succeeded: whatever stage failed before is history. Leaving it
+       * would keep showing a failure next to a board that is now paired. */
+      pairing_diagnostics: null,
       paired_at: now,
       wifi_last_connected_at: now,
       mqtt_last_connected_at: null,

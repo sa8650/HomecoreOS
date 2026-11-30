@@ -273,14 +273,17 @@ static esp_err_t portal_get_handler(httpd_req_t *req) {
     hc_html_escape(s_cfg_ref ? s_cfg_ref->wifi_ssid : "", ssid_esc, sizeof(ssid_esc));
     hc_html_escape(s_cfg_ref ? s_cfg_ref->backend_url : "", url_esc, sizeof(url_esc));
 
-    const size_t page_cap = 6144;
+    /* The page carries an inline status widget (live pairing diagnostics + an
+     * explicit retry), so it is sized for the whole thing and the snprintf
+     * result is checked: a truncated HTML page is worse than an error. */
+    const size_t page_cap = 9216;
     char *page = calloc(1, page_cap);
     if (!page) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
         return ESP_FAIL;
     }
 
-    snprintf(
+    const int page_len = snprintf(
         page,
         page_cap,
         "<!doctype html><html><head><meta charset='utf-8'>"
@@ -313,7 +316,26 @@ static esp_err_t portal_get_handler(httpd_req_t *req) {
         "<p class='meta'>Saving restarts this board with every stored setting kept "
         "(board ID, rooms, sensors, switches, Nodes and pairing). A firmware update "
         "is never installed by this page &mdash; use HomecoreOS &rarr; Firmware &amp; Updates.</p>"
-        "</form></div></body></html>",
+        "</form>"
+        /* Live state + explicit retry. The board reports the *stage* that failed
+         * (code expired, broker not configured, MQTT rejected, no uplink), which
+         * is the difference between "generate a new code" and "your broker is
+         * down". No secret is ever shown. */
+        "<hr style='border-color:#262626;margin:1.25rem 0'>"
+        "<h3 style='margin:0 0 .5rem'>Connection</h3>"
+        "<div id='hcst' class='meta'>Checking&hellip;</div>"
+        "<button type='button' id='hcrt' disabled>Retry pairing now</button>"
+        "<p class='meta'>A retry reuses the code already stored on this board. If the code was refused permanently, generate a new one in HomecoreOS first.</p>"
+        "<script>"
+        "function hcShow(t){var m='Mode: '+t.mode+' &middot; Wi-Fi: '+(t.wifi_connected?'connected':'down')+' &middot; MQTT: '+(t.mqtt_connected?'connected':'down')+' &middot; '+(t.paired?'paired':'not paired');"
+        "if(t.pairing_failing){m+='<br><strong>Pairing failed at '+t.pairing_stage+'</strong> (HTTP '+t.pairing_http_status+'). '+(t.pairing_message||'');"
+        "m+=t.pairing_code_cleared?' <em>This code was refused permanently; generate a new one in HomecoreOS.</em>':' <em>The code was kept; retrying automatically.</em>';}"
+        "var e=document.getElementById('hcst');if(e)e.innerHTML=m;var b=document.getElementById('hcrt');if(b)b.disabled=!t.pairing_retry_supported;}"
+        "function hcPoll(){fetch('/api/recovery',{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){if(j&&j.status)hcShow(j.status);}).catch(function(){});}"
+        "function hcRetry(){fetch('/api/recovery',{method:'POST',headers:{'Content-Type':'application/json'},body:'{\"command\":\"HC REPAIR {\\\"action\\\":\\\"retry_pairing\\\"}\"}'}).then(hcPoll).catch(function(){});}"
+        "var rb=document.getElementById('hcrt');if(rb)rb.onclick=hcRetry;hcPoll();setInterval(hcPoll,5000);"
+        "</script>"
+        "</div></body></html>",
         uid,
         hc_get_runtime_fw_version(),
         HOMECORE_BOARD_SLUG,
@@ -329,6 +351,14 @@ static esp_err_t portal_get_handler(httpd_req_t *req) {
         phys_btn ? " checked" : "",
         phys_btn ? " (Recovery button verified)" : ""
     );
+    if (page_len < 0 || (size_t)page_len >= page_cap) {
+        /* Never serve half a page: the script at the end would be missing and
+         * the form would silently stop working. */
+        ESP_LOGE(TAG, "Setup page exceeded its %u-byte buffer", (unsigned)page_cap);
+        free(page);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Page too large");
+        return ESP_FAIL;
+    }
 
     httpd_resp_set_type(req, "text/html");
     esp_err_t res = httpd_resp_sendstr(req, page);
@@ -522,6 +552,10 @@ static esp_err_t portal_options_handler(httpd_req_t *req) {
 static void start_http_portal_server(void) {
     if (s_httpd) return;
     httpd_config_t httpd_cfg = HTTPD_DEFAULT_CONFIG();
+    /* Each recovery request keeps two HC_RECOVERY_RESPONSE_MAX buffers (HELLO +
+     * STATUS) on this task's stack, plus JSON escaping scratch. The default
+     * 4096 is too tight for the full diagnostics answer. */
+    httpd_cfg.stack_size = 6144;
     if (httpd_start(&s_httpd, &httpd_cfg) == ESP_OK) {
         httpd_uri_t get_root = {
             .uri = "/",

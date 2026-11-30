@@ -59,6 +59,8 @@ idf_component_register(
         "${HC_SHARED_MAIN}/ble_protocol_logic.c"
         "${HC_SHARED_MAIN}/provisioning_logic.c"
         "${HC_SHARED_MAIN}/pairing_client.c"
+        "${HC_SHARED_MAIN}/pairing_logic.c"
+        "${HC_SHARED_MAIN}/runtime_health.c"
         "${HC_SHARED_MAIN}/ota_boot_logic.c"
         "${HC_SHARED_MAIN}/ota_manager.c"
         "${HC_SHARED_MAIN}/connectivity_logic.c"

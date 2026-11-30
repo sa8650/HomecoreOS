@@ -69,10 +69,10 @@ describe("Sensor Driver Registry & Multi-Board Hardware Compatibility", () => {
     }
   });
 
-  it("keeps BOARD_FIRMWARE_COMPAT_BY_SLUG to 11 seeded boards and covers all 22 catalog boards in ALL_BOARD_FIRMWARE_COMPAT_BY_SLUG", () => {
-    expect(Object.keys(BOARD_FIRMWARE_COMPAT_BY_SLUG)).toHaveLength(11);
+  it("keeps BOARD_FIRMWARE_COMPAT_BY_SLUG to 10 seeded boards and covers all 21 catalog boards in ALL_BOARD_FIRMWARE_COMPAT_BY_SLUG", () => {
+    expect(Object.keys(BOARD_FIRMWARE_COMPAT_BY_SLUG)).toHaveLength(10);
     expect(Object.keys(PARTNER_BOARD_FIRMWARE_COMPAT_BY_SLUG)).toHaveLength(11);
-    expect(Object.keys(ALL_BOARD_FIRMWARE_COMPAT_BY_SLUG)).toHaveLength(22);
+    expect(Object.keys(ALL_BOARD_FIRMWARE_COMPAT_BY_SLUG)).toHaveLength(21);
 
     const allSlugs = new Set([
       ...VERIFIED_BOARD_CATALOG.map((b) => b.slug),

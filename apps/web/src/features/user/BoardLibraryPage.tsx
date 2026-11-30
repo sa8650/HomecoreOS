@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
-  SUPPORTED_CHIP_FAMILIES,
+  SELECTABLE_CHIP_FAMILIES,
   buildEsp32S3N16R8PinMap,
   chipFamilyLabel,
   validateBoardProfileSpec,
@@ -338,7 +338,7 @@ export function BoardLibraryPage({ canManage }: { canManage: boolean }) {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">All Chips</SelectItem>
-                  {SUPPORTED_CHIP_FAMILIES.map((fam) => (
+                  {SELECTABLE_CHIP_FAMILIES.map((fam) => (
                     <SelectItem key={fam} value={fam}>
                       {fam.toUpperCase()}
                     </SelectItem>
@@ -532,7 +532,7 @@ export function BoardLibraryPage({ canManage }: { canManage: boolean }) {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {SUPPORTED_CHIP_FAMILIES.map((chip) => (
+                          {SELECTABLE_CHIP_FAMILIES.map((chip) => (
                             <SelectItem key={chip} value={chip}>
                               {chipFamilyLabel(chip)}
                             </SelectItem>

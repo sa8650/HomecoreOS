@@ -295,8 +295,8 @@ static void test_status_without_a_server_url_reports_empty_not_missing(void) {
 static void test_hello_carries_the_running_partition(void) {
     hc_recovery_snapshot_t snap;
     hc_rec_snapshot_init(&snap);
-    snprintf(snap.board_slug, sizeof(snap.board_slug), "esp32-h2-devkitm-1");
-    snprintf(snap.chip, sizeof(snap.chip), "esp32h2");
+    snprintf(snap.board_slug, sizeof(snap.board_slug), "esp32-c6-devkitc-1");
+    snprintf(snap.chip, sizeof(snap.chip), "esp32c6");
     snprintf(snap.fw_version, sizeof(snap.fw_version), "1.5.0");
     snprintf(snap.mode, sizeof(snap.mode), "recovery");
     snprintf(snap.partition, sizeof(snap.partition), "app0");
@@ -357,6 +357,96 @@ static void test_long_wifi_repair_line(void) {
     assert(cmd.password[0] == '\0');
 }
 
+
+static void test_retry_pairing_is_an_ordinary_action(void) {
+    /* The explicit "retry pairing" the console/BLE/local page exposes: it only
+     * re-runs the claim the board already holds, so it must be allowed on a
+     * board in normal mode, without a BOOT press. */
+    hc_rec_command_t cmd;
+    assert(hc_rec_parse_line("HC REPAIR {\"action\":\"retry_pairing\"}", &cmd) == 0);
+    assert(cmd.kind == HC_REC_CMD_REPAIR);
+    assert(cmd.action == HC_REC_ACTION_RETRY_PAIRING);
+    assert(strcmp(hc_rec_action_name(HC_REC_ACTION_RETRY_PAIRING), "retry_pairing") == 0);
+    assert(hc_rec_action_from_name("retry_pair") == HC_REC_ACTION_RETRY_PAIRING);
+    assert(hc_rec_action_from_name("retry") == HC_REC_ACTION_RETRY_PAIRING);
+
+    hc_recovery_snapshot_t snap;
+    hc_rec_snapshot_init(&snap);
+    snprintf(snap.mode, sizeof(snap.mode), "normal");
+    char reason[160];
+    assert(hc_rec_action_allowed(&snap, HC_REC_ACTION_RETRY_PAIRING, false, reason, sizeof(reason)));
+    /* A retry never becomes a way to bypass the recovery gate for re-pairing. */
+    assert(!hc_rec_action_allowed(&snap, HC_REC_ACTION_PAIR, false, reason, sizeof(reason)));
+}
+
+static void test_status_carries_sanitized_pairing_diagnostics(void) {
+    hc_recovery_snapshot_t snap;
+    hc_rec_snapshot_init(&snap);
+    snprintf(snap.mode, sizeof(snap.mode), "unprovisioned");
+    snap.has_wifi = true;
+    snap.wifi_connected = true;
+    snap.pairing_failing = true;
+    snap.pairing_code_cleared = false;
+    snap.pairing_http_status = 503;
+    snap.pairing_attempts = 3;
+    snap.pairing_retry_supported = true;
+    snprintf(snap.pairing_stage, sizeof(snap.pairing_stage), "broker_not_configured");
+    snprintf(snap.pairing_reason, sizeof(snap.pairing_reason), "broker_not_configured");
+    snprintf(
+        snap.pairing_message,
+        sizeof(snap.pairing_message),
+        "The HomecoreOS MQTT broker is not configured on this server."
+    );
+
+    char out[HC_RECOVERY_RESPONSE_MAX];
+    const int n = hc_rec_build_status(&snap, out, sizeof(out));
+    assert(n > 0);
+    assert((size_t)n == strlen(out));
+    assert(out[n - 1] == '}');
+    assert(strstr(out, "\"pairing_failing\":true") != NULL);
+    assert(strstr(out, "\"pairing_stage\":\"broker_not_configured\"") != NULL);
+    assert(strstr(out, "\"pairing_http_status\":503") != NULL);
+    assert(strstr(out, "\"pairing_attempts\":3") != NULL);
+    assert(strstr(out, "\"pairing_retry_supported\":true") != NULL);
+    assert(strstr(out, "\"pairing_message\":\"") != NULL);
+    /* Diagnostics describe a failure; they never carry the secret material that
+     * failure was about. */
+    assert(strstr(out, "mqtt_password") == NULL);
+    assert(strstr(out, "device_api_token") == NULL);
+    assert(strstr(out, "pairingCode") == NULL);
+    assert(strstr(out, "wifi_pass") == NULL);
+
+    /* A healthy board says nothing about pairing failures. */
+    snap.pairing_failing = false;
+    assert(hc_rec_build_status(&snap, out, sizeof(out)) > 0);
+    assert(strstr(out, "pairing_failing") == NULL);
+}
+
+static void test_status_drops_diagnostics_instead_of_truncating(void) {
+    /* A worst-case status (long SSID, long errors, diagnostics) must still be a
+     * complete JSON object: the console prefers "no pairing detail" over a
+     * response it cannot parse at all. */
+    hc_recovery_snapshot_t snap;
+    hc_rec_snapshot_init(&snap);
+    snprintf(snap.mode, sizeof(snap.mode), "unprovisioned");
+    snprintf(snap.wifi_ssid, sizeof(snap.wifi_ssid), "%s", "EXTREMELY-LONG-HOME-WIFI-NETWORK-NAME-24GHZ-0123456789");
+    snprintf(snap.wifi_last_error, sizeof(snap.wifi_last_error), "%s", "NO_AP_FOUND");
+    snprintf(snap.mqtt_last_error, sizeof(snap.mqtt_last_error), "%s", "MQTT_CONNECT_FAILED");
+    snprintf(snap.last_error, sizeof(snap.last_error), "%s", "The controller could not reach HomecoreOS.");
+    snap.pairing_failing = true;
+    snap.pairing_http_status = 503;
+    snprintf(snap.pairing_stage, sizeof(snap.pairing_stage), "worker_unavailable");
+    snprintf(snap.pairing_message, sizeof(snap.pairing_message), "%s",
+             "HomecoreOS answered 503 while claiming this pairing code; the code was kept.");
+
+    char out[HC_RECOVERY_RESPONSE_MAX];
+    const int n = hc_rec_build_status(&snap, out, sizeof(out));
+    assert(n > 0);
+    assert((size_t)n < sizeof(out));
+    assert(out[n - 1] == '}');
+    /* Whatever fits is still well-formed: exactly one closing brace at the end. */
+    assert(strstr(out, "\"hc\":\"status\"") != NULL);
+}
 int main(void) {
     test_snapshot_defaults();
     test_parse_ping_hello_status();
@@ -373,6 +463,9 @@ int main(void) {
     test_hello_carries_the_running_partition();
     test_espnow_repair_is_a_non_destructive_action();
     test_long_wifi_repair_line();
+    test_retry_pairing_is_an_ordinary_action();
+    test_status_carries_sanitized_pairing_diagnostics();
+    test_status_drops_diagnostics_instead_of_truncating();
     printf("test_recovery_logic: all assertions passed\n");
     return 0;
 }

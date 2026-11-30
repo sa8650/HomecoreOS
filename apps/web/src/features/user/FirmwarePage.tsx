@@ -15,7 +15,7 @@ import {
 import {
   chipFamilyLabel,
   compareFirmwareVersions,
-  SUPPORTED_CHIP_FAMILIES,
+  SELECTABLE_CHIP_FAMILIES,
 } from "@homecoreos/shared";
 import { toast } from "sonner";
 import {
@@ -550,7 +550,7 @@ export function FirmwarePage({
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="all">All Chips</SelectItem>
-                    {SUPPORTED_CHIP_FAMILIES.map((chip) => (
+                    {SELECTABLE_CHIP_FAMILIES.map((chip) => (
                       <SelectItem key={chip} value={chip}>
                         {chipFamilyLabel(chip)}
                       </SelectItem>

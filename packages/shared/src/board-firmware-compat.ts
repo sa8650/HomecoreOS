@@ -281,24 +281,6 @@ export const BOARD_FIRMWARE_COMPAT_BY_SLUG: Record<
     firmware_compat_key: "esp32c2-4m-dio-none-dual_ota_4mb-b9",
     connectivity_note: null,
   },
-  "esp32-h2-devkitm-1": {
-    partition_scheme: "dual_ota_4mb",
-    psram_mode: "none",
-    flash_mode: "dio",
-    flash_freq: "64m",
-    bootloader_offset: "0x0",
-    ota_app_offset: "0x20000",
-    boot_button_gpio: 9,
-    usb_interface: "Dual USB-C (UART + Native JTAG)",
-    supports_wifi: false,
-    supports_ble: true,
-    supports_ble_wifi_provisioning: false,
-    supports_ota_rollback: true,
-    firmware_compat_key: "esp32h2-4m-dio-none-dual_ota_4mb-b9",
-    connectivity_note:
-      "IEEE 802.15.4 + BLE 5.3 only (no integrated Wi-Fi radio). Supports encrypted BLE device pairing/config; requires ESP-Hosted Wi-Fi companion or Thread/Matter bridge.",
-    build_platform: "esp_idf",
-  },
 };
 
 /**

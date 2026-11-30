@@ -18,7 +18,6 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
   let s3DevkitId: string;
   let xiaoS3Id: string;
   let esp8266Id: string;
-  let esp32h2Id: string;
 
   let projectId: string;
   let primaryBoardId: string;
@@ -83,7 +82,8 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
     s3DevkitId = catalogBoards.find((b) => b.slug === "esp32-s3-devkitc-1-n16r8")!.id;
     xiaoS3Id = catalogBoards.find((b) => b.slug === "seeed-xiao-esp32s3")!.id;
     esp8266Id = catalogBoards.find((b) => b.slug === "nodemcu-esp8266")!.id;
-    esp32h2Id = catalogBoards.find((b) => b.slug === "esp32-h2-devkitm-1")!.id;
+    /* The deprecated ESP32-H2 is not offered by the catalog any more, so there
+     * is no id to try; the admin view keeps the row for history. */
   });
 
   afterAll(async () => {
@@ -94,7 +94,7 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
     return Promise.resolve(app.fetch(new Request(`https://homecore.local${path}`, init), env));
   }
 
-  it("exposes Attendly template with 20 compatible Wi-Fi ESP32 boards and excludes ESP8266 & ESP32-H2", async () => {
+  it("exposes Attendly template with its compatible Wi-Fi ESP32 boards and excludes ESP8266", async () => {
     const res = await req("/api/projects/templates/attendly", {
       headers: { Cookie: ownerCookie },
     });
@@ -111,10 +111,16 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
 
     const incompatibleSlugs = data.incompatibleBoards.map((b) => b.boardSpec.slug);
     expect(incompatibleSlugs).toContain("nodemcu-esp8266");
-    expect(incompatibleSlugs).toContain("esp32-h2-devkitm-1");
+    /* Neither list may mention the deprecated ESP32-H2: it cannot be chosen at
+     * all, so it is neither compatible nor "incompatible but selectable". */
+    const allSlugs = [
+      ...data.compatibleBoards.map((b) => b.boardSpec.slug),
+      ...incompatibleSlugs,
+    ];
+    expect(allSlugs).not.toContain("esp32-h2-devkitm-1");
 
-    // Attempting to create an Attendly project on ESP8266 or ESP32-H2 must fail with 400
-    for (const badId of [esp8266Id, esp32h2Id]) {
+    // Attempting to create an Attendly project on ESP8266 must fail with 400
+    for (const badId of [esp8266Id]) {
       const badRes = await req("/api/projects", {
         method: "POST",
         headers: { "Content-Type": "application/json", Cookie: ownerCookie },

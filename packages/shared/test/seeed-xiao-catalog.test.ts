@@ -33,7 +33,7 @@ describe("Seeed Studio XIAO reference profiles", () => {
   });
 
   it("does not add boards to the verified seed catalog (import is an admin decision)", () => {
-    expect(VERIFIED_BOARD_CATALOG).toHaveLength(11);
+    expect(VERIFIED_BOARD_CATALOG).toHaveLength(10);
     const seeded = VERIFIED_BOARD_CATALOG.filter((b) => b.slug.startsWith("seeed-xiao"));
     expect(seeded.map((b) => b.slug)).toEqual(["seeed-xiao-esp32s3"]);
     // The already shipped XIAO ESP32-S3 is reused, not redefined.

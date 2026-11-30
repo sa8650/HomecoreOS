@@ -44,10 +44,21 @@
 
 #define HC_RECOVERY_PROTO_VERSION 1
 #define HC_RECOVERY_LINE_MAX 512
-#define HC_RECOVERY_RESPONSE_MAX 1024
+/*
+ * Maximum recovery response size.
+ *
+ * It has to hold a full STATUS answer (diagnostics included) and still fit the
+ * BLE status channel, which carries at most 10 chunks of 150 bytes = 1500. The
+ * old 1024 left no room for the pairing diagnostics: a board with a long SSID
+ * plus a failure message silently lost the very fields the console needs, so
+ * the diagnostics tail is now appended best-effort *and* the buffer has room
+ * for the realistic worst case. The local portal's HTTP task stack is sized for
+ * two of these buffers.
+ */
+#define HC_RECOVERY_RESPONSE_MAX 1280
 
 /** Destructive repairs are only accepted while the board is in recovery mode. */
-#define HC_RECOVERY_ACTION_MAX 7
+#define HC_RECOVERY_ACTION_MAX 8
 
 typedef enum {
     HC_REC_CMD_NONE = 0,
@@ -81,6 +92,15 @@ typedef enum {
      * its Nodes find each other again. Keeps every assignment; never flashes.
      */
     HC_REC_ACTION_ESPNOW = 7,
+    /**
+     * Retry the pairing/claim that failed, with the code already stored.
+     *
+     * Non-destructive and needs no new secret: it only asks the supervisor to
+     * attempt the claim now instead of waiting out its backoff. It never
+     * resurrects a code the Worker rejected permanently — a cleared code has to
+     * be replaced on the website, and the board says so.
+     */
+    HC_REC_ACTION_RETRY_PAIRING = 8,
 } hc_rec_action_t;
 
 /** What the board knows about itself right now (filled by main.c each tick). */
@@ -153,6 +173,27 @@ typedef struct {
     unsigned node_total;
     unsigned node_linked;
     char last_error[128];
+
+    /* --- Pairing diagnostics (sanitized, additive proto 1) ---------------- */
+    /** True while the last pairing/verification attempt is failing. */
+    bool pairing_failing;
+    /** True when the failure killed the code; a new one is needed. */
+    bool pairing_code_cleared;
+    /** Stable stage token, e.g. "pairing_rejected", "mqtt_auth_failed". */
+    char pairing_stage[32];
+    /** The Worker's `reason` token, "" when it gave none. */
+    char pairing_reason[32];
+    /** HTTP status of the failed attempt (0 = request never completed). */
+    int pairing_http_status;
+    /**
+     * What to tell the user, in their language. Either the Worker's own
+     * sentence or the board's local explanation. Never a secret.
+     */
+    char pairing_message[96];
+    /** Consecutive failed attempts since the last success. */
+    unsigned pairing_attempts;
+    /** An explicit retry is possible (a code is still stored). */
+    bool pairing_retry_supported;
 } hc_recovery_snapshot_t;
 
 typedef struct {

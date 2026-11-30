@@ -536,4 +536,47 @@ describe("Board pairing integrity (project boards, claim release, verification)"
     const secondBody = (await secondCode.json()) as { boardInstanceId: string };
     expect(secondBody.boardInstanceId).toBe(firstBody.boardInstanceId);
   });
+
+  it("accepts the legacy `boot_button` confirmation token an older image still sends", async () => {
+    /* The Access image used to persist `confirm_method = "boot_button"` and post
+     * it verbatim. The Worker enum had no such member, so the *whole* request
+     * failed schema validation with a generic 400 and the board could never
+     * finish pairing after the physical button press. New firmware normalises
+     * the token itself; the Worker must still accept an already-flashed board. */
+    const issued = await issueProjectCode();
+    const res = await req("/api/device/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pairingCode: issued.code,
+        macAddress: "AA:BB:CC:00:11:57",
+        identityKey: "access-identity-key-legacy-boot-button-01",
+        firmwareFamily: "homecoreos-access",
+        firmwareVersion: "1.0.0",
+        boardSlug: "esp32-s3-devkitc-1-n16r8",
+        chipVariant: "esp32s3",
+        physicalConfirmed: true,
+        physicalConfirmationMethod: "boot_button",
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { board_instance_id: string };
+    expect(body.board_instance_id).toBeTruthy();
+
+    /* An unknown token is still refused: the alias table widens the accepted
+     * vocabulary, it does not turn validation off. */
+    const unknown = await req("/api/device/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pairingCode: "000000",
+        macAddress: "AA:BB:CC:00:11:58",
+        physicalConfirmed: true,
+        physicalConfirmationMethod: "telepathy",
+      }),
+    });
+    expect(unknown.status).toBe(400);
+    const unknownBody = (await unknown.json()) as { error: string };
+    expect(unknownBody.error).toBeTruthy();
+  });
 });

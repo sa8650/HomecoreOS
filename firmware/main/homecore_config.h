@@ -265,6 +265,63 @@ void hc_wifi_get_mac_uid(char *out_buf, size_t out_len);
 // Backend Pairing, Recovery, Config Sync & HTTPS Telemetry
 void hc_net_get_sta_ip(char *out, size_t max_len);
 esp_err_t hc_pairing_claim_if_needed(homecore_config_t *cfg);
+
+/**
+ * Sanitized outcome of the most recent pairing attempt.
+ *
+ * A board that fails to pair used to answer "rejected or unreachable", which is
+ * useless to the user and to support: the actual stage (code expired, recovery
+ * proof required, broker not configured, MQTT rejected) was known to the Worker
+ * but never reached the browser. This struct carries exactly those facts, and
+ * only those facts:
+ *
+ *   - never a pairing code, MQTT password, device API token or Wi-Fi password;
+ *   - `stage`/`reason` are stable tokens the console can translate;
+ *   - `http_status` is the Worker's status, or 0 when the request never
+ *     completed (no Wi-Fi, DNS, TLS or timeout);
+ *   - `message` is the Worker's own human sentence (already sanitized);
+ *   - `firmware_message` is what this image observed locally.
+ */
+typedef struct {
+    /** e.g. "pairing_rejected", "pairing_code_expired", "mqtt_auth_failed". */
+    char stage[40];
+    /** The Worker's `reason` token, "" when the Worker gave none. */
+    char reason[40];
+    /** Worker's human sentence, bounded; never contains a secret. */
+    char message[128];
+    /** Worker sentence for "the code was not used", if applicable. */
+    char extra[64];
+    /** HTTP status of the failed attempt, 0 when it never completed. */
+    int http_status;
+    /** Last MQTT-level error reported by the client (bounded). */
+    char mqtt_error[96];
+    /** Local explanation of the same failure, bounded. */
+    char firmware_message[128];
+    /** True when a pairing attempt (or MQTT/verify step) is failing now. */
+    bool failing;
+    /** True when the failure killed the code and a new one is needed. */
+    bool code_cleared;
+    /** Consecutive failed attempts since the last success/retry request. */
+    uint32_t attempt_count;
+} hc_pairing_diagnostics_t;
+
+const hc_pairing_diagnostics_t *hc_pairing_get_diagnostics(void);
+
+/**
+ * Asks the supervisor to bring the next claim attempt forward.
+ *
+ * Used by the explicit user retry (BLE status page, local setup page, recovery
+ * console) so a failure can be retried immediately instead of waiting out the
+ * backoff window. It never bypasses a *fatal* failure: a cleared code has to be
+ * replaced on the website first.
+ */
+void hc_pairing_request_retry(void);
+/** Consumed by the supervisor once per tick. */
+bool hc_pairing_take_retry_request(void);
+/** Records the MQTT-level failure that blocked an otherwise-claimed pairing. */
+void hc_pairing_note_mqtt_failure(const char *stage, const char *mqtt_error);
+/** Records that the board is now verified (clears the failure diagnostics). */
+void hc_pairing_note_verified(void);
 esp_err_t hc_http_fetch_config(homecore_config_t *cfg);
 esp_err_t hc_http_post_heartbeat(homecore_config_t *cfg);
 esp_err_t hc_http_post_telemetry(const homecore_config_t *cfg, const char *json_payload);

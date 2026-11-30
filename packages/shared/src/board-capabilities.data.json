@@ -1166,59 +1166,6 @@
       }
     },
     {
-      "board_id": "esp32-h2-devkitm-1",
-      "chip_target": "esp32h2",
-      "chip_variant": "ESP32-H2-MINI-1",
-      "firmware": {
-        "framework": "esp_idf",
-        "sdk_version": "esp-idf v5.4",
-        "build_profile": "firmware/boards/esp32-h2-devkitm-1.sdkconfig"
-      },
-      "radio": {
-        "wifi": false,
-        "mqtt": false,
-        "espnow": false,
-        "espnow_protocol": null,
-        "espnow_mtu_bytes": 0,
-        "espnow_peer_limit": 0,
-        "espnow_encrypted_peer_limit": 0,
-        "ble_provisioning": true,
-        "softap_provisioning": false,
-        "usb_recovery": true
-      },
-      "memory": {
-        "flash_mb": 4,
-        "psram_mb": 0,
-        "psram_mode": "none",
-        "nominal_sram_kb": 512
-      },
-      "limits": {
-        "max_controller_nodes": 0,
-        "max_tested_controller_nodes": 0,
-        "mqtt_buffer_bytes": 2048,
-        "connectivity_queue_depth": 8,
-        "telemetry_interval_sec": 60,
-        "keepalive_ms": 2000,
-        "link_timeout_ms": 10000,
-        "recovery_window_ms": 45000,
-        "discovery_interval_ms": 15000,
-        "connectivity_task_stack_bytes": 4096
-      },
-      "roles": {
-        "supported": [],
-        "default": null
-      },
-      "transports": [],
-      "support": {
-        "status": "unsupported",
-        "firmware_build_verified": true,
-        "hardware_tested": false,
-        "notes": [
-          "No 2.4 GHz Wi-Fi radio. Thread/Zigbee-only target; outside the Wi-Fi Controller/Node architecture until a gateway profile exists."
-        ]
-      }
-    },
-    {
       "board_id": "nodemcu-esp8266",
       "chip_target": "esp8266",
       "chip_variant": "ESP-12E (ESP8266EX)",

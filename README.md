@@ -10,7 +10,7 @@ HomecoreOS is a multi-user smart-home automation platform and ESP32 device fleet
 - **Device Messaging**: EMQX Serverless (MQTT over TLS 8883 for devices, MQTT over WebSocket for the browser console, EMQX v5 REST API)
 - **Real-Time Sync**: one subscribe-only MQTT-over-WebSocket session per browser session drives every live component through a shared frontend store; row-version events, batched publishes, snapshot reconciliation and instant credential revocation are specified in `docs/REALTIME_SYNC.md`
 - **User Activity Log**: the account-wide audit trail (`activity_logs`, `/api/activity`) records what users and automations did — device and switch commands, settings and room changes, board pairing/registration/role changes, firmware and OTA actions, automations, account and staff actions — with timestamps, filters and permissions, and it updates live over the existing account channel
-- **ESP32 & ESP8266 Firmware**: Native ESP-IDF v5.4/v5.5.2 C firmware with board-aware sensor drivers (`firmware/`, 21 ESP-IDF board overlays covering Wi-Fi, BLE Security 1, ESP-NOW, EMQX MQTT, dual-OTA rollback, and unified Wi-Fi/BLE/USB recovery), dedicated **`HomecoreOS-Access`** RFID attendance & access terminal firmware (`firmware/access/`, 20 Wi-Fi ESP32 board targets, MFRC522 SPI + PWM buzzer + SSD1306/HD44780 I2C display + offline 64-scan NVS queue), plus an isolated PlatformIO ESP8266 starter profile for `nodemcu-esp8266` (`firmware/esp8266/`, Wi-Fi STA + I2C/ADC only — does not include BLE, ESP-NOW, MQTT, OTA, or the recovery console)
+- **ESP32 & ESP8266 Firmware**: Native ESP-IDF v5.4/v5.5.2 C firmware with board-aware sensor drivers (`firmware/`, 20 ESP-IDF board overlays covering Wi-Fi, BLE Security 1, ESP-NOW, EMQX MQTT, dual-OTA rollback, and unified Wi-Fi/BLE/USB recovery), dedicated **`HomecoreOS-Access`** RFID attendance & access terminal firmware (`firmware/access/`, 20 Wi-Fi ESP32 board targets, MFRC522 SPI + PWM buzzer + SSD1306/HD44780 I2C display + offline 64-scan NVS queue), plus an isolated PlatformIO ESP8266 starter profile for `nodemcu-esp8266` (`firmware/esp8266/`, Wi-Fi STA + I2C/ADC only — does not include BLE, ESP-NOW, MQTT, OTA, or the recovery console)
 - **Browser USB Flashing**: Espressif `esptool-js` + Web Serial API with SHA-256 download check, board/chip/flash verification, flash MD5 readback, and post-flash serial boot inspection (detecting invalid headers, panics, watchdog boot loops, and `[HC_SETUP]` boot banners without logging secrets)
 - **Firmware CI Pipeline**: GitHub Actions (`.github/workflows/build-firmware.yml`) with host C tests, board overlay & ESP8266 isolation checks, 21-board ESP-IDF build matrix, and SHA-256 driver manifest verification
 
@@ -48,7 +48,7 @@ apps/
   worker/           Cloudflare Workers + Hono API backend
 packages/
   shared/           Shared TypeScript types, verified Board Library & pinouts, flow-graph compiler/validator, timezone & version helpers
-firmware/           ESP-IDF C firmware (21 board overlays, Kconfig sensor drivers, host C tests, verifier) & isolated firmware/esp8266/
+firmware/           ESP-IDF C firmware (20 board overlays, Kconfig sensor drivers, host C tests, verifier) & isolated firmware/esp8266/
 database/
   migrations/       PostgreSQL schema: 0001_init.sql baseline through 0013_projects_and_attendly.sql
   verify/           Schema snapshot + `npm run db:verify` drift check

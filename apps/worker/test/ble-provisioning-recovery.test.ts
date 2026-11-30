@@ -97,7 +97,27 @@ describe("Dual BLE + Wi-Fi Provisioning & Recovery Backend Flows", () => {
       supports_ble: false,
       supports_ble_wifi_provisioning: false,
     });
-    expect(bySlug.get("esp32-h2-devkitm-1")).toMatchObject({
+    /* The ESP32-H2 is not in the user-facing catalog at all. Its row is kept for
+     * history, hidden from every selector and marked unsupported for firmware,
+     * which the admin view (never filtered) still shows. */
+    expect(bySlug.has("esp32-h2-devkitm-1")).toBe(false);
+    const adminBoardsRes = await req("/api/admin/boards", { headers: { Cookie: adminCookie } });
+    expect(adminBoardsRes.status).toBe(200);
+    const adminBoardsJson = (await adminBoardsRes.json()) as {
+      boards: Array<{
+        id: string;
+        slug: string;
+        is_available: boolean;
+        firmware_status: string;
+        supports_wifi: boolean;
+        supports_ble: boolean;
+        supports_ble_wifi_provisioning: boolean;
+      }>;
+    };
+    const h2Row = adminBoardsJson.boards.find((b) => b.slug === "esp32-h2-devkitm-1")!;
+    expect(h2Row).toMatchObject({
+      is_available: false,
+      firmware_status: "unsupported",
       supports_wifi: false,
       supports_ble: true,
       supports_ble_wifi_provisioning: false,
@@ -141,7 +161,8 @@ describe("Dual BLE + Wi-Fi Provisioning & Recovery Backend Flows", () => {
     });
     expect(badS2Res.status).toBe(400);
 
-    // 3. Reject invalid manifest claiming supports_ble_wifi_provisioning=true for ESP32-H2
+    // 3. Reject an invalid manifest that claims BLE + Wi-Fi provisioning for a
+    //    chip with no integrated Wi-Fi radio (a legacy ESP32-H2 package)
     const badH2Zip = zipSync({
       "manifest.json": strToU8(
         JSON.stringify({
@@ -178,7 +199,8 @@ describe("Dual BLE + Wi-Fi Provisioning & Recovery Backend Flows", () => {
     });
     expect(badH2Res.status).toBe(400);
 
-    // 4. Create controllers for S3, S2, and H2 and verify BLE pairing + BLE recovery + guidance
+    // 4. Create controllers for S3 and S2, refuse the deprecated H2, and verify
+    //    BLE pairing + BLE recovery + guidance
     const s3Create = await req("/api/board-instances", {
       method: "POST",
       headers: { "Content-Type": "application/json", Cookie: userCookie },
@@ -203,15 +225,18 @@ describe("Dual BLE + Wi-Fi Provisioning & Recovery Backend Flows", () => {
     });
     expect(s2Create.status).toBe(201);
 
+    /* A deprecated board cannot be used for a new controller any more: the
+     * board record exists (history), but the Library refuses to provision it. */
     const h2Create = await req("/api/board-instances", {
       method: "POST",
       headers: { "Content-Type": "application/json", Cookie: userCookie },
       body: JSON.stringify({
         name: "Thread Hub H2",
-        boardProfileId: bySlug.get("esp32-h2-devkitm-1")!.id,
+        boardProfileId: h2Row.id,
       }),
     });
-    expect(h2Create.status).toBe(201);
+    expect(h2Create.status).toBeGreaterThanOrEqual(400);
+    expect(h2Create.status).toBeLessThan(500);
 
     // Pair S3 over BLE transport with bleSetupPin
     const identityKey = "hw-s3-ble-identity-secret-1234567890abcd";
@@ -252,7 +277,6 @@ describe("Dual BLE + Wi-Fi Provisioning & Recovery Backend Flows", () => {
     };
     const s3Ctrl = listJson.controllers.find((c) => c.name === "Living Room S3")!;
     const s2Ctrl = listJson.controllers.find((c) => c.name === "Hallway S2")!;
-    const h2Ctrl = listJson.controllers.find((c) => c.name === "Thread Hub H2")!;
 
     expect(s3Ctrl.ble_setup_pin).toBe("K7M9P2Q4");
     expect(s3Ctrl.provisioning_transport).toBe("ble");
@@ -266,13 +290,8 @@ describe("Dual BLE + Wi-Fi Provisioning & Recovery Backend Flows", () => {
       supports_ble: false,
       supports_ble_wifi_provisioning: false,
     });
-    expect(h2Ctrl.board_compat).toMatchObject({
-      supports_wifi: false,
-      supports_ble: true,
-      supports_ble_wifi_provisioning: false,
-    });
 
-    // Check board-specific recovery instructions across S3, S2, and H2
+    // Check board-specific recovery instructions across S3 and S2
     const recS3 = await req("/api/board-instances/recover", {
       method: "POST",
       headers: { "Content-Type": "application/json", Cookie: userCookie },
@@ -309,19 +328,6 @@ describe("Dual BLE + Wi-Fi Provisioning & Recovery Backend Flows", () => {
         /Provision over Bluetooth/i.test(s)
       )
     ).toBe(false);
-
-    const recH2 = await req("/api/board-instances/recover", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: userCookie },
-      body: JSON.stringify({ boardInstanceId: h2Ctrl.id }),
-    });
-    expect(recH2.status).toBe(201);
-    const recH2Json = (await recH2.json()) as {
-      physicalConfirmationInstructions: string[];
-    };
-    expect(
-      recH2Json.physicalConfirmationInstructions.some((s) => /BLE recovery mode/i.test(s))
-    ).toBe(true);
 
     // Execute BLE recovery re-pair with physicalConfirmationMethod = "ble_recovery"
     const recPairRes = await req("/api/device/recover-pair", {

@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   BOARD_CAPABILITIES,
   BOARD_CAPABILITY_IDS,
+  SELECTABLE_CHIP_FAMILIES,
+  SUPPORTED_CHIP_FAMILIES,
+  isDeprecatedChipFamily,
   bindingBlocker,
   canClosePreviousRoute,
   getBoardCapabilities,
@@ -17,7 +20,7 @@ import {
 
 describe("canonical board capability registry", () => {
   it("covers every board profile in the repository with an explicit entry", () => {
-    expect(BOARD_CAPABILITY_IDS).toHaveLength(22);
+    expect(BOARD_CAPABILITY_IDS).toHaveLength(21);
     expect(new Set(BOARD_CAPABILITY_IDS).size).toBe(BOARD_CAPABILITY_IDS.length);
     const expected = [
       "esp32-s3-devkitc-1-n16r8",
@@ -40,7 +43,6 @@ describe("canonical board capability registry", () => {
       "seeed-xiao-esp32c5",
       "esp32-c61-devkitc-1",
       "esp8684-devkitm-1",
-      "esp32-h2-devkitm-1",
       "nodemcu-esp8266",
     ];
     for (const id of expected) expect(BOARD_CAPABILITIES[id]).toBeDefined();
@@ -56,14 +58,24 @@ describe("canonical board capability registry", () => {
     );
   });
 
-  it("keeps ESP32-H2 outside the Wi-Fi Controller/Node architecture", () => {
-    const h2 = getBoardCapabilities("esp32-h2-devkitm-1")!;
-    expect(h2.radio.wifi).toBe(false);
-    expect(h2.radio.espnow).toBe(false);
-    expect(h2.roles.supported).toEqual([]);
-    expect(h2.transports).toEqual([]);
-    expect(h2.support.status).toBe("unsupported");
+  it("no longer publishes the deprecated ESP32-H2 as a usable board", () => {
+    /* The H2 has no Wi-Fi radio, so it never had a Controller/Node role here.
+     * It is now deprecated as well: no capability entry, no selectable chip
+     * family, and therefore no route that could bind it. The chip family stays
+     * recognised so an existing board record still renders its facts. */
+    expect(getBoardCapabilities("esp32-h2-devkitm-1")).toBeNull();
+    expect(BOARD_CAPABILITY_IDS).not.toContain("esp32-h2-devkitm-1");
+    expect(isDeprecatedChipFamily("esp32h2")).toBe(true);
+    expect(SELECTABLE_CHIP_FAMILIES).not.toContain("esp32h2");
+    expect(SUPPORTED_CHIP_FAMILIES).toContain("esp32h2");
+    /* Every other family is still selectable: deprecating one chip must not
+     * quietly withdraw the rest. */
+    expect(SELECTABLE_CHIP_FAMILIES).toContain("esp32h21");
+    expect(SELECTABLE_CHIP_FAMILIES).toContain("esp32c6");
+    expect(SELECTABLE_CHIP_FAMILIES).toContain("esp8266");
+    /* An unknown/absent profile is never inferred as supported. */
     expect(bindingBlocker("esp32-h2-devkitm-1", "node")).not.toBeNull();
+    expect(supportsRole("esp32-h2-devkitm-1", "controller")).toBe(false);
   });
 
   it("keeps ESP8266 on direct MQTT with no Controller role and no ESP-NOW", () => {
@@ -90,6 +102,7 @@ describe("canonical board capability registry", () => {
     expect(c5.limits.recovery_window_ms).toBe(45000);
     expect(c5.limits.discovery_interval_ms).toBe(15000);
     expect(maxHostedNodes("esp32-c5-devkitc-1")).toBe(8);
+    /* A board with no capability profile hosts nothing. */
     expect(maxHostedNodes("esp32-h2-devkitm-1")).toBe(0);
   });
 

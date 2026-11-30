@@ -42,14 +42,45 @@ bool hc_mqtt_consume_sync_request(void) {
     return val;
 }
 
+/**
+ * Coalesces reconnect requests from every caller.
+ *
+ * The supervision loop, the role runtime, OTA retries and command handlers all
+ * ask for a reconnect, and several of them ask on every tick. `reconnect` is
+ * *not* the auto-reconnect timer: each call resets the client's wait window and
+ * starts another TLS handshake, so a board whose broker was unreachable used to
+ * perform a full handshake every 500 ms for as long as the outage lasted. That
+ * is the single largest avoidable current draw in this image (radio TX at full
+ * power, mbedTLS on both cores, ~40 % CPU) and it produces heat while achieving
+ * nothing: ESP-MQTT already retries on its own and backs off internally.
+ *
+ * So: at most one explicit nudge every 15 s, and at most three per outage. After
+ * that the client's own reconnect logic owns the link.
+ */
+#define HC_MQTT_NUDGE_MIN_INTERVAL_MS 15000U
+#define HC_MQTT_MAX_NUDGES_PER_OUTAGE 3U
+
+static uint32_t s_last_nudge_ms = 0;
+static uint8_t s_nudges_this_outage = 0;
+
 void hc_mqtt_trigger_reconnect(void) {
-    if (s_client && !s_mqtt_connected) {
-        esp_mqtt_client_reconnect(s_client);
+    if (!s_client || s_mqtt_connected) return;
+    if (s_nudges_this_outage >= HC_MQTT_MAX_NUDGES_PER_OUTAGE) return;
+
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000LL);
+    if (s_last_nudge_ms != 0 &&
+        (uint32_t)(now_ms - s_last_nudge_ms) < HC_MQTT_NUDGE_MIN_INTERVAL_MS) {
+        return;
     }
+    s_last_nudge_ms = now_ms;
+    s_nudges_this_outage++;
+    esp_mqtt_client_reconnect(s_client);
 }
 
 void hc_mqtt_stop(void) {
     s_mqtt_connected = false;
+    s_last_nudge_ms = 0;
+    s_nudges_this_outage = 0;
     if (s_client) {
         esp_mqtt_client_stop(s_client);
         esp_mqtt_client_destroy(s_client);
@@ -456,6 +487,8 @@ static void mqtt_event_handler(
     switch ((esp_mqtt_event_id_t)event_id) {
         case MQTT_EVENT_CONNECTED: {
             s_mqtt_connected = true;
+            s_last_nudge_ms = 0;
+            s_nudges_this_outage = 0;
             s_last_mqtt_error[0] = '\0';
             if (s_cfg && s_cfg->config_revision == 0) {
                 s_sync_requested = true;

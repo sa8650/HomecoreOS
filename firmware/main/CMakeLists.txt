@@ -1,3 +1,13 @@
+# ESP32-H2 is deprecated: the chip has no integrated Wi-Fi radio, so it can
+# never run the Smart Things controller role or the Attendly
+# (HomecoreOS-Access) firmware. Its board row is kept in the database for
+# history; it is deliberately not a build target any more.
+if(IDF_TARGET STREQUAL "esp32h2")
+    message(FATAL_ERROR
+        "ESP32-H2 is deprecated (no integrated Wi-Fi radio) and is not a "
+        "HomecoreOS firmware target. Choose a Wi-Fi-capable board.")
+endif()
+
 # Compile-time board capability profile. The canonical JSON registry is
 # generated into this build directory for the exact CONFIG_HOMECORE_BOARD_SLUG,
 # so a firmware image can never use another board's radio limits or roles.
@@ -34,13 +44,10 @@ set(HC_REQUIRES
     esp_timer
 )
 
-if(NOT IDF_TARGET STREQUAL "esp32h2")
-    # ESP-NOW (esp_now.h / esp_now_* symbols) is built into the esp_wifi
-    # component in ESP-IDF v5.x; there is no separate "esp_now" component, and
-    # requiring one makes CMake fail to resolve the component for every Wi-Fi
-    # target while the H2 build still passes.
-    list(APPEND HC_REQUIRES esp_wifi)
-endif()
+# ESP-NOW (esp_now.h / esp_now_* symbols) is built into the esp_wifi
+# component in ESP-IDF v5.x; there is no separate "esp_now" component. Every
+# remaining target is Wi-Fi capable, so the dependency is unconditional.
+list(APPEND HC_REQUIRES esp_wifi)
 
 if(NOT IDF_TARGET STREQUAL "esp32s2")
     list(APPEND HC_REQUIRES bt)
@@ -56,6 +63,8 @@ idf_component_register(
         "ble_protocol_logic.c"
         "provisioning_logic.c"
         "pairing_client.c"
+        "pairing_logic.c"
+        "runtime_health.c"
         "io_manager.c"
         "io_state_logic.c"
         "sensor_driver_logic.c"

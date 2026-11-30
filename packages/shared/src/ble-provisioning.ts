@@ -119,11 +119,9 @@ export function supportsBleProvisioningForBoard(
   const supportsWifi =
     typeof board.supports_wifi === "boolean"
       ? board.supports_wifi
-      : board.slug === "esp32-h2-devkitm-1"
-        ? false
-        : chip
-          ? chipSupportsIntegratedWifi(chip)
-          : true;
+      : chip
+        ? chipSupportsIntegratedWifi(chip)
+        : true;
 
   const supportsBleWifiProvisioning =
     typeof board.supports_ble_wifi_provisioning === "boolean"

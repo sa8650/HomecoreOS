@@ -209,15 +209,16 @@ without Wi-Fi can neither host Nodes nor join a Controller.
 | esp8684-devkitm-1 | esp32c2 | ESP8684-MINI-1-N4 | yes | Controller + Node | catalog_only |
 | esp32-s2-devkitc-1 | esp32s2 | ESP32-S2-SOLO-2-N4R2 | yes | Controller + Node | catalog_only |
 | esp32-devkitc-v4 | esp32 | ESP32-WROOM-32E | yes | Controller + Node | catalog_only |
-| esp32-h2-devkitm-1 | esp32h2 | ESP32-H2-MINI-1-N4 | **no** | not supported (no Wi-Fi radio) | catalog_only |
+| esp32-h2-devkitm-1 | esp32h2 | ESP32-H2-MINI-1-N4 | **no** | not supported (no Wi-Fi radio) | **unsupported** (deprecated, no longer offered) |
 | nodemcu-esp8266 | esp8266 | ESP8266EX (ESP-12E) | yes | not supported (outside the ESP-IDF v5 image) | catalog_only |
 
 **Recommendation: ESP32-S3-WROOM-1 N16R8** (`esp32-s3-devkitc-1-n16r8`) for every Controller and
 Node — it is the only board with `firmware_supported` status, has Wi-Fi + BLE for dual-transport
 provisioning, 16 MB flash / 8 MB octal PSRAM for the dual-OTA layout, and enough headroom for the
 ESP-NOW peer table. The other Wi-Fi boards are valid Nodes and Controllers in the catalog, but ship
-as `catalog_only` until each gets a firmware build in CI. ESP32-H2 must stay Controller-less (no
-Wi-Fi), and ESP8266 remains a separate legacy layer.
+as `catalog_only` until each gets a firmware build in CI. ESP32-H2 is deprecated: it has no Wi-Fi
+radio, so it is neither offered in the catalog nor built by CI (its stored board row, projects and
+history are kept, and `firmware_status` is `unsupported`), and ESP8266 remains a separate legacy layer.
 
 ## 9. The ten testing scenarios
 
@@ -235,7 +236,7 @@ Wi-Fi), and ESP8266 remains a separate legacy layer.
 | 10 | Firmware link state machine: link/loss/reconnect/standalone/return, command dedupe, role guards | `firmware/test/test_role_logic.c` (13 functions), run in `build-firmware.yml` |
 
 Additionally: `npm run db:verify` (schema snapshot), `firmware/scripts/verify_firmware_image.py
---verify-board-overlays firmware/boards` (21 board overlays), and the full existing suites.
+--verify-board-overlays firmware/boards` (20 board overlays), and the full existing suites.
 
 ## 10. Command delivery to a linked Node (ESP-NOW relay)
 
@@ -280,7 +281,7 @@ Limits, stated plainly:
   tests for every hardware-independent module, (b) a `-fsyntax-only` pass of `role_runtime.c`,
   `espnow_link.c`, `mqtt_manager.c`, `main.c`, `nvs_store.c` and `pairing_client.c` against
   ESP-IDF-shaped stub headers (the stubs were scratch files and are not part of the repository),
-  and (c) the CI matrix (21 boards, IDF v5.4/v5.5.2) which is the real compiler gate. **No
+  and (c) the CI matrix (20 boards, IDF v5.4/v5.5.2) which is the real compiler gate. **No
   hardware has run this yet.**
 - The ESP-NOW transport uses the standard IDF v5 API (`esp_now_init`, `esp_now_register_recv_cb`,
   `esp_now_peer_info_t`, `esp_now_send`); its runtime behaviour (RSSI, channel hopping, maximum

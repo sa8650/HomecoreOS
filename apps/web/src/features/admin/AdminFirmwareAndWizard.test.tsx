@@ -139,18 +139,37 @@ describe("Multi-Board Admin Firmware, Board Metadata & Wizard UX", () => {
 
   it("renders board compat badges on AdminBoardsPage including GPIO28 and No Wi-Fi", async () => {
     const rawC5 = VERIFIED_BOARD_CATALOG.find((b) => b.slug === "esp32-c5-devkitc-1")!;
-    const rawH2 = VERIFIED_BOARD_CATALOG.find((b) => b.slug === "esp32-h2-devkitm-1")!;
     const c5 = {
       ...rawC5,
       ...resolveBoardFirmwareCompatibility(rawC5),
       id: "b-c5",
       is_available: true,
     } as BoardProfileItem;
-    const h2 = {
-      ...rawH2,
-      ...resolveBoardFirmwareCompatibility(rawH2),
+    // ESP32-H2 is deprecated and no longer in the catalog, but retained board
+    // records must still render in the admin view (legacy row, not selectable).
+    const legacyH2: BoardProfileItem = {
       id: "b-h2",
-      is_available: true,
+      slug: "esp32-h2-devkitm-1",
+      manufacturer: "Espressif",
+      model: "ESP32-H2-DevKitM-1",
+      revision: "v1.2",
+      chip_family: "esp32h2",
+      chip_variant: "ESP32-H2-MINI-1-N4",
+      flash_size_mb: 4,
+      psram_size_mb: 0,
+      catalog_category: "official_espressif",
+      series: "ESP32-H2",
+      verification_status: "verified",
+      firmware_status: "unsupported",
+      is_available: false,
+      supports_wifi: false,
+      supports_ble: true,
+      supports_ble_wifi_provisioning: false,
+      gpio_definitions: [],
+    };
+    const h2 = {
+      ...legacyH2,
+      ...resolveBoardFirmwareCompatibility(legacyH2),
     } as BoardProfileItem;
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {

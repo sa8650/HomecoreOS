@@ -789,7 +789,7 @@ describe("Smart Home Planner page", () => {
         ["Rooms", "4"],
         ["Devices", "30"],
         ["Controller connections", "28"],
-        ["Boards checked", "11"],
+        ["Boards checked", "10"],
         ["Boards that fit", "10"],
         ["Published firmware", "1"],
       ]) {
@@ -893,15 +893,14 @@ describe("Smart Home Planner page", () => {
       )
         .getAllByRole("row")
         .slice(1);
-      expect(boardRows).toHaveLength(11);
+      expect(boardRows).toHaveLength(10);
       expect(boardRows[0]).toHaveTextContent("ESP32-S3-DevKitC-1 N16R8");
       expect(boardRows[0]).toHaveTextContent("Ready");
       expect(boardRows[0]).toHaveTextContent("Fits on 2 controllers");
-      // A board with enough pins but no Wi-Fi is not presented as fitting.
-      const h2 = boardRows.find((row) => row.textContent?.includes("ESP32-H2-DevKitM-1"))!;
-      expect(h2).toHaveTextContent("Not supported");
-      expect(h2).toHaveTextContent("No Wi-Fi, cannot connect to HomecoreOS");
-      expect(h2).not.toHaveTextContent(/Fits on/);
+      // Deprecated ESP32-H2 is no longer evaluated at all.
+      expect(
+        boardRows.some((row) => row.textContent?.includes("ESP32-H2-DevKitM-1"))
+      ).toBe(false);
       expected.evaluatedBoards.forEach((board, index) => {
         expect(boardRows[index]).toHaveTextContent(board.model);
         expect(boardRows[index]).toHaveTextContent(board.fit);

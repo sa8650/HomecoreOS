@@ -47,10 +47,19 @@ describe("Project Template Registry & Attendly Board Compatibility", () => {
     expect(normalizeFirmwareFamily(undefined)).toBe("homecoreos");
   });
 
-  it("explicitly rejects ESP8266 and ESP32-H2 boards", () => {
-    const h2 = ALL_CATALOG_BOARDS.find((b) => b.slug === "esp32-h2-devkitm-1");
-    expect(h2).toBeDefined();
-    const h2Eval = evaluateBoardForProjectTemplate(h2!, ATTENDLY_PROJECT_TEMPLATE);
+  it("no longer offers ESP32-H2 for Attendly and still rejects ESP8266", () => {
+    /* The ESP32-H2 left the catalogue entirely (no Wi-Fi radio, deprecated), so
+     * it cannot even be selected for an Attendly project. The gate is still
+     * tested against a legacy record whose chip family is recognised. */
+    expect(ALL_CATALOG_BOARDS.some((b) => b.slug === "esp32-h2-devkitm-1")).toBe(false);
+    const legacyH2 = {
+      ...ALL_CATALOG_BOARDS[0]!,
+      slug: "esp32-h2-devkitm-1",
+      chip_family: "esp32h2",
+      supports_wifi: false,
+      supports_ble: true,
+    };
+    const h2Eval = evaluateBoardForProjectTemplate(legacyH2, ATTENDLY_PROJECT_TEMPLATE);
     expect(h2Eval.compatible).toBe(false);
     expect(h2Eval.reasons.join(" ")).toMatch(/ESP32-H2|Wi-Fi/i);
 
@@ -62,9 +71,7 @@ describe("Project Template Registry & Attendly Board Compatibility", () => {
   });
 
   it("produces conflict-free default pin maps for all 20 compatible Wi-Fi ESP32 catalog boards", () => {
-    const compatibleBoards = ALL_CATALOG_BOARDS.filter(
-      (b) => b.slug !== "esp32-h2-devkitm-1" && b.slug !== "nodemcu-esp8266"
-    );
+    const compatibleBoards = ALL_CATALOG_BOARDS.filter((b) => b.slug !== "nodemcu-esp8266");
     expect(compatibleBoards).toHaveLength(20);
 
     for (const board of compatibleBoards) {
