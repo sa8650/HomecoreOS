@@ -104,6 +104,11 @@ static int64_t s_clock_anchor_epoch_s = 0;
 static uint32_t s_clock_anchor_uptime_ms = 0;
 static bool s_clock_trusted = false;
 
+/** Milliseconds since boot; the only clock the board has before it syncs. */
+static uint32_t monotonic_ms(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000LL);
+}
+
 /** Current best estimate of Unix time; 0 when the board has no anchor at all. */
 static int64_t wall_clock_epoch_s(void) {
     if (s_clock_anchor_epoch_s <= 0) return 0;
@@ -118,10 +123,6 @@ static void anchor_clock_from_server(int64_t server_epoch_s) {
     s_clock_anchor_epoch_s = server_epoch_s;
     s_clock_anchor_uptime_ms = monotonic_ms();
     s_clock_trusted = true;
-}
-
-static uint32_t monotonic_ms(void) {
-    return (uint32_t)(esp_timer_get_time() / 1000LL);
 }
 
 static bool time_reached(uint32_t now_ms, uint32_t deadline_ms) {
@@ -670,7 +671,10 @@ static void enqueue_offline_decision(const hc_access_scan_decision_t *dec) {
         }
     } else {
         ESP_LOGE(TAG, "Offline queue rejected the tap (%d)", (int)queued);
-        hc_access_display_render_if_changed(dec->line1 ? dec->line1 : "Queue Full",
+        /* `dec->line1` is an inline array, so it is never NULL; an unset label
+         * is an empty string. (Testing an array against NULL is always true and
+         * ESP-IDF rejects it outright with -Werror=address.) */
+        hc_access_display_render_if_changed(dec->line1[0] != '\0' ? dec->line1 : "Queue Full",
                                             "Sync Needed");
     }
 }

@@ -17,12 +17,18 @@ from unittest import mock
 import verify_access_locking as verifier
 
 
-def check(body: str, filename: str = "access_main.c") -> list[verifier.Finding]:
-    """Run the per-file checks over a snippet without touching the real tree."""
+def check(
+    body: str,
+    filename: str = "access_main.c",
+    tree_array_members: set[str] | None = None,
+) -> list[verifier.Finding]:
+    """Run both per-file checks over a snippet without touching the real tree."""
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / filename
         path.write_text(body, encoding="utf-8")
-        return verifier.check_source(path)
+        return verifier.check_source(path) + verifier.check_compilability(
+            path, tree_array_members
+        )
 
 
 class ReentrantLockTests(unittest.TestCase):
@@ -198,6 +204,73 @@ class HeaderContractTests(unittest.TestCase):
             with mock.patch.object(verifier, "ACCESS_MAIN", Path(tmp)):
                 findings = verifier.check_headers()
             self.assertEqual(findings, [])
+
+
+class CompilabilityTests(unittest.TestCase):
+    """The two error classes only ESP-IDF reports, now caught statically."""
+
+    def test_reports_use_before_definition(self) -> None:
+        # This shipped once: monotonic_ms() was defined 20 lines below its use.
+        findings = check(
+            """
+            static int64_t wall_clock(void) {
+                return monotonic_ms() / 1000;
+            }
+            static uint32_t monotonic_ms(void) {
+                return 42;
+            }
+            """
+        )
+        self.assertTrue(any("before it is defined" in f.message for f in findings))
+
+    def test_accepts_a_forward_declaration(self) -> None:
+        findings = check(
+            """
+            static uint32_t monotonic_ms(void);
+            static int64_t wall_clock(void) {
+                return monotonic_ms() / 1000;
+            }
+            static uint32_t monotonic_ms(void) {
+                return 42;
+            }
+            """
+        )
+        self.assertEqual(findings, [])
+
+    def test_reports_array_tested_against_null(self) -> None:
+        # `dec->line1 ? dec->line1 : "..."` -> -Werror=address on every board.
+        findings = check(
+            """
+            static void show(const hc_access_scan_decision_t *dec) {
+                render(dec->line1 ? dec->line1 : "Queue Full", "Sync Needed");
+            }
+            """,
+            tree_array_members={"line1"},
+        )
+        self.assertTrue(any("always true" in f.message for f in findings))
+
+    def test_accepts_first_byte_test(self) -> None:
+        findings = check(
+            """
+            static void show(const hc_access_scan_decision_t *dec) {
+                render(dec->line1[0] != '\\0' ? dec->line1 : "Queue Full", "Sync");
+            }
+            """,
+            tree_array_members={"line1"},
+        )
+        self.assertEqual(findings, [])
+
+    def test_accepts_null_check_on_a_pointer_parameter(self) -> None:
+        # access_display.c does this legitimately: `const char *line1` can be NULL.
+        findings = check(
+            """
+            void hc_access_display_render(const char *line1, const char *line2) {
+                const char *a = line1 ? line1 : "";
+                (void)a;
+            }
+            """
+        )
+        self.assertEqual(findings, [])
 
 
 class MainTests(unittest.TestCase):

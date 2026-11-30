@@ -23,6 +23,14 @@ enforces the rule statically over every C file in `firmware/access/main`:
   3. The mutex is never replaced with a recursive one to paper over (1): the
      bridge must create it with `xSemaphoreCreateMutex()`.
 
+It also checks the two compile errors that only ESP-IDF reports and that cost a
+full 20-board matrix run to discover:
+
+  4. No static function is called above its definition without a forward
+     declaration (an implicit declaration, which `-Werror` rejects).
+  5. No array is compared against NULL (`-Werror=address`); the check is always
+     true, and that is always a bug in the intent rather than the syntax.
+
 The checks are deliberately syntactic rather than a full parser. Every rule maps
 to a mistake that has a plausible-looking shape, and the messages name the
 offending function and line so the fix is obvious.
@@ -288,13 +296,164 @@ def check_headers() -> list[Finding]:
     return findings
 
 
+def collect_array_members() -> set[str]:
+    """Every `char name[...]` declared anywhere in the access tree.
+
+    Struct members are overwhelmingly declared in the headers, so a per-file scan
+    misses exactly the case that broke the build (`dec->line1`, declared in
+    `access_logic.h`, tested for NULL in `access_main.c`).
+
+    Only declarations are collected, never parameters: `const char *line1` and
+    `char line1[32]` can share a name in different scopes, and treating the
+    pointer parameter as an array would flag correct NULL checks.
+    """
+    members: set[str] = set()
+    declaration_re = re.compile(r"\bchar\s+(\w+)\s*\[[^\]]*\]\s*;")
+    for path in sorted(ACCESS_MAIN.glob("*.h")) + sorted(ACCESS_MAIN.glob("*.c")):
+        code = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+        for match in declaration_re.finditer(code):
+            members.add(match.group(1))
+    return members
+
+
+def collect_pointer_names() -> set[str]:
+    """Every name ever declared as `char *` anywhere in the access tree.
+
+    A struct member declared `const char *ssid` is checked for NULL legitimately.
+    Whether a name is a pointer cannot be decided from one file, so the whole tree
+    contributes.
+    """
+    names: set[str] = set()
+    for path in sorted(ACCESS_MAIN.glob("*.h")) + sorted(ACCESS_MAIN.glob("*.c")):
+        code = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+        for match in re.finditer(r"\bchar\s*(?:const\s*)?\*\s*(\w+)", code):
+            names.add(match.group(1))
+    return names
+
+
+def check_compilability(
+    path: Path,
+    tree_array_members: set[str] | None = None,
+    tree_pointer_names: set[str] | None = None,
+) -> list[Finding]:
+    """Catch the error classes only the ESP-IDF compiler reports.
+
+    Both shipped once and each cost a full 20-board matrix run to discover. They
+    are cheap to detect statically, so they belong here rather than in the build.
+    """
+    findings: list[Finding] = []
+    code = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+    lines = code.splitlines()
+
+    # --- Rule 4: use-before-definition among static functions ---------------
+    forward: set[str] = set()
+    for line in lines:
+        match = re.match(r"^\s*static\s+[\w\*\s]+?\b(\w+)\s*\([^;{]*\)\s*;", line)
+        if match:
+            forward.add(match.group(1))
+
+    definitions: dict[str, int] = {}
+    for index, line in enumerate(lines, start=1):
+        match = re.match(r"^\s*static\s+[\w\*\s]+?\b(\w+)\s*\([^;]*\)\s*\{", line)
+        if match:
+            definitions.setdefault(match.group(1), index)
+
+    for name, def_line in definitions.items():
+        if name in forward:
+            continue
+        for index, line in enumerate(lines, start=1):
+            if index >= def_line:
+                break
+            if re.match(r"^\s*static\b", line):
+                continue
+            if re.search(rf"\b{re.escape(name)}\s*\(", line):
+                findings.append(
+                    Finding(
+                        path,
+                        index,
+                        f"{name}() is called before it is defined and has no forward "
+                        f"declaration; ESP-IDF rejects this as an implicit declaration.",
+                    )
+                )
+                break
+
+    # --- Rule 5: an array compared to NULL ---------------------------------
+    array_names: set[str] = set()
+    for line in lines:
+        for match in re.finditer(r"\bchar\s+(\w+)\s*\[[^\]]*\]\s*;", line):
+            array_names.add(match.group(1))
+    if tree_array_members:
+        array_names |= tree_array_members
+
+    # A name that is ever declared as a `char *` is a pointer somewhere, and a
+    # pointer genuinely can be NULL. Struct members like `const char *ssid` live in
+    # headers, so this must be a tree-wide question, not a per-file one: without it
+    # `in->ssid ? in->ssid : ""` in portal_form_logic.c is a false positive.
+    pointer_names: set[str] = set()
+    if tree_pointer_names:
+        pointer_names |= tree_pointer_names
+    for line in lines:
+        for match in re.finditer(r"\bchar\s*\*\s*(\w+)", line):
+            pointer_names.add(match.group(1))
+
+    for index, line in enumerate(lines, start=1):
+        for match in re.finditer(r"\b(\w+)\s*\?\s*\1\s*:", line):
+            name = match.group(1)
+            if name in pointer_names:
+                continue
+            if name in array_names:
+                findings.append(
+                    Finding(
+                        path,
+                        index,
+                        f"'{name}' is an array, so testing it against NULL is always true; "
+                        f"ESP-IDF rejects this with -Werror=address. Test its first byte "
+                        f"instead.",
+                    )
+                )
+        for match in re.finditer(r"(\w+)->(\w+)\s*\?\s*\1->\2\s*:", line):
+            field = match.group(2)
+            if field in pointer_names:
+                continue
+            if field in array_names:
+                findings.append(
+                    Finding(
+                        path,
+                        index,
+                        f"'{match.group(1)}->{field}' is an array, so testing it against "
+                        f"NULL is always true; test its first byte instead.",
+                    )
+                )
+    return findings
+
+
 def collect_findings() -> list[Finding]:
-    """Every lock-discipline finding in the access firmware tree."""
+    """Every finding in the access firmware tree."""
     sources = sorted(ACCESS_MAIN.glob("*.c")) + sorted(ACCESS_MAIN.glob("*.h"))
     findings: list[Finding] = []
+    tree_array_members = collect_array_members()
+    tree_pointer_names = collect_pointer_names()
     for path in sources:
         findings.extend(check_source(path))
+        if path.suffix == ".c":
+            findings.extend(check_compilability(path, tree_array_members, tree_pointer_names))
     findings.extend(check_headers())
+
+    # The same two compile-only error classes occur in the shared firmware, which
+    # the other workflow builds; checking it here costs nothing and covers it.
+    shared_main = REPO_ROOT / "firmware" / "main"
+    if shared_main.exists():
+        shared_sources = sorted(shared_main.glob("*.h")) + sorted(shared_main.glob("*.c"))
+        shared_arrays: set[str] = set()
+        shared_pointers: set[str] = set()
+        for path in shared_sources:
+            code = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+            for match in re.finditer(r"\bchar\s+(\w+)\s*\[[^\]]*\]\s*;", code):
+                shared_arrays.add(match.group(1))
+            for match in re.finditer(r"\bchar\s*(?:const\s*)?\*\s*(\w+)", code):
+                shared_pointers.add(match.group(1))
+        for path in sorted(shared_main.glob("*.c")):
+            findings.extend(check_compilability(path, shared_arrays, shared_pointers))
 
     # The rule is only meaningful if the lock is actually used somewhere.
     bridge = ACCESS_MAIN / "access_config_bridge.c"
