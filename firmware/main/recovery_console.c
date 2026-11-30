@@ -198,6 +198,42 @@ static int execute_repair(hc_rec_command_t *cmd, char *out, size_t out_cap) {
             );
             break;
 
+        case HC_REC_ACTION_RETRY_PAIRING: {
+            /* Explicit user retry: the supervisor brings the next attempt
+             * forward instead of waiting out its backoff. The message says
+             * precisely which case the user is in, because "retrying" is a lie
+             * when the code is already dead. */
+            const hc_pairing_diagnostics_t *diag = hc_pairing_get_diagnostics();
+            if (!s_cfg->paired && s_cfg->pending_pair_code[0] == '\0') {
+                written = hc_rec_build_error(
+                    "no_pairing_code",
+                    "No pairing code is stored on this board. Generate a new code in HomecoreOS and enter it here.",
+                    out,
+                    out_cap
+                );
+                break;
+            }
+            if (!s_cfg->paired && diag && diag->code_cleared) {
+                written = hc_rec_build_error(
+                    "pairing_code_cleared",
+                    "HomecoreOS refused the pairing code permanently. Generate a new code in HomecoreOS, then enter it here.",
+                    out,
+                    out_cap
+                );
+                break;
+            }
+            hc_pairing_request_retry();
+            written = hc_rec_build_ack(
+                HC_REC_ACTION_RETRY_PAIRING,
+                s_cfg->paired
+                    ? "Retrying the MQTT/backend verification now."
+                    : "Retrying the pairing claim now with the code already stored.",
+                out,
+                out_cap
+            );
+            break;
+        }
+
         case HC_REC_ACTION_RESTART: {
             /* A repair over a local transport ends with a clean restart. Leave
              * Recovery Mode on the way out: the reboot must come back as the
@@ -249,12 +285,35 @@ static int execute_repair(hc_rec_command_t *cmd, char *out, size_t out_cap) {
                     out_cap
                 );
             } else if (hc_wifi_is_connected()) {
-                written = hc_rec_build_error(
-                    "pairing_failed",
-                    "HomecoreOS rejected the recovery code. Generate a fresh code and try again.",
-                    out,
-                    out_cap
-                );
+                /* Report the stage the pairing client actually observed rather
+                 * than assuming the code was rejected: a 5xx or a timeout keeps
+                 * the code alive and retries by itself. */
+                const hc_pairing_diagnostics_t *diag = hc_pairing_get_diagnostics();
+                if (diag && diag->code_cleared) {
+                    written = hc_rec_build_error(
+                        diag->stage[0] ? diag->stage : "pairing_failed",
+                        diag->message[0]
+                            ? diag->message
+                            : "HomecoreOS refused the recovery code. Generate a fresh code and try again.",
+                        out,
+                        out_cap
+                    );
+                } else if (diag && diag->failing) {
+                    written = hc_rec_build_error(
+                        diag->stage[0] ? diag->stage : "pairing_retrying",
+                        "The code was not used. The controller keeps retrying in the background; "
+                        "check its network or ask for a fresh code if this persists.",
+                        out,
+                        out_cap
+                    );
+                } else {
+                    written = hc_rec_build_error(
+                        "pairing_failed",
+                        "HomecoreOS did not accept the recovery attempt. Generate a fresh code and try again.",
+                        out,
+                        out_cap
+                    );
+                }
             } else {
                 written = hc_rec_build_error(
                     "pairing_offline",
@@ -449,7 +508,7 @@ void hc_recovery_console_start(homecore_config_t *cfg) {
     uart_set_baudrate(HC_RECOVERY_UART_PORT, HC_RECOVERY_UART_BAUD);
 #endif
 
-    if (xTaskCreate(recovery_console_task, "hc_recovery", 4096, NULL, 2, NULL) != pdPASS) {
+    if (xTaskCreate(recovery_console_task, "hc_recovery", 5120, NULL, 2, NULL) != pdPASS) {
         ESP_LOGW(TAG, "USB recovery console task could not start");
         return;
     }

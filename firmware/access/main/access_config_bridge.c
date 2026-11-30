@@ -5,9 +5,11 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "hc_board_capabilities_selected.h"
 #include "rc522_driver.h"
 #include "role_runtime.h"
+#include "runtime_health.h"
 
 static const char *TAG = "hc_access_cfg";
 
@@ -47,11 +49,22 @@ static int16_t read_pin_field(cJSON *pins_obj, const char *key, int16_t fallback
     return fallback;
 }
 
-static void apply_hardware_drivers(const hc_access_pin_config_t *pins) {
-    if (hc_access_buzzer_init(pins->buzzer) == ESP_OK) {
-        hc_access_buzzer_play(HC_BUZZER_BOOT_READY);
-    }
-
+/**
+ * Brings up the reader, retrying a module that is not answering yet.
+ *
+ * The MFRC522's 3.3 V rail comes up after the ESP32's on many boards (the
+ * regulator and the bulk capacitors on the module's carrier). Probing the
+ * version register once, immediately after boot, therefore fails on a
+ * *healthy* module often enough that a reader would come up dead until the next
+ * power cycle. Three bounded probes 100 ms apart cost 200 ms once at boot and
+ * remove that whole class of false "no reader" reports.
+ *
+ * A module that still does not answer is reported honestly — as an ERROR with
+ * the concrete checks (3.3 V only, never 5 V; SPI wiring) and as a peripheral
+ * error in the heartbeat, so the failure is visible in HomecoreOS instead of
+ * only on a serial cable.
+ */
+static bool bring_up_rc522(const hc_access_pin_config_t *pins) {
     hc_rc522_pins_t spi_pins = {
         .sck_gpio = pins->rc522_sck,
         .mosi_gpio = pins->rc522_mosi,
@@ -60,11 +73,44 @@ static void apply_hardware_drivers(const hc_access_pin_config_t *pins) {
         .rst_gpio = pins->rc522_rst,
     };
     uint8_t ver = 0;
-    s_rc522_ok = (hc_rc522_init(&spi_pins, &ver) == ESP_OK);
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (hc_rc522_init(&spi_pins, &ver) == ESP_OK) {
+            s_rc522_ver = ver;
+            return true;
+        }
+        if (attempt < 2) vTaskDelay(pdMS_TO_TICKS(100));
+    }
     s_rc522_ver = ver;
+    ESP_LOGE(
+        TAG,
+        "MFRC522 did not answer (version=0x%02X). Power it from 3.3 V only (5 V damages it), "
+        "check SCK=%d MOSI=%d MISO=%d CS=%d RST=%d and the common ground.",
+        ver,
+        pins->rc522_sck,
+        pins->rc522_mosi,
+        pins->rc522_miso,
+        pins->rc522_cs,
+        pins->rc522_rst
+    );
+    hc_runtime_health_note_peripheral_error("rc522_no_response");
+    return false;
+}
+
+static void apply_hardware_drivers(const hc_access_pin_config_t *pins) {
+    if (hc_access_buzzer_init(pins->buzzer) == ESP_OK) {
+        hc_access_buzzer_play(HC_BUZZER_BOOT_READY);
+    } else {
+        /* A silent reader is still a working reader; this is a diagnostic, not
+         * a fault that stops attendance. */
+        hc_runtime_health_note_peripheral_error("buzzer_init_failed");
+    }
+
+    s_rc522_ok = bring_up_rc522(pins);
 
     if (pins->display_type != HC_DISPLAY_NONE) {
-        hc_access_display_init(pins->display_type, pins->display_sda, pins->display_scl);
+        if (hc_access_display_init(pins->display_type, pins->display_sda, pins->display_scl) != ESP_OK) {
+            hc_runtime_health_note_peripheral_error("display_init_failed");
+        }
     } else {
         hc_access_display_deinit();
     }

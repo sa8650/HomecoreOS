@@ -93,11 +93,14 @@ class TestVerifyFirmwareImage(unittest.TestCase):
         finally:
             os.unlink(broken)
 
-    def test_verify_all_21_board_overlays(self) -> None:
+    def test_verify_all_board_overlays(self) -> None:
         boards_dir = os.path.join(FIRMWARE_DIR, "boards")
         res = self.run_cli("--verify-board-overlays", boards_dir)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("Verified 21 ESP-IDF board overlays", res.stdout)
+        # 20 overlays: one per Wi-Fi-capable catalog/capability board. The
+        # deprecated ESP32-H2 overlay was removed together with the rest of its
+        # board definition (it has no Wi-Fi radio and cannot be a firmware target).
+        self.assertIn("Verified 20 ESP-IDF board overlays", res.stdout)
 
     def test_verify_isolated_esp8266_profile(self) -> None:
         profile = os.path.join(FIRMWARE_DIR, "esp8266", "board-profile.json")

@@ -32,6 +32,74 @@ export const SUPPORTED_CHIP_FAMILIES = [
 
 export type ChipFamily = (typeof SUPPORTED_CHIP_FAMILIES)[number];
 
+/**
+ * Chip families that are still *recognised* but are no longer offered.
+ *
+ * Recognition and offer are deliberately separate:
+ *
+ *   - a stored row, a parsed firmware image or an old board record may still
+ *     name one of these families, and it must keep rendering its facts
+ *     (`ChipFamily` therefore keeps them);
+ *   - nothing new may be created, selected, published, flashed or recommended
+ *     with one (`SELECTABLE_CHIP_FAMILIES` removes them from every picker).
+ *
+ * The ESP32-H2 is here because it has no integrated Wi-Fi radio: it can never
+ * run the Smart Things controller role or the Attendly firmware. Deprecating it
+ * is the honest fix for a catalogue entry that produced dead ends. ESP32-H21 and
+ * every other family are unaffected.
+ */
+export const DEPRECATED_CHIP_FAMILIES = ["esp32h2"] as const;
+
+export type DeprecatedChipFamily = (typeof DEPRECATED_CHIP_FAMILIES)[number];
+
+/** True for a chip family that may only appear in existing records. */
+export function isDeprecatedChipFamily(chipFamily: string | null | undefined): boolean {
+  const norm = (chipFamily ?? "").trim().toLowerCase();
+  if (!norm) return false;
+  return (DEPRECATED_CHIP_FAMILIES as readonly string[]).includes(norm);
+}
+
+export type SelectableChipFamily = Exclude<ChipFamily, DeprecatedChipFamily>;
+
+/**
+ * Chip families an operator can choose for a new board or firmware build.
+ *
+ * Written out rather than filtered, so a picker, a zod enum and a build matrix
+ * all read the same literal tuple. The two assertions below keep it in sync
+ * with `SUPPORTED_CHIP_FAMILIES` minus `DEPRECATED_CHIP_FAMILIES`: dropping a
+ * family from this list without deprecating it (or adding a deprecated one
+ * back) is a compile error, not a silent change in what users can install.
+ */
+export const SELECTABLE_CHIP_FAMILIES = [
+  "esp32",
+  "esp32s2",
+  "esp32s3",
+  "esp32s31",
+  "esp32c2",
+  "esp32c3",
+  "esp32c5",
+  "esp32c6",
+  "esp32c61",
+  "esp32h21",
+  "esp32h4",
+  "esp32p4",
+  "esp8266",
+] as const satisfies readonly SelectableChipFamily[];
+
+type AssertNever<T extends never> = T;
+
+/**
+ * Compile-time check: the selectable list is exactly "recognised minus
+ * deprecated". Both aliases are exported so the compiler never erases the
+ * assertion as unused.
+ */
+export type SelectableCoversSupported = AssertNever<
+  Exclude<SelectableChipFamily, (typeof SELECTABLE_CHIP_FAMILIES)[number]>
+>;
+export type SelectableExcludesDeprecated = AssertNever<
+  Extract<(typeof SELECTABLE_CHIP_FAMILIES)[number], DeprecatedChipFamily>
+>;
+
 export function chipFamilyLabel(chipFamily: string): string {
   const norm = chipFamily.trim().toLowerCase();
   if (!norm) return "";

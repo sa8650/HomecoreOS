@@ -56,14 +56,42 @@ bool hc_access_mqtt_consume_hw_test_request(char *out_req_id, size_t max_len) {
     return true;
 }
 
+/**
+ * Coalesces reconnect requests from every caller.
+ *
+ * The Access supervisor asks for a reconnect on every supervision tick while
+ * the broker is unreachable. `esp_mqtt_client_reconnect()` is not the internal
+ * auto-reconnect timer: each call resets the client's wait window and starts a
+ * fresh TLS handshake. Calling it twice a second during an outage meant a
+ * handshake twice a second — continuous radio TX and mbedTLS work on the
+ * reader, which shows up as unexplained heat and as a broker that logs a new
+ * connection attempt every second. At most one nudge per 15 s, at most three
+ * per outage; the client's own reconnect logic owns the link after that.
+ */
+#define HC_MQTT_NUDGE_MIN_INTERVAL_MS 15000U
+#define HC_MQTT_MAX_NUDGES_PER_OUTAGE 3U
+
+static uint32_t s_last_nudge_ms = 0;
+static uint8_t s_nudges_this_outage = 0;
+
 void hc_mqtt_trigger_reconnect(void) {
-    if (s_client && !s_mqtt_connected) {
-        esp_mqtt_client_reconnect(s_client);
+    if (!s_client || s_mqtt_connected) return;
+    if (s_nudges_this_outage >= HC_MQTT_MAX_NUDGES_PER_OUTAGE) return;
+
+    const uint32_t now_ms = monotonic_ms();
+    if (s_last_nudge_ms != 0 &&
+        (uint32_t)(now_ms - s_last_nudge_ms) < HC_MQTT_NUDGE_MIN_INTERVAL_MS) {
+        return;
     }
+    s_last_nudge_ms = now_ms;
+    s_nudges_this_outage++;
+    esp_mqtt_client_reconnect(s_client);
 }
 
 void hc_mqtt_stop(void) {
     s_mqtt_connected = false;
+    s_last_nudge_ms = 0;
+    s_nudges_this_outage = 0;
     if (s_client) {
         esp_mqtt_client_stop(s_client);
         esp_mqtt_client_destroy(s_client);
@@ -278,6 +306,8 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
         case MQTT_EVENT_CONNECTED: {
             s_mqtt_connected = true;
             s_mqtt_link_down = false;
+            s_last_nudge_ms = 0;
+            s_nudges_this_outage = 0;
             s_last_mqtt_error[0] = '\0';
 
             char sub_cmd[224];

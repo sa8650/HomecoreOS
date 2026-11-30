@@ -16,7 +16,7 @@ import {
   RiUploadCloud2Line,
 } from "@remixicon/react";
 import {
-  SUPPORTED_CHIP_FAMILIES,
+  SELECTABLE_CHIP_FAMILIES,
   getBoardSelectionConflictReason,
   inspectEspIdfBinary,
   resolveBoardSelectionBuildConfig,
@@ -706,7 +706,7 @@ export function AdminFirmwarePage({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All Chip Families</SelectItem>
-              {SUPPORTED_CHIP_FAMILIES.map((chip) => (
+              {SELECTABLE_CHIP_FAMILIES.map((chip) => (
                 <SelectItem key={chip} value={chip}>
                   {chip.toUpperCase()}
                 </SelectItem>

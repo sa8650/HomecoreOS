@@ -99,6 +99,29 @@ static void init_recovery_button(void) {
     gpio_config(&btn_cfg);
 }
 
+static bool boot_button_pressed(void) {
+    return gpio_get_level((gpio_num_t)HOMECORE_BOOT_BUTTON_GPIO) == 0;
+}
+
+/**
+ * Samples the BOOT button *after* it has been configured as a pulled-up input.
+ *
+ * The previous Access image read the pin before `init_recovery_button()`, i.e.
+ * before the internal pull-up existed. On a board whose BOOT/strap pin is not
+ * externally pulled up (several compact ESP32-C3/C6 modules are not) that read
+ * returns 0 and the board booted into Recovery Mode on every single power-up:
+ * BLE and the setup AP stayed up forever (radio coexistence = continuous extra
+ * current and heat) and every pairing attempt carried a physical-confirmation
+ * token the Worker rejects. A real press still reads 0, twice, 200 ms apart;
+ * a floating pin reads 1 once the pull-up is enabled.
+ */
+static bool boot_button_held_at_start(void) {
+    init_recovery_button();
+    if (!boot_button_pressed()) return false;
+    vTaskDelay(pdMS_TO_TICKS(200));
+    return boot_button_pressed();
+}
+
 static void note_backend_result(esp_err_t err) {
     s_backend_ok = (err == ESP_OK);
     if (s_backend_ok) {
@@ -300,6 +323,25 @@ static void publish_access_snapshot(bool wifi_connected, const char *ip_str, boo
     hc_copy_str(snap.provisioning_stage, sizeof(snap.provisioning_stage),
                 hc_access_stage_name(progress.stage));
 
+    /* Why the claim/MQTT/backend step failed, from the pairing client. Without
+     * this the local page could only say "not verified", which is the same
+     * message for an expired code, a refused broker login and a dead uplink. */
+    const hc_pairing_diagnostics_t *pdiag = hc_pairing_get_diagnostics();
+    if (pdiag) {
+        snap.pairing_failing = pdiag->failing;
+        snap.pairing_code_cleared = pdiag->code_cleared;
+        snap.pairing_http_status = pdiag->http_status;
+        snap.pairing_attempts = (unsigned)pdiag->attempt_count;
+        hc_copy_str(snap.pairing_stage, sizeof(snap.pairing_stage), pdiag->stage);
+        hc_copy_str(snap.pairing_reason, sizeof(snap.pairing_reason), pdiag->reason);
+        hc_copy_str(
+            snap.pairing_message,
+            sizeof(snap.pairing_message),
+            pdiag->message[0] ? pdiag->message : pdiag->firmware_message
+        );
+        snap.pairing_retry_supported = !pdiag->code_cleared;
+    }
+
     hc_recovery_publish_snapshot(&snap);
 }
 
@@ -469,15 +511,24 @@ static void attempt_pairing_claim(uint32_t now_ms, const char *ip_str) {
     ESP_LOGW(TAG, "Pairing claim failed; retrying in %u ms", (unsigned)backoff);
     if (hc_ble_prov_is_active()) {
         const bool still_has_code = (strlen(s_config.pending_pair_code) == 6);
+        const hc_pairing_diagnostics_t *diag = hc_pairing_get_diagnostics();
+        char msg[128];
+        if (still_has_code) {
+            /* Name the failing stage: "did not accept yet" hid the difference
+             * between a code the Worker refused transiently and a broker/network
+             * problem the user could have fixed. */
+            snprintf(msg, sizeof(msg), "Not verified yet (%s): %s Retrying in %u s.",
+                     (diag && diag->stage[0]) ? diag->stage : "pairing",
+                     (diag && diag->message[0]) ? diag->message : "HomecoreOS did not answer.",
+                     (unsigned)(backoff / 1000U));
+        } else {
+            snprintf(msg, sizeof(msg), "%s",
+                     (diag && diag->message[0])
+                         ? diag->message
+                         : "Pairing code rejected or expired. Generate a new code in HomecoreOS.");
+        }
         hc_ble_prov_update_status(
-            still_has_code ? "pairing" : "error",
-            true,
-            false,
-            false,
-            ip_str,
-            still_has_code ? "HomecoreOS did not accept the pairing request yet; retrying"
-                           : "Pairing code rejected or expired. Generate a new code in HomecoreOS"
-        );
+            still_has_code ? "pairing" : "error", true, false, false, ip_str, msg);
     }
 }
 
@@ -495,10 +546,9 @@ void app_main(void) {
     hc_nvs_ensure_identity_key(&s_config);
     hc_nvs_ensure_setup_pin(&s_config);
 
-    init_recovery_button();
     hc_prov_button_tracker_reset(&s_btn_tracker);
 
-    bool boot_held_at_start = (gpio_get_level((gpio_num_t)HOMECORE_BOOT_BUTTON_GPIO) == 0);
+    const bool boot_held_at_start = boot_button_held_at_start();
     hc_prov_boot_input_t boot_in = {
         .has_wifi = (HC_BOARD_HAS_WIFI != 0),
         .has_ble = (HC_BOARD_HAS_BLE_PROVISIONING != 0),
@@ -519,7 +569,11 @@ void app_main(void) {
          * of silently dropping the physical confirmation. */
         s_config.physical_confirmed = true;
         s_config.recovery_mode = true;
-        hc_copy_str(s_config.confirm_method, sizeof(s_config.confirm_method), "boot_button");
+        /* The Worker's physicalConfirmationMethod enum is
+         * button_press|local_portal|ble_recovery|recovery_console. The old
+         * `boot_button` token failed the whole request during validation, so
+         * the board was told "pairing failed" with no usable reason. */
+        hc_copy_str(s_config.confirm_method, sizeof(s_config.confirm_method), "button_press");
         hc_nvs_save_config(&s_config);
     }
 
@@ -552,6 +606,10 @@ void app_main(void) {
     bool prev_wifi_connected = false;
     bool prev_mqtt_connected = false;
 
+    /* The heartbeat reports this loop's remaining stack; it is the task whose
+     * overflow would take the reader down. */
+    hc_runtime_health_bind_task();
+
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(500));
         uint32_t now_ms = monotonic_ms();
@@ -567,7 +625,7 @@ void app_main(void) {
 
         /* 1. Physical BOOT button: 3s..10s release = recovery, >=10s = factory
          *    reset. Ordinary repair never requires the 10s reset. */
-        bool btn_pressed = (gpio_get_level((gpio_num_t)HOMECORE_BOOT_BUTTON_GPIO) == 0);
+        bool btn_pressed = boot_button_pressed();
         bool just_armed = false;
         hc_prov_boot_btn_action_t btn_act = hc_prov_button_step(
             &s_btn_tracker,
@@ -586,7 +644,7 @@ void app_main(void) {
         } else if (btn_act == HC_BOOT_BTN_RECOVERY) {
             s_config.recovery_mode = true;
             s_config.physical_confirmed = true;
-            hc_copy_str(s_config.confirm_method, sizeof(s_config.confirm_method), "boot_button");
+            hc_copy_str(s_config.confirm_method, sizeof(s_config.confirm_method), "button_press");
             hc_nvs_save_config(&s_config);
             enter_recovery_mode();
         }
@@ -748,6 +806,16 @@ void app_main(void) {
          * publish before the cloud work so it never shows a stale stage. */
         publish_access_snapshot(true, ip_str, hc_mqtt_is_connected());
 
+        /* 8a. An explicit user retry (local page, BLE console, recovery
+         *     console) brings the next claim forward. Only the user's own
+         *     request does this: automatic retries keep their backoff so a
+         *     flapping uplink cannot turn into a request flood. */
+        if (hc_pairing_take_retry_request()) {
+            s_pair_next_try_ms = 0;
+            s_pair_retry_count = 0;
+            ESP_LOGI(TAG, "Pairing retry requested by the user");
+        }
+
         /* 9. Pairing. A never-paired board with a queued code claims it with
          *    bounded backoff; a paired board starts MQTT. Neither closes the
          *    temporary interfaces — that requires verification below. */
@@ -791,6 +859,7 @@ void app_main(void) {
                 note_backend_result(hb);
                 if (hb == ESP_OK && s_config.paired && mqtt_now) {
                     ESP_LOGI(TAG, "Board verified by HomecoreOS (MQTT + backend); closing temporary interfaces");
+                    hc_pairing_note_verified();
                     complete_provisioning_session("paired", ip_str);
                 } else if (hb == ESP_OK && !need_mqtt && s_config.paired) {
                     /* Wi-Fi-only repair on an already-paired board: the
@@ -834,6 +903,13 @@ void app_main(void) {
                                       ? mqtt_err
                                       : "MQTT authentication or broker connection failed";
                 ESP_LOGE(TAG, "Pairing claimed but MQTT did not authenticate: %s", msg);
+                /* Keep the pairing code (it was accepted) and publish *this*
+                 * stage: a user who sees "pairing code rejected" for a broker
+                 * credential problem generates new codes forever. */
+                hc_pairing_note_mqtt_failure(
+                    "mqtt_auth_failed",
+                    (mqtt_err && strlen(mqtt_err) > 0) ? mqtt_err : "MQTT connect failed or timed out"
+                );
                 if (hc_ble_prov_is_active()) {
                     hc_ble_prov_update_status(
                         hc_access_stage_ble_state(HC_ACCESS_STAGE_MQTT_FAILED),

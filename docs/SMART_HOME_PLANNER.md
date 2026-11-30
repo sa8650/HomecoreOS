@@ -91,7 +91,7 @@ documentation link or drawing.
 | `engine.ts` | Runs the stages in order and assembles the result |
 
 The engine is pure: the same requirements and the same records always give the
-same result. Analyzing 11 boards takes a few milliseconds.
+same result. Analyzing 10 boards takes a few milliseconds.
 
 ### Stages
 

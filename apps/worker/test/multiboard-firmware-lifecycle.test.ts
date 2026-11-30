@@ -46,7 +46,7 @@ describe("Multi-Board Firmware Compatibility, Release Lifecycle, Verification, R
     return app.fetch(new Request(`https://homecore.local${path}`, init), env);
   }
 
-  it("verifies all 11 boards, admin release/attach/verify/rollback, strict OTA filtering, X-Homecore guards, and board-specific recovery", async () => {
+  it("verifies all 10 boards, admin release/attach/verify/rollback, strict OTA filtering, X-Homecore guards, and board-specific recovery", async () => {
     const bootRes = await req("/api/admin/auth/bootstrap", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -72,7 +72,7 @@ describe("Multi-Board Firmware Compatibility, Release Lifecycle, Verification, R
     expect(regRes.status).toBe(201);
     const userCookie = extractCookie(regRes, "hc_user_session");
 
-    // 1. Validate migration 0009 compatibility metadata across all 11 cataloged boards
+    // 1. Validate migration 0009 compatibility metadata across all 10 cataloged boards
     const boardsRes = await req("/api/admin/boards", {
       headers: { Cookie: adminCookie },
     });
@@ -106,7 +106,12 @@ describe("Multi-Board Firmware Compatibility, Release Lifecycle, Verification, R
     }
     expect(bySlug.get("esp32-s3-devkitc-1-n16r8")!.firmware_status).toBe("firmware_supported");
     expect(bySlug.get("esp32-c5-devkitc-1")!.firmware_status).toBe("catalog_only");
-    expect(bySlug.get("esp32-h2-devkitm-1")!.supports_wifi).toBe(false);
+    /* ESP32-H2 is deprecated: kept for history, hidden from the catalogue. */
+    expect(bySlug.get("esp32-h2-devkitm-1")).toMatchObject({
+      is_available: false,
+      firmware_status: "unsupported",
+      supports_wifi: false,
+    });
 
     const s3N16Board = bySlug.get("esp32-s3-devkitc-1-n16r8")!;
     const xiaoS3Board = bySlug.get("seeed-xiao-esp32s3")!;
@@ -274,7 +279,15 @@ describe("Multi-Board Firmware Compatibility, Release Lifecycle, Verification, R
 
     const xiaoCtrl = await createCtrl("XIAO Relay", xiaoS3Board.id);
     const c5Ctrl = await createCtrl("C5 Gateway", c5Board.id);
-    const h2Ctrl = await createCtrl("H2 Thread Node", h2Board.id);
+    /* A deprecated board cannot host a new controller (its record is kept, its
+     * provisioning is refused). */
+    const h2Refused = await req("/api/board-instances", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: userCookie },
+      body: JSON.stringify({ name: "H2 Thread Node", boardProfileId: h2Board.id }),
+    });
+    expect(h2Refused.status).toBeGreaterThanOrEqual(400);
+    expect(h2Refused.status).toBeLessThan(500);
 
     // Check board-specific offline recovery instructions before pairing
     const listBeforePair = await req("/api/board-instances", { headers: { Cookie: userCookie } });
@@ -287,11 +300,8 @@ describe("Multi-Board Firmware Compatibility, Release Lifecycle, Verification, R
       }>;
     }).controllers;
     const listedC5 = listedCtrls.find((c) => c.id === c5Ctrl.controller.id)!;
-    const listedH2 = listedCtrls.find((c) => c.id === h2Ctrl.controller.id)!;
     expect(listedC5.board_compat?.boot_button_gpio).toBe(28);
     expect(listedC5.offline_recovery_instructions?.join(" ")).toContain("GPIO28");
-    expect(listedH2.board_compat?.supports_wifi).toBe(false);
-    expect(listedH2.offline_recovery_instructions?.join(" ")).toContain("no integrated Wi-Fi");
 
     // Pair XIAO S3 controller & send heartbeat with reported board + flash telemetry
     const xiaoPairRes = await req("/api/device/pair", {

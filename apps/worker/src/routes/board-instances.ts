@@ -479,6 +479,17 @@ export function createBoardInstanceRoutes() {
         hosted_node_ids: role === "controller" ? (hostedNodeIdsByCtrl.get(id) ?? []) : [],
         reported_nodes: reportedNodes,
         espnow_telemetry: espnowTel,
+        /* Sanitized pairing failure reported in the heartbeat (stage, reason,
+         * HTTP status, message) plus the volatile health facts. Both are null
+         * when the board has nothing to report. */
+        pairing_diagnostics:
+          ctrl.pairing_diagnostics && typeof ctrl.pairing_diagnostics === "object"
+            ? ctrl.pairing_diagnostics
+            : null,
+        health_telemetry:
+          ctrl.health_telemetry && typeof ctrl.health_telemetry === "object"
+            ? ctrl.health_telemetry
+            : null,
         role_changed_at: ctrl.role_changed_at ?? null,
         node_last_linked_at: ctrl.node_last_linked_at ?? null,
         // Binding state and live connectivity are deliberately separate.

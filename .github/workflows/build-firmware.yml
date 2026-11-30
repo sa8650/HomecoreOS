@@ -50,6 +50,7 @@ jobs:
           gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_sensor_driver_logic.c firmware/main/sensor_driver_logic.c -lm -o /tmp/test_sensor_driver_logic && /tmp/test_sensor_driver_logic
           gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_role_logic.c firmware/main/role_logic.c -o /tmp/test_role_logic && /tmp/test_role_logic
           gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_recovery_logic.c firmware/main/recovery_logic.c -o /tmp/test_recovery_logic && /tmp/test_recovery_logic
+          gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_pairing_logic.c firmware/main/pairing_logic.c -o /tmp/test_pairing_logic && /tmp/test_pairing_logic
           gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_ble_protocol_logic.c firmware/main/ble_protocol_logic.c -o /tmp/test_ble_protocol_logic && /tmp/test_ble_protocol_logic
 
       - name: Verify board overlays, driver manifest verifier & ESP8266 isolation
@@ -410,22 +411,6 @@ jobs:
                   "supports_wifi": True,
                   "supports_ble": True,
                   "supports_ble_wifi_provisioning": True,
-                  "max_ota_bytes": 1966080,
-              },
-              {
-                  "board_slug": "esp32-h2-devkitm-1",
-                  "chip_family": "esp32h2",
-                  "chip_variant": "ESP32-H2-MINI-1-N4",
-                  "idf_version": "v5.4",
-                  "partition_scheme": "dual_ota_4mb",
-                  "psram_mode": "none",
-                  "bootloader_offset": "0x0",
-                  "flash_size": "4MB",
-                  "flash_mode": "dio",
-                  "flash_freq": "64m",
-                  "supports_wifi": False,
-                  "supports_ble": True,
-                  "supports_ble_wifi_provisioning": False,
                   "max_ota_bytes": 1966080,
               },
           ]

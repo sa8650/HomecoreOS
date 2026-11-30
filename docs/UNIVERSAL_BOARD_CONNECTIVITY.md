@@ -26,8 +26,8 @@ seeking its Controller. That behaviour is superseded:
 ## 2. Capability registry
 
 `packages/shared/src/board-capabilities.data.json` contains one entry for each
-of the 22 board profiles in the repository (21 ESP-IDF overlays plus the
-isolated ESP8266 profile). Each entry records:
+of the 21 board profiles in the repository (20 ESP-IDF overlays plus the
+isolated ESP8266 profile; the deprecated ESP32-H2 is no longer among them). Each entry records:
 
 - exact board ID, chip target and variant;
 - firmware framework and exact SDK version used by the build matrix;
@@ -61,11 +61,13 @@ generated header drifts out of sync.
 | ESP32, ESP32-S2, ESP32-S3, ESP32-C3, ESP32-C6 | Controller + Node | Wi-Fi/MQTT, ESP-NOW | ESP-NOW enabled only for the exact SDK target and board overlay that build in CI |
 | ESP32-C2 (ESP8684), ESP32-C5, ESP32-C61 | Controller + Node | Wi-Fi/MQTT, ESP-NOW | `experimental`: enabled only from the verified SDK build (`v5.4` / `v5.5.2`), no physical radio claim |
 | ESP8266 (NodeMCU v2 / ESP-12E) | Node only | Wi-Fi/MQTT | Direct MQTT retained. ESP-NOW Node and Controller remain disabled until mixed-chip interoperability tests pass |
-| ESP32-H2 | none | none | No 2.4 GHz Wi-Fi radio; outside the Wi-Fi Controller/Node architecture until a gateway profile exists |
+| ESP32-H2 | none | none | **Deprecated**: no 2.4 GHz Wi-Fi radio, so it can never run Controller or Access firmware. Its chip family is still recognised (stored board records and history keep rendering) but no new board can be created or built for it |
 | ESP32-P4 | none until a companion is registered | none | `chip_wireless_policy` requires an explicitly supported external wireless companion before network roles are enabled |
 
-No board profile was removed. Boards that differ in capability are marked
-`experimental` rather than being deleted or over-advertised.
+No board profile was deleted: the deprecated ESP32-H2 keeps its board row, projects,
+firmware history and audit trail (`is_available = false`, `firmware_status = 'unsupported'`).
+Boards that differ in capability are marked `experimental` rather than being
+over-advertised.
 
 ## 3. Three separate state families
 
@@ -266,11 +268,11 @@ Hardware limitations, stated plainly:
 
 - No physical boards were connected during this work or in the repository's
   test history. `hardware_tested` is false and `max_tested_controller_nodes`
-  is 0 for every board. All 21 ESP-IDF overlays passed compiler/build
+  is 0 for every board. All 20 ESP-IDF overlays passed compiler/build
   verification, which is not hardware validation.
 - Mixed ESP8266/ESP32 ESP-NOW interoperability has not been tested, so ESP8266
   ESP-NOW remains disabled.
-- ESP32-H2 is intentionally outside the Wi-Fi Controller/Node architecture.
+- ESP32-H2 is deprecated and outside the Wi-Fi Controller/Node architecture: it has no integrated Wi-Fi radio, so it is not offered, not built and not validatable as a network role.
 - ESP32-P4 needs an explicitly registered external radio companion before any
   network role is enabled.
 - RSSI limits, real channel behaviour, encrypted peer support and multi-Node

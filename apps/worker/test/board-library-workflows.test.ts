@@ -683,10 +683,9 @@ describe("Board Library workflows: official import, removal, pin policy, USB aud
   });
 
   it("keeps a removed board removed across catalog syncs and restores it on request", async () => {
-    // Also remove one of the platform's own verified boards.
-    const h2 = (await adminBoards()).boards.find((b) => b.slug === "esp32-h2-devkitm-1")!;
-    await adminJson(`/api/admin/boards/${h2.id}`, { firmware_status: "build_pending" }, "PATCH");
-    expect((await req(`/api/admin/boards/${h2.id}`, { method: "DELETE", headers: { Cookie: adminCookie } })).status).toBe(200);
+    // Remove a board that came in through the Espressif source.
+    const devkitm = (await adminBoards()).boards.find((b) => b.slug === "esp32-s3-devkitm-1")!;
+    expect((await req(`/api/admin/boards/${devkitm.id}`, { method: "DELETE", headers: { Cookie: adminCookie } })).status).toBe(200);
 
     // The one-click Espressif sync neither fails nor brings it back.
     const sync = await req("/api/admin/boards/sync", { method: "POST", headers: { Cookie: adminCookie } });
@@ -695,20 +694,39 @@ describe("Board Library workflows: official import, removal, pin policy, USB aud
     expect(syncBody.run.status).toBe("succeeded");
     expect(syncBody.run.summaryNotes).toMatch(/removed by an admin were left out/);
     let boards = (await adminBoards()).boards;
-    expect(boards.some((b) => b.slug === "esp32-h2-devkitm-1")).toBe(false);
+    expect(boards.some((b) => b.slug === "esp32-s3-devkitm-1")).toBe(false);
     expect(boards.some((b) => b.slug === "seeed-xiao-esp32s3-plus")).toBe(false);
 
     // The import preview offers both as restorable.
-    expect(candidate(await preview("espressif"), "esp32-h2-devkitm-1")).toMatchObject({ status: "removed", selectable: true });
+    expect(candidate(await preview("espressif"), "esp32-s3-devkitm-1")).toMatchObject({ status: "removed", selectable: true });
     expect(candidate(await preview("seeed_xiao"), "seeed-xiao-esp32s3-plus")).toMatchObject({ status: "removed", selectable: true });
 
-    const run = await importBoards("espressif", ["esp32-h2-devkitm-1"]);
+    const run = await importBoards("espressif", ["esp32-s3-devkitm-1"]);
     expect(run).toMatchObject({ importedCount: 0, restoredCount: 1 });
     boards = (await adminBoards()).boards;
-    const restored = boards.find((b) => b.slug === "esp32-h2-devkitm-1")!;
+    const restored = boards.find((b) => b.slug === "esp32-s3-devkitm-1")!;
     // Same record, same configuration, same pins.
-    expect(restored).toMatchObject({ id: h2.id, firmware_status: "build_pending", is_available: true });
-    expect(restored.gpio_definitions).toHaveLength(h2.gpio_definitions.length);
+    expect(restored).toMatchObject({ id: devkitm.id, is_available: false });
+    expect(restored.gpio_definitions).toHaveLength(devkitm.gpio_definitions.length);
+  });
+
+  it("keeps the deprecated ESP32-H2 unpublished even when someone re-imports it", async () => {
+    /* Deprecation has to survive the admin tooling: the row is kept for history
+     * (board records, firmware history and audit entries point at it), but it
+     * must never become selectable again — a database trigger re-asserts both
+     * flags whatever an admin or a catalog sync writes. */
+    const h2 = (await adminBoards()).boards.find((b) => b.slug === "esp32-h2-devkitm-1")!;
+    expect(h2).toMatchObject({ is_available: false, firmware_status: "unsupported" });
+
+    await adminJson(`/api/admin/boards/${h2.id}`, { firmware_status: "build_pending", isAvailable: true }, "PATCH");
+
+    const after = (await adminBoards()).boards.find((b) => b.slug === "esp32-h2-devkitm-1")!;
+    expect(after).toMatchObject({ is_available: false, firmware_status: "unsupported" });
+    // History is intact: same row, same pins, still resolvable by id.
+    expect(after.id).toBe(h2.id);
+    expect(after.gpio_definitions).toHaveLength(h2.gpio_definitions.length);
+    // And it is not offered in the user-facing catalog.
+    expect(await catalogSlugs()).not.toContain("esp32-h2-devkitm-1");
   });
 
   it("enforces the pin selector's policy on the server for new assignments", async () => {

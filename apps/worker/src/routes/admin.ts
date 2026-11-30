@@ -6,6 +6,7 @@ import { gpioPinSchema } from "../lib/board-schemas";
 import {
   SUPPORTED_CHIP_FAMILIES,
   chipSupportsBle,
+  chipSupportsIntegratedWifi,
   defaultBootloaderOffsetForChip,
   inspectEspIdfBinary,
   isNewerFirmwareVersion,
@@ -1357,8 +1358,11 @@ export function createAdminRoutes() {
           flash_freq: flashFreq,
           flash_size_mb: flashSizeMb,
           supports_ble: chipSupportsBle(chipFamily),
+          /* BLE + Wi-Fi provisioning needs an integrated Wi-Fi radio, not a
+           * denylist of one chip: the ESP32-H2 was the only board affected when
+           * this was written, and the helper covers every radio-less family. */
           supports_ble_wifi_provisioning:
-            chipSupportsBle(chipFamily) && chipFamily !== "esp32h2",
+            chipSupportsBle(chipFamily) && chipSupportsIntegratedWifi(chipFamily),
           build_status: "manual",
           hardware_verified: hardwareVerified,
           verified_board_ids: hardwareVerified ? boardCheck.boardIds : [],
@@ -1711,8 +1715,11 @@ export function createAdminRoutes() {
           flash_freq: flashFreq,
           flash_size_mb: flashSizeMb,
           supports_ble: chipSupportsBle(chipFamily),
+          /* BLE + Wi-Fi provisioning needs an integrated Wi-Fi radio, not a
+           * denylist of one chip: the ESP32-H2 was the only board affected when
+           * this was written, and the helper covers every radio-less family. */
           supports_ble_wifi_provisioning:
-            chipSupportsBle(chipFamily) && chipFamily !== "esp32h2",
+            chipSupportsBle(chipFamily) && chipSupportsIntegratedWifi(chipFamily),
           build_status: "manual",
           hardware_verified: hardwareVerified,
           verified_board_ids: hardwareVerified ? boardCheck.boardIds : [],
@@ -2062,7 +2069,9 @@ export function createAdminRoutes() {
       }
       if (
         m.supports_ble_wifi_provisioning === true &&
-        (!chipSupportsBle(m.chip_family) || m.chip_family === "esp32h2" || m.supports_wifi === false)
+        (!chipSupportsBle(m.chip_family) ||
+          !chipSupportsIntegratedWifi(m.chip_family) ||
+          m.supports_wifi === false)
       ) {
         return c.json(
           { error: `Chip family "${m.chip_family}" cannot claim supports_ble_wifi_provisioning=true.` },
@@ -2173,10 +2182,10 @@ export function createAdminRoutes() {
       }
 
       const supportsBle = m.supports_ble ?? chipSupportsBle(m.chip_family);
-      const supportsWifi = m.supports_wifi ?? m.chip_family !== "esp32h2";
+      const supportsWifi = m.supports_wifi ?? chipSupportsIntegratedWifi(m.chip_family);
       const supportsBleWifi =
         m.supports_ble_wifi_provisioning ??
-        (supportsBle && supportsWifi && m.chip_family !== "esp32h2");
+        (supportsBle && supportsWifi && chipSupportsIntegratedWifi(m.chip_family));
 
       const { data: rel, error: relErr } = await db
         .from("firmware_releases")

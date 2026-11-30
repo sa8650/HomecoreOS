@@ -44,6 +44,7 @@ const char *hc_rec_action_name(hc_rec_action_t action) {
         case HC_REC_ACTION_FACTORY_RESET: return "factory_reset";
         case HC_REC_ACTION_PAIR: return "pair";
         case HC_REC_ACTION_ESPNOW: return "espnow";
+        case HC_REC_ACTION_RETRY_PAIRING: return "retry_pairing";
         default: return "none";
     }
 }
@@ -57,6 +58,10 @@ hc_rec_action_t hc_rec_action_from_name(const char *name) {
     if (strcmp(name, "factory_reset") == 0) return HC_REC_ACTION_FACTORY_RESET;
     if (strcmp(name, "pair") == 0 || strcmp(name, "recover") == 0) return HC_REC_ACTION_PAIR;
     if (strcmp(name, "espnow") == 0 || strcmp(name, "relink") == 0) return HC_REC_ACTION_ESPNOW;
+    if (strcmp(name, "retry_pairing") == 0 || strcmp(name, "retry_pair") == 0 ||
+        strcmp(name, "retry") == 0) {
+        return HC_REC_ACTION_RETRY_PAIRING;
+    }
     return HC_REC_ACTION_NONE;
 }
 
@@ -240,8 +245,10 @@ bool hc_rec_action_allowed(
         case HC_REC_ACTION_CONFIG:
         case HC_REC_ACTION_RESTART:
         case HC_REC_ACTION_ESPNOW:
+        case HC_REC_ACTION_RETRY_PAIRING:
             /* Ordinary repairs never need physical confirmation: they keep
-             * identity, pairing and every device assignment. */
+             * identity, pairing and every device assignment. A pairing retry
+             * only re-sends the code the board already holds. */
             return true;
 
         case HC_REC_ACTION_PAIR:
@@ -521,11 +528,50 @@ int hc_rec_build_status(const hc_recovery_snapshot_t *snap, char *out, size_t ca
             out,
             cap,
             &len,
-            "\"last_error\":\"%s\"}",
+            "\"last_error\":\"%s\"",
             lerr
         ) < 0) {
         return -1;
     }
+
+    /**
+     * Pairing diagnostics — the optional tail.
+     *
+     * Present only while an attempt is failing, and *best effort*: it is built
+     * into a scratch buffer and appended only if it fits. A long SSID or error
+     * string must never turn the whole status response into a failure, because
+     * the console then has nothing at all to show.
+     */
+    if (snap->pairing_failing) {
+        char pstage[48], preason[48], pmsg[160];
+        if (hc_rec_escape_json(snap->pairing_stage, pstage, sizeof(pstage)) < 0) return -1;
+        if (hc_rec_escape_json(snap->pairing_reason, preason, sizeof(preason)) < 0) return -1;
+        if (hc_rec_escape_json(snap->pairing_message, pmsg, sizeof(pmsg)) < 0) return -1;
+
+        char tail[420];
+        const int tail_len = snprintf(
+            tail,
+            sizeof(tail),
+            ",\"pairing_failing\":true,\"pairing_stage\":\"%s\",\"pairing_reason\":\"%s\","
+            "\"pairing_http_status\":%d,\"pairing_message\":\"%s\","
+            "\"pairing_code_cleared\":%s,\"pairing_attempts\":%u,"
+            "\"pairing_retry_supported\":%s",
+            pstage,
+            preason,
+            snap->pairing_http_status,
+            pmsg,
+            snap->pairing_code_cleared ? "true" : "false",
+            snap->pairing_attempts,
+            snap->pairing_retry_supported ? "true" : "false"
+        );
+        if (tail_len > 0 && (size_t)tail_len < sizeof(tail) &&
+            len + (size_t)tail_len + 2 <= cap) {
+            memcpy(out + len, tail, (size_t)tail_len);
+            len += (size_t)tail_len;
+        }
+    }
+
+    if (append(out, cap, &len, "}") < 0) return -1;
     return (int)len;
 }
 

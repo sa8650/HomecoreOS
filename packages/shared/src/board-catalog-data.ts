@@ -375,23 +375,6 @@ const ESP32_C2_SOC: SocPinProfile = {
   uart0Pins: { 19: "UART0 RX", 20: "UART0 TX" },
 };
 
-const ESP32_H2_SOC: SocPinProfile = {
-  adcPins: new Set([1, 2, 3, 4, 5]),
-  touchPins: new Set(),
-  inputOnlyPins: new Set(),
-  strappingNotes: {
-    2: "Boot strapping pin",
-    3: "Boot strapping pin",
-    8: "Boot strapping / onboard RGB LED",
-    9: "BOOT button / download mode strapping",
-    25: "Boot strapping pin",
-  },
-  flashPins: new Set([15, 16, 17, 18, 19, 20, 21]),
-  psramPins: new Set(),
-  usbPins: new Set([26, 27]),
-  uart0Pins: { 23: "UART0 RX", 24: "UART0 TX" },
-};
-
 // ---------- Official Espressif & Partner Board Headers ----------
 
 const S3_DEVKITC1_J1: BoardHeaderPin[] = [
@@ -751,42 +734,6 @@ const ESP8684_J3: BoardHeaderPin[] = [
   hp(13, "J3", "18", 18, "gpio"),
   hp(14, "J3", "NC", null, "nc"),
   hp(15, "J3", "GND", null, "ground", { voltage: "GND" }),
-];
-
-const ESP32_H2_J1: BoardHeaderPin[] = [
-  hp(1, "J1", "3V3", null, "power", { voltage: "3.3V" }),
-  hp(2, "J1", "RST", null, "reset", { note: "CHIP_EN reset" }),
-  hp(3, "J1", "0", 0, "gpio"),
-  hp(4, "J1", "1", 1, "gpio", { aliases: ["ADC1_CH0"] }),
-  hp(5, "J1", "2", 2, "gpio", { aliases: ["ADC1_CH1", "MTMS"], note: "Strapping" }),
-  hp(6, "J1", "3", 3, "gpio", { aliases: ["ADC1_CH2", "MTDI"], note: "Strapping" }),
-  hp(7, "J1", "4", 4, "gpio", { aliases: ["ADC1_CH3", "MTCK"] }),
-  hp(8, "J1", "5", 5, "gpio", { aliases: ["ADC1_CH4", "MTDO"] }),
-  hp(9, "J1", "10", 10, "gpio"),
-  hp(10, "J1", "11", 11, "gpio"),
-  hp(11, "J1", "8", 8, "gpio", { note: "Onboard RGB LED & strapping" }),
-  hp(12, "J1", "12", 12, "gpio"),
-  hp(13, "J1", "13", 13, "gpio"),
-  hp(14, "J1", "14", 14, "gpio"),
-  hp(15, "J1", "5V", null, "power", { voltage: "5V" }),
-];
-
-const ESP32_H2_J3: BoardHeaderPin[] = [
-  hp(1, "J3", "G", null, "ground", { voltage: "GND" }),
-  hp(2, "J3", "TX / 24", 24, "gpio", { note: "UART0 TX" }),
-  hp(3, "J3", "RX / 23", 23, "gpio", { note: "UART0 RX" }),
-  hp(4, "J3", "25", 25, "gpio", { note: "Strapping" }),
-  hp(5, "J3", "22", 22, "gpio"),
-  hp(6, "J3", "9", 9, "gpio", { note: "BOOT button & strapping" }),
-  hp(7, "J3", "27", 27, "gpio", { note: "USB D+" }),
-  hp(8, "J3", "26", 26, "gpio", { note: "USB D-" }),
-  hp(9, "J3", "G", null, "ground", { voltage: "GND" }),
-  hp(10, "J3", "G", null, "ground", { voltage: "GND" }),
-  hp(11, "J3", "G", null, "ground", { voltage: "GND" }),
-  hp(12, "J3", "G", null, "ground", { voltage: "GND" }),
-  hp(13, "J3", "G", null, "ground", { voltage: "GND" }),
-  hp(14, "J3", "G", null, "ground", { voltage: "GND" }),
-  hp(15, "J3", "G", null, "ground", { voltage: "GND" }),
 ];
 
 const RAW_VERIFIED_BOARD_CATALOG: CatalogBoardSeed[] = [
@@ -1350,61 +1297,6 @@ const RAW_VERIFIED_BOARD_CATALOG: CatalogBoardSeed[] = [
     },
     gpio_definitions: buildDefinitionsFromHeaders(ESP8684_J1, ESP8684_J3, ESP32_C2_SOC),
   },
-  {
-    slug: "esp32-h2-devkitm-1",
-    manufacturer: "Espressif",
-    model: "ESP32-H2-DevKitM-1",
-    revision: "v1.2",
-    chip_family: "esp32h2",
-    chip_variant: "ESP32-H2-MINI-1-N4",
-    flash_size_mb: 4,
-    psram_size_mb: 0,
-    usb_vid: "0x303A",
-    usb_pid: "0x1001",
-    catalog_category: "official_espressif",
-    series: "ESP32-H2",
-    image_url: null,
-    pinout_image_url: null,
-    docs_url:
-      "https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32h2/esp32-h2-devkitm-1/user_guide.html",
-    datasheet_url:
-      "https://www.espressif.com/sites/default/files/documentation/esp32-h2_datasheet_en.pdf",
-    source_url: "https://www.espressif.com/products/devkits",
-    source_provider: "espressif_devkits",
-    verification_status: "verified",
-    firmware_status: "catalog_only",
-    revision_notes:
-      "IEEE 802.15.4 (Thread / Zigbee / Matter) + BLE 5 DevKit (no Wi-Fi radio). RGB LED on GPIO8.",
-    is_published: true,
-    board_layout: {
-      formFactor: "devkit",
-      orientation: "vertical",
-      aspectRatio: 94 / 184,
-      usbEdge: "bottom",
-      usbLabel: "UART + Native USB-C",
-      antennaEdge: "top",
-      antennaLabel: "PCB Antenna",
-      imageFrame: { pinTopPct: 15, pinBottomPct: 86.5 },
-      hardwareSpecs: {
-        processor: "Single-Core RISC-V (96 MHz)",
-        wireless: "BLE 5.3, Zigbee / Thread (No Wi-Fi)",
-        usb: "2x USB-C (UART + Native JTAG)",
-        usbPortCount: 2,
-        usbConnector: "usb-c",
-        buttons: "RST + BOOT",
-        resetLabel: "RST",
-        modulePackage: "mini",
-        hasUartBridge: true,
-      },
-      leftHeader: { name: "J1", pins: ESP32_H2_J1 },
-      rightHeader: { name: "J3", pins: ESP32_H2_J3 },
-      onboardFeatures: [
-        { label: "WS2812 RGB LED", gpioPin: 8, kind: "rgb_led", note: "GPIO8" },
-        { label: "BOOT Button", gpioPin: 9, kind: "button", note: "GPIO9" },
-      ],
-    },
-    gpio_definitions: buildDefinitionsFromHeaders(ESP32_H2_J1, ESP32_H2_J3, ESP32_H2_SOC),
-  },
 ];
 
 const ESP32_S3_QPI_SOC: SocPinProfile = {
@@ -1533,6 +1425,14 @@ const DEFAULT_SOC_HARDWARE_SPECS: Record<
     usbPortCount: 2,
     usbConnector: "usb-c",
   },
+  /**
+   * ESP32-H2 hardware facts.
+   *
+   * The board is no longer published (see migration 0016) but the chip family
+   * is still a recognised value, so an existing board record that references it
+   * must keep rendering its hardware facts instead of showing blanks. This is
+   * history, not an offering: no catalogue entry uses it.
+   */
   esp32h2: {
     processor: "Single-Core RISC-V (96 MHz)",
     wireless: "BLE 5.3, Zigbee / Thread (No Wi-Fi)",

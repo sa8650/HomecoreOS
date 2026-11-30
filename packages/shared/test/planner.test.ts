@@ -45,6 +45,30 @@ const CLASSIC = "esp32-devkitc-v4";
 const S2 = "esp32-s2-devkitc-1";
 const H2 = "esp32-h2-devkitm-1";
 
+/**
+ * A board record whose chip has no Wi-Fi radio.
+ *
+ * The ESP32-H2 is no longer a seed catalogue board (it is deprecated), but such
+ * a record can still exist: a custom profile, or a catalogue row created before
+ * the deprecation. The planner must keep describing it honestly instead of
+ * silently treating it as usable, so the fixture is built by hand.
+ */
+function noWifiBoard(overrides: Partial<PlannerBoardRecord> = {}): PlannerBoardRecord {
+  return {
+    ...board("esp32-s3-devkitc-1-n16r8"),
+    id: `id-${H2}`,
+    slug: H2,
+    source: "custom",
+    manufacturer: "Espressif",
+    model: "ESP32-H2-DevKitM-1",
+    chip_family: "esp32h2",
+    chip_variant: "ESP32-H2-MINI-1-N4",
+    supports_wifi: false,
+    supports_ble: true,
+    ...overrides,
+  };
+}
+
 function board(slug: string, overrides: Partial<PlannerBoardRecord> = {}): PlannerBoardRecord {
   const seed = VERIFIED_BOARD_CATALOG.find((b) => b.slug === slug);
   if (!seed) throw new Error(`Unknown seed board ${slug}`);
@@ -458,7 +482,7 @@ describe("planner: board capability", () => {
       expect(capability.onboardRelayChannels).toBe(0);
       expect(capability.maxIoItems).toBe(PLANNER_FIRMWARE_MAX_IO_ITEMS);
     }
-    expect(evaluatePlannerBoardCapability(board(H2)).supportsWifi).toBe(false);
+    expect(evaluatePlannerBoardCapability(noWifiBoard()).supportsWifi).toBe(false);
   });
 
   it("refuses to evaluate a board without a valid pin map", () => {
@@ -849,9 +873,9 @@ describe("planner: recommendations", () => {
 
     // Every other board lacks firmware, so none of them may claim to be ready.
     for (const plan of result.plans.slice(1)) expect(plan.readiness).toBe("partially_ready");
-    expect(result.evaluatedBoards).toHaveLength(11);
+    expect(result.evaluatedBoards).toHaveLength(10);
     expect(result.evaluatedBoards.filter((b) => b.readiness === "ready")).toHaveLength(1);
-    expect(result.stats).toMatchObject({ boardsEvaluated: 11, firmwareReleasesEvaluated: 1 });
+    expect(result.stats).toMatchObject({ boardsEvaluated: 10, firmwareReleasesEvaluated: 1 });
   });
 
   it("is only partially ready when hardware fits but firmware is missing", () => {
@@ -918,7 +942,7 @@ describe("planner: recommendations", () => {
     expect(ethernet.state).toBe("not_supported");
     expect(ethernet.warnings.find((w) => w.code === "unsupported_connectivity")?.effect).toBe("blocks_plan");
 
-    const noRadio = runPlannerAnalysis(relays(2), catalog([board(H2)], []));
+    const noRadio = runPlannerAnalysis(relays(2), catalog([noWifiBoard()], []));
     expect(noRadio.state).toBe("not_supported");
     expect(codes(noRadio.plans[0]!.warnings)).toContain("unsupported_connectivity");
   });
@@ -1050,7 +1074,10 @@ describe("planner: recommendations", () => {
     const partial = result.evaluatedBoards.filter((b) => b.readiness === "partially_ready");
     const counts = partial.map((b) => b.controllerCount!);
     expect(counts).toEqual([...counts].sort((a, b) => a - b));
-    expect(result.evaluatedBoards[result.evaluatedBoards.length - 1]!.model).toMatch(/H2/);
+    /* Board order follows readiness: the worst option ranks last and the best
+     * first, whatever the board happens to be. */
+    expect(result.evaluatedBoards[0]!.readiness).toBe("ready");
+    expect(result.evaluatedBoards[result.evaluatedBoards.length - 1]!.readiness).not.toBe("ready");
   });
 
   it("words the verdict and the pin stage after what was actually checked", () => {
@@ -1060,7 +1087,7 @@ describe("planner: recommendations", () => {
     );
     // The pin stage counts pins only; the board without Wi-Fi still has enough of them.
     expect(ready.stages.find((stage) => stage.id === "allocation")!.detail).toBe(
-      "Enough suitable pins for all 28 connections on 11 of 11 boards"
+      "Enough suitable pins for all 28 connections on 10 of 10 boards"
     );
     expect(ready.stats.boardsThatFit).toBe(10);
 
@@ -1099,7 +1126,14 @@ describe("planner: recommendations", () => {
     expect(normal.stats.boardsThatFit).toBe(10);
     expect(fitOf(normal, S3_N16R8)).toMatchObject({ fits: true, fit: "Fits on 2 controllers", controllerCount: 2 });
     expect(fitOf(normal, S2)).toMatchObject({ fits: true, fit: "Fits on 1 controller", controllerCount: 1 });
-    expect(fitOf(normal, H2)).toMatchObject({
+    /* A legacy radio-less record is evaluated, never recommended. */
+    const withLegacy = runPlannerAnalysis(
+      familyHome(),
+      catalog([...allSeedBoards(), noWifiBoard()], [release()])
+    );
+    consistent(withLegacy);
+    expect(withLegacy.stats.boardsThatFit).toBe(normal.stats.boardsThatFit);
+    expect(fitOf(withLegacy, H2)).toMatchObject({
       fits: false,
       fit: "No Wi-Fi, cannot connect to HomecoreOS",
       controllerCount: null,
@@ -1111,7 +1145,11 @@ describe("planner: recommendations", () => {
     expect(noWifi.state).toBe("not_supported");
     expect(noWifi.stats.boardsThatFit).toBe(0);
     expect(fitOf(noWifi, S3_N16R8).fit).toBe("Enough pins, but no Wi-Fi where the controllers go");
-    expect(fitOf(noWifi, H2).fit).toBe("No Wi-Fi, cannot connect to HomecoreOS");
+    const noWifiWithLegacy = runPlannerAnalysis(
+      familyHome({ wifi: "none" }),
+      catalog([...allSeedBoards(), noWifiBoard()], [release()])
+    );
+    expect(fitOf(noWifiWithLegacy, H2).fit).toBe("No Wi-Fi, cannot connect to HomecoreOS");
     // The closest option leads with what rules it out, then says what it could still do.
     expect(noWifi.plans[0]!.reasons.slice(0, 2)).toEqual([
       "Cannot be used as specified. You answered that there is no Wi-Fi where the controllers will be installed, and HomecoreOS controllers connect over Wi-Fi.",
@@ -1155,7 +1193,7 @@ describe("planner: recommendations", () => {
     // With nothing else on offer, such records are the "closest options" and explain themselves.
     const onlyBroken = runPlannerAnalysis(
       familyHome(),
-      catalog([board(S3_N16R8, { firmware_status: "unsupported" }), board(H2)])
+      catalog([board(S3_N16R8, { firmware_status: "unsupported" }), noWifiBoard()])
     );
     consistent(onlyBroken);
     expect(onlyBroken.state).toBe("not_supported");
@@ -1321,7 +1359,7 @@ describe("planner: stage tracking", () => {
       PLANNER_STAGE_ORDER.flatMap((id) => [`${id}:running`, `${id}:completed`])
     );
     expect(result.stages.find((s) => s.id === "board_capability")!.detail).toBe(
-      "11 boards checked, 11 published and verified"
+      "10 boards checked, 10 published and verified"
     );
     expect(result.stages.find((s) => s.id === "ranking")!.detail).toMatch(/ESP32-S3-DevKitC-1 N16R8/);
   });

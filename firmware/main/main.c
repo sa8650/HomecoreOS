@@ -448,6 +448,30 @@ static void publish_recovery_snapshot(
         snap.nodes_known = false;
     }
 
+    /**
+     * Pairing diagnostics come from the pairing client, which is the only
+     * component that knows *why* a claim failed. Copying them here means the
+     * local console reports the same stage the heartbeat reported, instead of a
+     * generic "not paired".
+     */
+    const hc_pairing_diagnostics_t *pdiag = hc_pairing_get_diagnostics();
+    if (pdiag) {
+        snap.pairing_failing = pdiag->failing;
+        snap.pairing_code_cleared = pdiag->code_cleared;
+        snap.pairing_http_status = pdiag->http_status;
+        snap.pairing_attempts = (unsigned)pdiag->attempt_count;
+        hc_copy_str(snap.pairing_stage, sizeof(snap.pairing_stage), pdiag->stage);
+        hc_copy_str(snap.pairing_reason, sizeof(snap.pairing_reason), pdiag->reason);
+        /* Prefer the board's own explanation when the Worker gave none: a
+         * request that never completed (status 0) has no server sentence. */
+        hc_copy_str(
+            snap.pairing_message,
+            sizeof(snap.pairing_message),
+            pdiag->message[0] ? pdiag->message : pdiag->firmware_message
+        );
+        snap.pairing_retry_supported = !pdiag->code_cleared;
+    }
+
     hc_recovery_publish_snapshot(&snap);
 }
 
@@ -494,6 +518,9 @@ static void sync_cloud_and_report_state(char *telem_buf, size_t telem_cap, bool 
     }
     note_backend_result(hc_http_post_heartbeat(&s_config));
     if (s_backend_ok) {
+        /* Pairing is only "done" once the Worker accepted an authenticated
+         * heartbeat, so this is the moment the failure diagnostics are cleared. */
+        hc_pairing_note_verified();
         hc_ota_notify_heartbeat_ok();
     }
     hc_ota_process_boot_validation(&s_config);
@@ -505,8 +532,42 @@ static void sync_cloud_and_report_state(char *telem_buf, size_t telem_cap, bool 
     }
 }
 
+/**
+ * Builds the BLE status message for a failed pairing attempt.
+ *
+ * The BLE status payload has a fixed `error` state and a free-text `error`
+ * field, so the *reason* has to be in that text. It comes from the pairing
+ * client's sanitized diagnostics: the stage token and the Worker's own sentence
+ * (`"This pairing code expired"`), never a code, token or password. Saying
+ * "rejected or unreachable" told the user nothing and support less.
+ */
+static void notify_pairing_failure(const char *ip_str) {
+    if (!hc_ble_prov_is_active()) return;
+    const hc_pairing_diagnostics_t *diag = hc_pairing_get_diagnostics();
+    char msg[128];
+    if (diag && diag->code_cleared) {
+        snprintf(msg, sizeof(msg), "%s",
+                 diag->message[0] ? diag->message
+                                  : "HomecoreOS refused the pairing code. Generate a new one and retry.");
+    } else if (diag && diag->failing) {
+        snprintf(msg, sizeof(msg), "Not paired yet (%s): %s The code was kept; retrying.",
+                 diag->stage[0] ? diag->stage : "pairing",
+                 diag->message[0] ? diag->message : "HomecoreOS did not answer.");
+    } else {
+        snprintf(msg, sizeof(msg), "Pairing failed; retrying with the stored code.");
+    }
+    /* Bounded: the notification has a fixed-size error field and a long
+     * sentence must not truncate the JSON that carries it. */
+    msg[sizeof(msg) - 1] = '\0';
+    hc_ble_prov_update_status("error", true, false, false, ip_str, msg);
+}
+
 static void controller_supervision_task(void *pvParam) {
     (void)pvParam;
+    /* The heartbeat reports this task's remaining stack: it is the loop whose
+     * overflow would take the board down, so its high-water mark is the one
+     * worth watching. */
+    hc_runtime_health_bind_task();
     const size_t telem_cap = 4096;
     char *telem_buf = calloc(1, telem_cap);
     uint32_t tick_ms = 0;
@@ -750,7 +811,9 @@ static void controller_supervision_task(void *pvParam) {
             } else if (s_ble_mqtt_verify_ms >= 8000U) {
                 s_waiting_wifi_only_confirm = false;
                 s_ble_mqtt_verify_ms = 0;
-                hc_ble_prov_update_status("error", true, true, false, ip_str, "MQTT authentication or broker connection failed");
+                hc_pairing_note_mqtt_failure("mqtt_auth_failed", hc_mqtt_get_last_error());
+                hc_ble_prov_update_status("error", true, true, false, ip_str,
+                                          "MQTT authentication or broker connection failed");
             }
         }
 
@@ -797,6 +860,14 @@ static void controller_supervision_task(void *pvParam) {
             }
         }
 
+        /* An explicit user retry (local page, recovery console, BLE console)
+         * brings the next attempt forward; it never shortens the backoff of an
+         * automatic retry, so a hammering retry cannot turn into a request
+         * flood against the Worker. */
+        if (hc_pairing_take_retry_request()) {
+            pair_retry_cooldown_ms = 0;
+        }
+
         // 7. Claim pairing or recovery re-pairing when code is queued
         if (!s_config.paired && strlen(s_config.pending_pair_code) == 6 && pair_retry_cooldown_ms == 0) {
             pair_retry_cooldown_ms = 10000U;
@@ -831,8 +902,8 @@ static void controller_supervision_task(void *pvParam) {
                         hc_ble_prov_update_status("pairing", true, true, false, ip_str, NULL);
                     }
                 }
-            } else if (hc_ble_prov_is_active()) {
-                hc_ble_prov_update_status("error", true, false, false, ip_str, "Backend pairing rejected or unreachable");
+            } else {
+                notify_pairing_failure(ip_str);
             }
         }
 
@@ -853,8 +924,17 @@ static void controller_supervision_task(void *pvParam) {
             } else if (s_ble_mqtt_verify_ms >= 8000U) {
                 s_waiting_pair_mqtt_confirm = false;
                 s_ble_mqtt_verify_ms = 0;
+                /* The claim succeeded, so the MQTT failure cannot be hidden in
+                 * the claim's diagnostics — record it as the current stage.
+                 * This is the Step 4 fault that used to be indistinguishable
+                 * from a rejected code. */
+                hc_pairing_note_mqtt_failure("mqtt_auth_failed", hc_mqtt_get_last_error());
                 if (hc_ble_prov_is_active()) {
-                    hc_ble_prov_update_status("error", true, true, false, ip_str, "MQTT authentication or broker connection failed");
+                    char msg[128];
+                    snprintf(msg, sizeof(msg),
+                             "Paired, but the MQTT broker did not accept the credentials: %s",
+                             hc_mqtt_get_last_error()[0] ? hc_mqtt_get_last_error() : "no reason reported");
+                    hc_ble_prov_update_status("error", true, true, false, ip_str, msg);
                 }
             }
         }

@@ -2,9 +2,12 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  BOARD_FIRMWARE_COMPAT_BY_SLUG,
   HOMECORE_BLE_SERVICE_UUID,
   VERIFIED_BOARD_CATALOG,
   chipSupportsBle,
+  chipSupportsIntegratedWifi,
+  isDeprecatedChipFamily,
   evaluateReleaseCompatibilityForBoard,
   inspectEspIdfBinary,
   resolveBoardFirmwareCompatibility,
@@ -15,8 +18,8 @@ import {
 } from "../src/index";
 
 describe("Multi-Board Firmware Compatibility Metadata", () => {
-  it("resolves exact compatibility metadata for all 11 cataloged boards", () => {
-    expect(VERIFIED_BOARD_CATALOG).toHaveLength(11);
+  it("resolves exact compatibility metadata for all 10 cataloged boards", () => {
+    expect(VERIFIED_BOARD_CATALOG).toHaveLength(10);
 
     const bySlug = new Map(VERIFIED_BOARD_CATALOG.map((b) => [b.slug, b]));
 
@@ -67,14 +70,15 @@ describe("Multi-Board Firmware Compatibility Metadata", () => {
       boot_button_gpio: 0,
     });
 
-    const h2 = bySlug.get("esp32-h2-devkitm-1")!;
-    expect(resolveBoardFirmwareCompatibility(h2)).toMatchObject({
-      partition_scheme: "dual_ota_4mb",
-      psram_mode: "none",
-      flash_freq: "64m",
-      boot_button_gpio: 9,
-      supports_wifi: false,
-    });
+    /* The ESP32-H2 is deprecated and no longer published, so it has no seed
+     * catalogue entry and no compatibility profile. The chip-level helpers still
+     * describe its silicon correctly (no Wi-Fi), which is what keeps a legacy
+     * record honest. */
+    expect(bySlug.has("esp32-h2-devkitm-1")).toBe(false);
+    expect(BOARD_FIRMWARE_COMPAT_BY_SLUG["esp32-h2-devkitm-1"]).toBeUndefined();
+    expect(chipSupportsIntegratedWifi("esp32h2")).toBe(false);
+    expect(chipSupportsBle("esp32h2")).toBe(true);
+    expect(isDeprecatedChipFamily("esp32h2")).toBe(true);
   });
 
   it("blocks cross-chip, insufficient flash, and PSRAM mode mismatches", () => {
@@ -151,7 +155,7 @@ describe("Multi-Board Firmware Compatibility Metadata", () => {
     expect(valid.reasons).toHaveLength(0);
   });
 
-  it("keeps firmware/boards/*.sdkconfig, partitions/*.csv, and CI build matrix aligned with all 11 catalog boards", () => {
+  it("keeps firmware/boards/*.sdkconfig, partitions/*.csv, and CI build matrix aligned with all 10 catalog boards", () => {
     const repoRoot = path.resolve(import.meta.dirname, "../../..");
     const workflow = readFileSync(
       path.join(repoRoot, ".github/workflows/build-firmware.yml"),
@@ -214,7 +218,6 @@ describe("Multi-Board Firmware Compatibility Metadata", () => {
     const xiao = bySlug.get("seeed-xiao-esp32s3")!;
     const s3v10 = bySlug.get("esp32-s3-devkitc-1-v1-0")!;
     const c5 = bySlug.get("esp32-c5-devkitc-1")!;
-    const h2 = bySlug.get("esp32-h2-devkitm-1")!;
 
     // Empty board list rejected
     expect(resolveBoardSelectionBuildConfig([]).valid).toBe(false);
@@ -260,10 +263,6 @@ describe("Multi-Board Firmware Compatibility Metadata", () => {
     expect(unsupportedRes.errors[0]).toMatch(/unsupported/i);
 
     // Non-Wi-Fi board emits warning while resolving valid metadata
-    const h2Resolved = resolveBoardSelectionBuildConfig([h2]);
-    expect(h2Resolved.valid).toBe(true);
-    expect(h2Resolved.supportsWifi).toBe(false);
-    expect(h2Resolved.warnings.length).toBeGreaterThan(0);
   });
 
   it("inspects ESP-IDF binary headers for chip mismatch, bootloader offset, and partition overflow", () => {
@@ -435,7 +434,7 @@ describe("Multi-Board Firmware Compatibility Metadata", () => {
     expect(part16).toContain("ota_1,    app,  ota_1,   0x320000, 0x300000");
   });
 
-  it("enforces exact BLE + Wi-Fi provisioning matrix across all 11 boards, ESP32-S2 NimBLE exclusion, and input validation", () => {
+  it("enforces exact BLE + Wi-Fi provisioning matrix across all 10 boards, ESP32-S2 NimBLE exclusion, and input validation", () => {
     const repoRoot = path.resolve(import.meta.dirname, "../../..");
     const mainCmake = readFileSync(path.join(repoRoot, "firmware/main/CMakeLists.txt"), "utf8");
     const s2Cfg = readFileSync(
@@ -449,6 +448,10 @@ describe("Multi-Board Firmware Compatibility Metadata", () => {
 
     expect(HOMECORE_BLE_SERVICE_UUID).toBe("686f6d65-636f-7265-0001-000000000001");
     expect(mainCmake).toContain('if(NOT IDF_TARGET STREQUAL "esp32s2")');
+    // The deprecated ESP32-H2 is not a firmware target at all: its no-Wi-Fi
+    // code paths used to hide link errors on every real, Wi-Fi-capable target.
+    expect(mainCmake).toContain('if(IDF_TARGET STREQUAL "esp32h2")');
+    expect(mainCmake).toContain("ESP32-H2 is deprecated (no integrated Wi-Fi radio)");
     expect(s2Cfg).toContain("# CONFIG_BT_ENABLED is not set");
     expect(s2Cfg).toContain("# CONFIG_BT_NIMBLE_ENABLED is not set");
     expect(verifyPy).toContain('if args.target == "esp32s2":');
@@ -461,11 +464,6 @@ describe("Multi-Board Firmware Compatibility Metadata", () => {
         expect(compat.supports_ble).toBe(false);
         expect(compat.supports_ble_wifi_provisioning).toBe(false);
         expect(summary.modeLabel).toBe("wifi_ap_only");
-      } else if (board.chip_family === "esp32h2") {
-        expect(chipSupportsBle(board.chip_family)).toBe(true);
-        expect(compat.supports_ble).toBe(true);
-        expect(compat.supports_ble_wifi_provisioning).toBe(false);
-        expect(summary.modeLabel).toBe("ble_no_wifi");
       } else {
         expect(chipSupportsBle(board.chip_family)).toBe(true);
         expect(compat.supports_ble).toBe(true);

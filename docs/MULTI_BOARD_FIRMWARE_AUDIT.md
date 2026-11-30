@@ -2,16 +2,16 @@
 
 Date: 2026-11-10
 
-This document captures the Step 1 & Step 2 audit of HomecoreOS's existing firmware pipeline, database schema, R2 storage layout, Web Serial USB flasher, OTA system, and Board Library, alongside the target multi-board compatibility specification for all 11 cataloged hardware boards.
+This document captures the Step 1 & Step 2 audit of HomecoreOS's existing firmware pipeline, database schema, R2 storage layout, Web Serial USB flasher, OTA system, and Board Library, alongside the target multi-board compatibility specification for the cataloged hardware boards. (ESP32-H2 has since been deprecated and removed from that catalog: see §2.1.)
 
 ---
 
 ## 1. Existing Functionality Inventory
 
 ### 1.1 Board Library profiles (`packages/shared`, `board_profiles` / `board_gpio_definitions` in `database/migrations/0001_init.sql`)
-- `VERIFIED_BOARD_CATALOG` defines **11 hardware boards** across 9 chip families (`esp32s3`, `esp32c6`, `esp32c3`, `esp32`, `esp32s2`, `esp32c5`, `esp32c61`, `esp32c2`, `esp32h2`), with complete GPIO pin definitions, header layouts (`J1`/`J3`/`P1`/`P2`), USB VID/PID, flash/PSRAM sizes, and `BoardVectorSvg` hardware specs.
-- Only `esp32-s3-devkitc-1-n16r8` currently has `firmware_status = 'firmware_supported'`. All other 10 boards are seeded as `'catalog_only'`.
-- `SUPPORTED_CHIP_FAMILIES` in `packages/shared/src/index.ts` enumerates 13 chip families (`esp32`, `esp32s2`, `esp32s3`, `esp32s31`, `esp32c2`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32h21`, `esp32h4`, `esp32p4`).
+- `VERIFIED_BOARD_CATALOG` defines **10 hardware boards** across 8 chip families (`esp32s3`, `esp32c6`, `esp32c3`, `esp32`, `esp32s2`, `esp32c5`, `esp32c61`, `esp32c2`), with complete GPIO pin definitions, header layouts (`J1`/`J3`/`P1`/`P2`), USB VID/PID, flash/PSRAM sizes, and `BoardVectorSvg` hardware specs.
+- Only `esp32-s3-devkitc-1-n16r8` currently has `firmware_status = 'firmware_supported'`. All other 9 boards are seeded as `'catalog_only'`.
+- `SUPPORTED_CHIP_FAMILIES` in `packages/shared/src/index.ts` enumerates 14 *recognised* chip families (`esp32`, `esp32s2`, `esp32s3`, `esp32s31`, `esp32c2`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`, `esp32h21`, `esp32h4`, `esp32p4`, `esp8266`). Every picker, zod enum and build matrix reads `SELECTABLE_CHIP_FAMILIES` instead (13: the same list minus the deprecated `esp32h2`), so a stored record can still render its facts while nothing new can be created with a deprecated chip.
 
 ### 1.2 ESP-IDF Firmware & CI (`firmware/`, `.github/workflows/build-firmware.yml`)
 - `firmware/main/` implements modular ESP-IDF v5.4 C modules:
@@ -45,9 +45,9 @@ This document captures the Step 1 & Step 2 audit of HomecoreOS's existing firmwa
 2. **Hardcoded S3 GPIO & BOOT button assumptions**:
    - `HOMECORE_BOOT_BUTTON_GPIO` is hardcoded to `0`, whereas RISC-V targets (`esp32c2`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32c61`, `esp32h2`) use `GPIO 9` as the BOOT/strapping button.
    - `hc_io_is_safe_gpio()` in `io_manager.c` applies ESP32-S3 SPI flash/PSRAM pin exclusions (`22-37`) uniformly to all chips, blocking valid GPIOs on ESP32/S2/C3/C6 and permitting invalid high GPIOs (`> max_gpio`) on smaller pin-count chips.
-3. **No-Wi-Fi Silicon (`esp32-h2-devkitm-1` / `esp32h2`)**: ESP32-H2 has IEEE 802.15.4 + BLE 5.3 only (`CONFIG_SOC_WIFI_SUPPORTED == 0`). `wifi_portal.c`, `pairing_client.c`, and `main.c` call `esp_wifi.h` unconditionally, which fails compilation on `esp32h2`. Firmware and compatibility metadata must reflect `supports_wifi` and guard Wi-Fi APIs cleanly.
+3. **No-Wi-Fi Silicon (`esp32-h2-devkitm-1` / `esp32h2`)** *(resolved by deprecation)*: ESP32-H2 has IEEE 802.15.4 + BLE 5.3 only (`CONFIG_SOC_WIFI_SUPPORTED == 0`), so it can never run the Smart Things controller role or the Attendly (HomecoreOS-Access) firmware. Rather than carry a permanently dead-end board, the chip family is now **deprecated**: it stays in `SUPPORTED_CHIP_FAMILIES` (existing records, parsed images and audit trails keep rendering) but is absent from `SELECTABLE_CHIP_FAMILIES`, the board catalog, `board-capabilities.data.json` and the CI matrix. Migration `0016` keeps the `board_profiles` row, sets `is_available = false` / `firmware_status = 'unsupported'`, and a trigger re-asserts that state after any catalogue sync. `firmware/main/CMakeLists.txt` refuses `IDF_TARGET=esp32h2` outright, as `firmware/access/main/CMakeLists.txt` already did.
 4. **Board Identity Reporting**: Firmware `pairing_client.c` only sends `chipVariant: CONFIG_IDF_TARGET` and does not report `boardSlug`, `flashSizeMb`, `psramSizeMb`, or `partitionScheme` to `/api/device/pair` and `/api/device/heartbeat`.
-5. **Single-job CI Workflow**: `.github/workflows/build-firmware.yml` lacks a multi-board matrix covering the 11 cataloged boards, board-specific `sdkconfig` overlays, ESP-IDF v5.5 support for `esp32c5`/`esp32c61`, and per-board release ZIP manifests.
+5. **Single-job CI Workflow**: `.github/workflows/build-firmware.yml` lacks a multi-board matrix covering the 10 cataloged boards, board-specific `sdkconfig` overlays, ESP-IDF v5.5 support for `esp32c5`/`esp32c61`, and per-board release ZIP manifests.
 
 ### 2.2 Database & Schema Gaps (`database/migrations/0001_init.sql`)
 1. **`firmware_releases_name_ver_chip_unique` constraint**: `UNIQUE (name, version, chip_family)` prevents creating independent per-board releases that share a `chip_family` (e.g., `esp32-s3-devkitc-1-n16r8` 16MB vs `seeed-xiao-esp32s3` 8MB vs `esp32-s3-devkitc-1-v1-0` 8MB).
@@ -70,7 +70,7 @@ This document captures the Step 1 & Step 2 audit of HomecoreOS's existing firmwa
 
 ---
 
-## 3. Target Compatibility Matrix (All 11 Cataloged Boards)
+## 3. Target Compatibility Matrix (All 10 Cataloged Boards)
 
 | # | Board Slug | Chip | Flash / PSRAM | Partition Scheme | Flash Mode / Freq | Bootloader Offset | BOOT Pin | USB Interface | Wi-Fi Radio | Target Compatibility Key |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -84,22 +84,23 @@ This document captures the Step 1 & Step 2 audit of HomecoreOS's existing firmwa
 | 8 | `esp32-c5-devkitc-1` | `esp32c5` | 8MB / 8MB Quad | `dual_ota_8mb` | `dio` / `80m` | `0x2000` | `GPIO28` | Dual USB-C (UART + Native JTAG) | Dual-Band Wi-Fi 6 | `esp32c5-8m-dio-quad8m-ota8m-b28` |
 | 9 | `esp32-c61-devkitc-1` | `esp32c61` | 8MB / 2MB Quad | `dual_ota_8mb` | `dio` / `80m` | `0x0` | `GPIO9` | Dual USB-C (UART + Native JTAG) | Wi-Fi 6 | `esp32c61-8m-dio-quad2m-ota8m-b9` |
 | 10 | `esp8684-devkitm-1` | `esp32c2` | 4MB / 0MB | `dual_ota_4mb` | `dio` / `60m` | `0x0` | `GPIO9` | USB-UART Bridge (CP2102N) | Wi-Fi 4 | `esp32c2-4m-dio-none-ota4m-b9` |
-| 11 | `esp32-h2-devkitm-1` | `esp32h2` | 4MB / 0MB | `dual_ota_4mb` | `dio` / `64m` | `0x0` | `GPIO9` | Dual USB-C (UART + Native JTAG) | None (BLE/802.15.4) | `esp32h2-4m-dio-none-ota4m-b9` |
+The former row 11, `esp32-h2-devkitm-1` (`esp32h2`, 4MB / 0MB, `dio` / `64m`, `GPIO9`), is **deprecated**: no Wi-Fi radio, so no controller or Access firmware, no catalog entry and no CI build. Its board record and history are preserved but not offered.
 
 ### Binary Sharing Rule
 Only `seeed-xiao-esp32s3` and `esp32-s3-devkitc-1-v1-0` share an identical hardware binary profile (`esp32s3-8m-qio-octal8m-ota8m-b0`: ESP32-S3, 8MB QIO flash, 8MB Octal PSRAM, `dual_ota_8mb`, `BOOT=GPIO0`). Even where binaries are compatible, CI builds dedicated per-board packages and HomecoreOS enforces explicit `compatible_board_ids` / `compatible_board_slugs` / `firmware_compat_key` checks before flashing or OTA.
 
 ### Board `firmware_status` Governance
 - Only `esp32-s3-devkitc-1-n16r8` starts as `firmware_supported`.
-- All other 10 boards start as `catalog_only` (or `unsupported` where Wi-Fi is absent unless an ESP-Hosted/Thread bridge firmware is verified).
+- All other 9 boards start as `catalog_only`.
+- `esp32-h2-devkitm-1` is permanently `unsupported` (deprecated, no Wi-Fi radio); the trigger from migration `0016` refuses to publish it again.
 - A board transitions to `firmware_supported` **only after** a compatible release build succeeds, passes automated & hardware verification (`hardware_verified = true` / board in `verified_board_ids`), and is published.
 
 ---
 
 ## 4. Board-Aware Sensor Drivers & 22-Board Coverage (2026-11-15 Update)
 
-### 4.1 Expanded Multi-Board Matrix (21 ESP-IDF Boards + Isolated ESP8266)
-- **ESP-IDF v5.4 / v5.5.2 Matrix (21 boards in `firmware/boards/*.sdkconfig` & `.github/workflows/build-firmware.yml`)**:
+### 4.1 Expanded Multi-Board Matrix (20 ESP-IDF Boards + Isolated ESP8266)
+- **ESP-IDF v5.4 / v5.5.2 Matrix (20 boards in `firmware/boards/*.sdkconfig` & `.github/workflows/build-firmware.yml`)**:
   - The seeded Espressif DevKits plus the partner boards (`seeed-xiao-esp32s3`, `waveshare-esp32-s3-zero`, `nodemcu-esp8266`)
   - 5 additional Seeed Studio XIAO boards: `seeed-xiao-esp32c3`, `seeed-xiao-esp32c5` (`v5.5.2`, boot `0x2000`, `GPIO28`), `seeed-xiao-esp32c6`, `seeed-xiao-esp32s3-sense`, `seeed-xiao-esp32s3-plus`
   - 5 Waveshare ESP32 boards: `waveshare-esp32-c3-zero`, `waveshare-esp32-c6-zero`, `waveshare-esp32-s3-zero`, `waveshare-esp32-s3-pico`, `waveshare-esp32-s3-relay-6ch` (6 onboard output-only relays on GPIO 1, 2, 41, 42, 45, 46; expansion sensor GPIOs 4–9; default I2C on 8/9)
