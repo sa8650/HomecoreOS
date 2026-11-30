@@ -14,8 +14,12 @@ coverage/
 firmware/build/
 firmware/build.log
 firmware/managed_components/
-firmware/sdkconfig
-firmware/sdkconfig.old
+# ESP-IDF build outputs at any firmware level (build/ and *.bin/*.elf/*.map
+# above already cover these, but be explicit for config files).
+sdkconfig
+sdkconfig.version
+firmware/access/sdkconfig
+firmware/access/sdkconfig.old
 *.bin
 *.elf
 *.map
