@@ -170,7 +170,7 @@ console reports Unknown.
 `hc` `proto` `mode` `fw` `paired` `wifi_connected` `ssid` `rssi` `ip`
 `wifi_error` `mqtt_connected` `mqtt_error` `backend_reachable`
 `backend_authenticated` `backend_ok` `config_revision` `synced_config_revision`
-`pending_config` `heartbeat_age_sec` `heartbeat_interval_sec`
+`pending_config` `heartbeat_age_sec` `heartbeat_interval_sec` `provisioning_stage`
 `entities_known` `sensors_total` `sensors_reporting` `switches_total`
 `switches_reporting` `nodes_known` `nodes_total` `nodes_linked`
 `board` `partition` `uptime_sec` `free_heap` `backend_url`
@@ -179,6 +179,14 @@ console reports Unknown.
 `last_error`
 
 `HC HELLO` adds `uid_suffix` and `partition`.
+
+`provisioning_stage` is the same token the browser and the Access firmware use,
+so the local page names the exact step that is running or failing instead of a
+generic "waiting": `unprovisioned`, `wifi_connecting`, `pairing`,
+`mqtt_connecting`, `backend_verifying`, `verified`, `wifi_failed`,
+`mqtt_failed`, `backend_failed`. A board is only `verified` when it is paired,
+MQTT-authenticated **and** the Worker has answered a heartbeat — that is also
+the only moment temporary interfaces close.
 
 The heartbeat the board posts to the Worker carries the same facts (short keys
 `up`, `heap`, `bu`, `os`, `oe`, `es`, `els`, `sw`, `sb`), and they are stored in
@@ -193,6 +201,7 @@ use.
 | `0006_recovery_sessions.sql` | recovery sessions, events, reports |
 | `0007_pairing_identity_reuse.sql` | resolve a provisional setup slot to the installed board under the same account |
 | `0008_board_recovery_health.sql` | additive, nullable health facts (`uptime_sec`, `backend_url`, OTA/ESP-NOW/radio state, partition) |
+| `0015_pairing_code_integrity.sql` | releasable pairing-code claims (`claim_released_at`, `failure_reason`), `release_pairing_code_claim(uuid,text)`, and a `resolve_pairing_board` that serialises concurrent claims and never merges or deletes a `board_purpose = 'project'` record |
 
 Migrations are not applied automatically by the code change; apply them before
 deploying the Worker. Existing columns keep their meaning, so already-installed
@@ -228,6 +237,39 @@ it is local-only.
   abandons the session.
 - Re-pairing requires physical recovery mode plus a single-use code. A stored
   `physical_confirmed` flag from an earlier setup is not authorization.
+- A pairing code is *reserved*, not burned, while the Worker validates the
+  board. A known pre-validation failure (wrong firmware family for the target,
+  no broker configured, target record gone) releases the reservation, so fixing
+  the image and retrying with the same code works. Once MQTT credentials exist
+  the code stays consumed: the board record and EMQX have already changed.
+- A project (`board_purpose = 'project'`) board is never merged away, detached
+  from its project, or replaced by a new record during setup, repair or
+  recovery. A project's code always targets that one board.
+
+### Pairing failure reasons
+
+`POST /api/device/pair` returns `{error, reason}` where `reason` is a stable,
+sanitized token — never a code, token or internal id:
+
+| `reason` | Meaning | Code still usable |
+| --- | --- | --- |
+| `invalid_code` | unknown / expired / spent / exhausted | no (that code is gone) |
+| `code_expired`, `code_already_used`, `code_attempts_exhausted` | specific single-use failures | no |
+| `account_unavailable` | owning account is not active | no |
+| `incompatible_firmware` | board family does not match the target record (e.g. standard firmware for a project board) | **yes** |
+| `identity_conflict` | hardware UID / identity key already paid to another active record | **yes** |
+| `broker_not_configured` | Worker has no EMQX configuration; nothing was attempted | **yes** |
+| `broker_provision_failed` | EMQX rejected the new credentials | no (generate a new code) |
+| `target_unavailable` | the board record behind the code is deleted/missing | **yes** |
+| `physical_confirmation_required` | recovery re-pair without proof of possession | **yes** |
+| `rate_limited` | too many attempts from one address | unchanged |
+
+`POST /api/board-instances/pairing-status` accepts either `{pairingCode}` (which
+board does this code belong to?) or `{boardInstanceId}` (is *this* board
+connected?). It answers `{controller, verified}`, and `verified` is true only for
+`pairing_status = "paired"` **and** `mqtt_connected` **and** a real
+`last_heartbeat_at`. Browsers poll the board ID after submitting credentials,
+because the code is single-use and stops resolving the moment it is consumed.
 
 ## Browser / hardware compatibility
 

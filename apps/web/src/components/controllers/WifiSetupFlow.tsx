@@ -6,6 +6,11 @@ import {
   RiLoader4Line,
 } from "@remixicon/react";
 import { apiFetch, ApiError } from "@/lib/api";
+import {
+  issuePairingCodeForBoard,
+  issueProjectPairingCode,
+  type PairingCodeResult,
+} from "@/lib/board-pairing";
 import { getRealtimeClient } from "@/lib/realtime/sync-client";
 import { FormField, StatusAlert } from "@/components/shared/AppUi";
 import { Frame, FramePanel } from "@/components/reui/frame";
@@ -61,20 +66,36 @@ export function useCopyToClipboard() {
 export function usePairingWatch(pairingCode: string | null, controllerId: string | null) {
   const [online, setOnline] = useState(false);
   const [controllerName, setControllerName] = useState<string | null>(null);
+  const [stage, setStage] = useState<"waiting" | "wifi" | "paired" | "unreachable">("waiting");
 
   useEffect(() => {
+    // Watching starts when a code is issued: there is nothing to verify before
+    // that, and polling an idle record would just add noise.
     if (!pairingCode) return;
     let active = true;
 
     const poll = async () => {
       try {
-        const res = await apiFetch<{ controller: ControllerItem | null }>(
+        // Once the board record is known, poll that record: the code is
+        // single-use and stops resolving the moment it is consumed, which would
+        // otherwise leave the modal stuck on "waiting" after a real success.
+        const res = await apiFetch<{ controller: ControllerItem | null; verified?: boolean }>(
           "/api/board-instances/pairing-status",
-          { method: "POST", body: JSON.stringify({ pairingCode }) }
+          {
+            method: "POST",
+            body: JSON.stringify(
+              controllerId ? { boardInstanceId: controllerId } : { pairingCode }
+            ),
+          }
         );
         if (!active || !res.controller) return;
         setControllerName(res.controller.name);
-        if (res.controller.pairing_status === "paired" && res.controller.mqtt_connected) {
+        const paired = res.controller.pairing_status === "paired";
+        const mqtt = Boolean(res.controller.mqtt_connected);
+        if (res.controller.wifi_connected) setStage(paired ? "paired" : "wifi");
+        if (res.controller.last_error) setStage("unreachable");
+        // "Online" means paired + MQTT + a heartbeat the Worker has seen.
+        if (res.verified === true || (paired && mqtt && Boolean(res.controller.last_heartbeat_at))) {
           setOnline(true);
         }
       } catch {
@@ -98,7 +119,7 @@ export function usePairingWatch(pairingCode: string | null, controllerId: string
     };
   }, [pairingCode, controllerId]);
 
-  return { online, controllerName };
+  return { online, controllerName, stage };
 }
 
 /** The four fields the board's local page shows, with no secrets included. */
@@ -190,6 +211,9 @@ export function WifiSetupFlow({
   canManage,
   onSuccess,
   onClose,
+  projectId,
+  boardInstanceId,
+  operation,
 }: {
   boardOptions: Array<{ id: string; board: { id: string; model: string; supports_wifi?: boolean | null }; label: string }>;
   selectedBoardChoice: string;
@@ -201,6 +225,11 @@ export function WifiSetupFlow({
   canManage: boolean;
   onSuccess?: (message: string) => void;
   onClose: () => void;
+  /** Set inside an Attendly project: the code targets the project's own board. */
+  projectId?: string;
+  /** The exact project board record, when the caller already knows it. */
+  boardInstanceId?: string;
+  operation?: "initial" | "recovery" | "wifi_repair";
 }) {
   const [code, setCode] = useState<string | null>(null);
   const [controllerId, setControllerId] = useState<string | null>(null);
@@ -212,25 +241,60 @@ export function WifiSetupFlow({
   const selected = boardOptions.find((option) => option.id === selectedBoardChoice)?.board;
   const wifiUnsupported = selected?.supports_wifi === false;
 
+  /**
+   * Issues the code shown on the board's local page.
+   *
+   * Inside an Attendly project the code always belongs to the project's own
+   * permanent board: nothing is created, and the board keeps its ID, project
+   * link and history across every retry. The ordinary "create a controller"
+   * path is kept only for setups that are not part of a project.
+   */
   async function generateCode() {
     setBusy(true);
     setError(null);
     try {
-      const [kind, id] = selectedBoardChoice.split(":");
-      if (!id) throw new Error("Select the board model you are setting up.");
-      const res = await apiFetch<{ controller: ControllerItem; pairingCode: string }>(
-        "/api/board-instances",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            name: boardName.trim() || "HomecoreOS Board",
-            homeId: homes[0]?.id,
-            ...(kind === "catalog" ? { boardProfileId: id } : { customBoardProfileId: id }),
-          }),
-        }
-      );
-      setControllerId(res.controller.id);
-      setCode(res.pairingCode);
+      let issued: PairingCodeResult;
+
+      if (projectId) {
+        const projectBoardId = boardInstanceId ?? controllerId ?? null;
+        issued = projectBoardId
+          ? await issueProjectPairingCode(projectId, {
+              boardInstanceId: projectBoardId,
+              operation: operation ?? undefined,
+            })
+          : await issueProjectPairingCode(projectId, {
+              operation: operation ?? undefined,
+            });
+      } else if (boardInstanceId) {
+        issued = await issuePairingCodeForBoard(boardInstanceId, {
+          operation: operation ?? undefined,
+        });
+      } else {
+        const [kind, id] = selectedBoardChoice.split(":");
+        if (!id) throw new Error("Select the board model you are setting up.");
+        const res = await apiFetch<{ controller: ControllerItem; pairingCode: string }>(
+          "/api/board-instances",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              name: boardName.trim() || "HomecoreOS Board",
+              homeId: homes[0]?.id,
+              ...(kind === "catalog" ? { boardProfileId: id } : { customBoardProfileId: id }),
+            }),
+          }
+        );
+        issued = {
+          pairingCode: res.pairingCode,
+          boardInstanceId: res.controller.id,
+          operation: "initial",
+          purpose: "initial_pair",
+          requiresPhysicalConfirmation: false,
+          expiresAt: "",
+        };
+      }
+
+      setControllerId(issued.boardInstanceId);
+      setCode(issued.pairingCode);
     } catch (err) {
       setError(
         err instanceof ApiError || err instanceof Error ? err.message : "Could not generate a pairing code."

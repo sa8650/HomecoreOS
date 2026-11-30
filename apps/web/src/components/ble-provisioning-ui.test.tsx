@@ -318,8 +318,10 @@ describe("Unified controller action modal & BLE provisioning UI", () => {
           { status: 201, headers: { "Content-Type": "application/json" } }
         );
       }
+      // The exact board record is polled *after* the code is used — never the
+      // code — and success requires a heartbeat, not just "paired".
       if (url === "/api/board-instances/pairing-status" && init?.method === "POST") {
-        expect(JSON.parse(String(init.body))).toEqual({ pairingCode: "778899" });
+        expect(JSON.parse(String(init.body))).toEqual({ boardInstanceId: "ctrl-new-1" });
         return new Response(
           JSON.stringify({
             controller: makeController({
@@ -328,7 +330,9 @@ describe("Unified controller action modal & BLE provisioning UI", () => {
               pairing_status: "paired",
               wifi_connected: true,
               mqtt_connected: true,
+              last_heartbeat_at: "2026-01-01T00:00:00.000Z",
             }),
+            verified: true,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
@@ -473,6 +477,8 @@ describe("Unified controller action modal & BLE provisioning UI", () => {
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
+      // First attempt (no board yet): the panel creates the single controller
+      // record it will keep for every later retry.
       if (url === "/api/board-instances" && init?.method === "POST") {
         return new Response(
           JSON.stringify({ controller: makeController({ id: "ctrl-wifi-1" }), pairingCode: "908070" }),
@@ -480,7 +486,8 @@ describe("Unified controller action modal & BLE provisioning UI", () => {
         );
       }
       if (url === "/api/board-instances/pairing-status" && init?.method === "POST") {
-        expect(JSON.parse(String(init.body))).toEqual({ pairingCode: "908070" });
+        // Once the record exists, that record is polled (the code is single-use).
+        expect(JSON.parse(String(init.body))).toEqual({ boardInstanceId: "ctrl-wifi-1" });
         return new Response(
           JSON.stringify({
             controller: makeController({
@@ -488,7 +495,9 @@ describe("Unified controller action modal & BLE provisioning UI", () => {
               status: "online",
               pairing_status: "paired",
               mqtt_connected: true,
+              last_heartbeat_at: "2026-01-01T00:00:00.000Z",
             }),
+            verified: true,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
         );
@@ -547,12 +556,32 @@ describe("Unified controller action modal & BLE provisioning UI", () => {
         queueMicrotask(() => disconnectHandler?.());
       }
     );
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+    let cloudVerified: { boardInstanceId: string } | null = null;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url === "/api/board-instances") {
         return new Response(
           JSON.stringify({ controller: makeController({ id: "ctrl-disc-1" }), pairingCode: "119988" }),
           { status: 201, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/api/board-instances/pairing-status" && init?.method === "POST") {
+        // A BLE drop after the credentials were submitted must continue as a
+        // cloud verification of that same board, not as a Bluetooth failure.
+        cloudVerified = JSON.parse(String(init.body));
+        return new Response(
+          JSON.stringify({
+            controller: makeController({
+              id: "ctrl-disc-1",
+              status: "online",
+              pairing_status: "paired",
+              wifi_connected: true,
+              mqtt_connected: true,
+              last_heartbeat_at: "2026-01-01T00:00:00.000Z",
+            }),
+            verified: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
         );
       }
       return new Response(JSON.stringify({}), { status: 200 });
@@ -578,19 +607,88 @@ describe("Unified controller action modal & BLE provisioning UI", () => {
     await user.type(screen.getByLabelText("Wi-Fi Password"), "TempSecret");
     await user.click(screen.getByRole("button", { name: /Save & Connect/i }));
 
+    // The link dropped, but the board is discovered, verified and reported
+    // ready: the disconnect is part of the handoff, not a failure.
     await waitFor(() => {
-      expect(
-        screen.getByText(/Bluetooth connection dropped during configuration/i)
-      ).toBeInTheDocument();
+      expect(cloudVerified).toEqual({ boardInstanceId: "ctrl-disc-1" });
     });
-    expect(screen.getByRole("button", { name: /Reconnect via Bluetooth/i })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getAllByText(/Your board is ready!/i).length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText(/Bluetooth connection dropped during configuration/i)).toBeNull();
+    // Transient Wi-Fi password is cleared on completion.
+    expect(screen.queryByLabelText("Wi-Fi Password")).toBeNull();
+  });
 
-    // Returning to Screen A and reconnecting should NOT retain the wiped password
-    await user.click(screen.getByRole("button", { name: /Reconnect via Bluetooth/i }));
+  it("keeps the generic Bluetooth error when the link drops before credentials are sent", async () => {
+    const user = userEvent.setup();
+    Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
+    Object.defineProperty(navigator, "bluetooth", {
+      value: { requestDevice: vi.fn() },
+      configurable: true,
+    });
+
+    let disconnectHandler: (() => void) | undefined;
+    let connected = false;
+    vi.spyOn(HomecoreBleClient.prototype, "isConnected", "get").mockImplementation(
+      () => connected
+    );
+    vi.spyOn(HomecoreBleClient.prototype, "connectAndAuthenticate").mockImplementation(
+      async (opts) => {
+        disconnectHandler = opts?.onDisconnected;
+        connected = true;
+        return {
+          deviceInfo: {
+            board: "esp32-s3-devkitc-1-n16r8",
+            chip: "esp32s3",
+            fw: "1.5.0",
+            mode: "unprovisioned",
+            wifi: true,
+            ble_wifi: true,
+            paired: false,
+            mac_suffix: "D2D2",
+            proto: 1,
+            s1_mode: "auto",
+          },
+        };
+      }
+    );
+    vi.spyOn(HomecoreBleClient.prototype, "onStatusUpdate").mockImplementation(() => {});
+    const sendSpy = vi
+      .spyOn(HomecoreBleClient.prototype, "sendEncryptedCommand")
+      .mockImplementation(async () => {});
+    const fetchMock = vi.fn();
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    render(
+      <ControllerSetupModal
+        open={true}
+        initialView="setup_ble"
+        onClose={() => {}}
+        controllers={[]}
+        homes={sampleHomes}
+        catalogBoards={sampleCatalogBoards}
+        customBoardProfiles={[]}
+      />
+    );
+
     await user.click(screen.getByRole("button", { name: /Discover BLE Board/i }));
     await waitFor(() => {
-      expect(screen.getByLabelText("Wi-Fi Password")).toHaveValue("");
+      expect(screen.getByLabelText(/Wi-Fi Network Name \(SSID\)/i)).toBeInTheDocument();
     });
+
+    // The link drops while the user is still entering Wi-Fi details: nothing was
+    // submitted, so this really is a Bluetooth problem and no board is touched.
+    connected = false;
+    disconnectHandler?.();
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Bluetooth connection to the board was lost/i)
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Discover HomecoreOS Board/i)).toBeInTheDocument();
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("shows Step 5 MQTT error cleanly and allows editing Wi-Fi to retry when BLE stays open", async () => {

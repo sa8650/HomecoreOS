@@ -66,6 +66,7 @@ esp_err_t hc_wifi_start(homecore_config_t *cfg, bool allow_ap_portal) {
 #include "esp_wifi.h"
 #include "recovery_console.h"
 #include "recovery_logic.h"
+#include "url_normalize.h"
 
 #define WIFI_CONNECTED_BIT BIT0
 
@@ -391,7 +392,15 @@ static esp_err_t portal_post_handler(httpd_req_t *req) {
             }
         }
         if (strlen(backend) > 0) {
-            hc_copy_str(s_cfg_ref->backend_url, sizeof(s_cfg_ref->backend_url), backend);
+            /* Stored canonical: no trailing slash, scheme supplied when the user
+             * typed a bare host. A value that normalises to nothing keeps the
+             * previously stored URL instead of breaking the board. */
+            char normalized[192];
+            if (hc_normalize_backend_url(backend, normalized, sizeof(normalized))) {
+                hc_copy_str(s_cfg_ref->backend_url, sizeof(s_cfg_ref->backend_url), normalized);
+            } else {
+                ESP_LOGW(TAG, "Ignoring unusable backend URL from the setup page");
+            }
         }
         hc_copy_str(s_cfg_ref->prov_transport, sizeof(s_cfg_ref->prov_transport), "softap");
 
@@ -417,7 +426,7 @@ static esp_err_t portal_post_handler(httpd_req_t *req) {
         req,
         "<!doctype html><html><body style='font-family:sans-serif;padding:2rem;background:#0a0a0a;color:#fafafa'>"
         "<h2>Saved. Restarting the connection&hellip;</h2>"
-        "<p>Wi-Fi, the HomecoreOS website URL and any pairing/recovery code were saved. The controller is restarting its Wi-Fi connection and re-joining HomecoreOS with its existing board ID; devices, rooms, sensors, switches, Nodes and local automations are untouched.</p>"
+        "<p>Wi-Fi, the HomecoreOS website URL and any pairing/recovery code were saved. These are settings only &mdash; the board is not paired yet. It is reconnecting now and will re-join HomecoreOS with its existing board ID; devices, rooms, sensors, switches, Nodes and local automations are untouched.</p>"
         "<p>This temporary Wi-Fi network closes by itself once HomecoreOS confirms the board. You can disconnect from it now.</p>"
         "</body></html>"
     );

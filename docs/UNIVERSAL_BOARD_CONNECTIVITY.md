@@ -216,12 +216,48 @@ Actions for roles and transports a board does not support are hidden using
 the same registry the Worker uses. Statuses come from Worker telemetry pushed
 through `useLiveSync()`; no component-level polling was added.
 
-## 9. Verification and limitations
+## 9. Provisioning supervision (all roles)
+
+`firmware/main/provisioning_logic.c` owns the provisioning state machine, and
+both firmwares run it in the same order every tick:
+
+1. `hc_prov_note_stored_config` — the mode decision always reflects what NVS
+   holds now, so a BLE/portal setup that adds an SSID changes whether the board
+   is still unprovisioned.
+2. BOOT button (3 s = recovery, 10 s = factory reset; a 10 s reset is never part
+   of an ordinary repair).
+3. `hc_ble_prov_consume_pending_apply` — credentials are persisted **before**
+   any network change is applied.
+4. `hc_prov_tick` — the 15-minute recovery window, without erasing settings.
+5. `hc_prov_plan_interfaces` — one owner of "open both, close both", applied
+   every tick, so no exit path can forget BLE or the setup AP.
+6. Pairing claim with `hc_prov_wifi_backoff_ms` retries (2 s → 60 s). A claim
+   proves *credentials exist*, never that the board is connected.
+7. Verification: MQTT authentication **and** a Worker heartbeat, then
+   `hc_prov_on_pairing_completed` → the interfaces close and the cloud transport
+   resumes.
+
+`HomecoreOS-Access` (`firmware/access/main/access_main.c`) runs exactly this
+sequence plus its RFID loop, which keeps polling in every mode. Its stage
+machine (`access_progress.c`) reports `unprovisioned`, `wifi_connecting`,
+`pairing`, `mqtt_connecting`, `backend_verifying`, `verified`, `wifi_failed`,
+`mqtt_failed` or `backend_failed` to BLE and to the local page, so a failed setup
+names the step that failed instead of showing a generic timeout.
+
+The website URL typed into any setup surface is normalised on the board
+(`url_normalize.c`): a missing scheme becomes `https://`, the host is
+lowercased, and trailing slashes are removed, so a later `/api/...` join can
+never produce `//`. A URL that normalises to nothing keeps the previously stored
+value.
+
+## 10. Verification and limitations
 
 Automated gates added for this work:
 
 - `python3 firmware/scripts/verify_board_capabilities.py`
 - `gcc ... firmware/test/test_connectivity_logic.c firmware/main/connectivity_logic.c`
+- `gcc ... firmware/test/test_access_progress.c firmware/access/main/access_progress.c firmware/main/url_normalize.c`
+  (Access provisioning stages + website URL normalisation)
 - shared registry/route tests, Worker route-authority tests, frontend status tests
 - existing firmware host suites, board overlay checks, 21-target IDF build
   matrix, workspace typecheck/tests and database schema verification
@@ -239,3 +275,7 @@ Hardware limitations, stated plainly:
   network role is enabled.
 - RSSI limits, real channel behaviour, encrypted peer support and multi-Node
   saturation still require physical validation.
+- The Access supervision loop (BLE/Wi-Fi handoff, portal staying open until
+  verification, MQTT reconnect backoff, recovery without factory reset) is
+  host-tested only; it needs an ESP32 on a bench with a real broker to prove
+  timing, radio handoff and the local page behaviour.

@@ -17,6 +17,11 @@ import {
 } from "@homecoreos/shared";
 import { recordActivity } from "../lib/audit";
 import {
+  findProjectBoardForAccount,
+  issueBoardPairingCode,
+  type PairingCodeOperation,
+} from "../lib/board-pairing";
+import {
   assignNodeToController,
   changeBoardRole,
   issueBindingChallenge,
@@ -165,18 +170,66 @@ export function createBoardInstanceRoutes() {
 
   // The provisional setup slot may resolve to an installed board at claim.
   // Code stays in the POST body, never the URL or a query/access log.
+  /**
+   * POST /api/board-instances/pairing-status
+   *
+   * The verified truth about a board a browser is waiting for. Two lookups are
+   * accepted, because the setup modal and the board may disagree about which
+   * handle is freshest:
+   *
+   *   { pairingCode }       — the code's target board (the original contract)
+   *   { boardInstanceId }   — that exact board, polled *after* the code is used
+   *
+   * The second form is what makes "success" mean "this board is paired, its
+   * MQTT session is up and the Worker has heard from it", rather than "a code
+   * existed". Both forms are scoped to the authenticated account and never
+   * resolve to a different record.
+   */
   app.post("/pairing-status", async (c) => {
     const body = await c.req.json().catch(() => null);
-    const parsed = z.object({ pairingCode: z.string().regex(/^\d{6}$/) }).safeParse(body);
-    if (!parsed.success) return c.json({ error: "Invalid pairing code." }, 400);
+    const parsed = z
+      .object({
+        pairingCode: z.string().regex(/^\d{6}$/).optional(),
+        boardInstanceId: z.string().uuid().optional(),
+      })
+      .refine((value) => Boolean(value.pairingCode) !== Boolean(value.boardInstanceId), {
+        message: "Provide either a pairing code or a board instance ID.",
+      })
+      .safeParse(body);
+    if (!parsed.success) return c.json({ error: "Invalid pairing status request." }, 400);
     const auth = c.get("userAuth")!;
     const db = c.get("db");
-    const { data: code } = await db.from("pairing_codes").select("board_instance_id,used_at")
-      .eq("account_id", auth.accountId).eq("code_hash", await sha256Hex(parsed.data.pairingCode)).maybeSingle();
-    if (!code) return c.json({ error: "Pairing session not found." }, 404);
-    const { data: controller } = await db.from("board_instances").select("id,pairing_status,mqtt_connected,last_heartbeat_at,status")
-      .eq("id", (code as { board_instance_id: string }).board_instance_id).eq("account_id", auth.accountId).is("deleted_at", null).maybeSingle();
-    return c.json({ controller });
+
+    let targetBoardId = parsed.data.boardInstanceId ?? null;
+    if (!targetBoardId && parsed.data.pairingCode) {
+      const { data: code } = await db.from("pairing_codes").select("board_instance_id,used_at")
+        .eq("account_id", auth.accountId).eq("code_hash", await sha256Hex(parsed.data.pairingCode)).maybeSingle();
+      if (!code) return c.json({ error: "Pairing session not found." }, 404);
+      targetBoardId = (code as { board_instance_id: string }).board_instance_id;
+    }
+
+    const { data: controller } = await db.from("board_instances")
+      .select("id,name,pairing_status,mqtt_connected,wifi_connected,status,last_heartbeat_at,last_error,board_purpose,paired_at")
+      .eq("id", targetBoardId)
+      .eq("account_id", auth.accountId)
+      .is("deleted_at", null)
+      .is("permanently_deleted_at", null)
+      .maybeSingle();
+    if (!controller) return c.json({ error: "Pairing session not found." }, 404);
+
+    const row = controller as {
+      pairing_status?: string | null;
+      mqtt_connected?: boolean | null;
+      last_heartbeat_at?: string | null;
+    };
+    // Success is only reported for a board that is genuinely connected: the
+    // Worker has paired it, MQTT is authenticated, and a heartbeat has actually
+    // arrived (so "backend communication" is proven, not inferred).
+    const verified =
+      row.pairing_status === "paired" &&
+      row.mqtt_connected === true &&
+      Boolean(row.last_heartbeat_at);
+    return c.json({ controller, verified });
   });
 
   app.get("/", async (c) => {
@@ -1070,6 +1123,18 @@ export function createBoardInstanceRoutes() {
     }
   );
 
+  /**
+   * POST /api/board-instances/:id/regenerate-pairing-code
+   *
+   * Issues a new code for the *existing* board record. This is the endpoint the
+   * Attendly setup / repair / recovery flows use: it never creates a board, so a
+   * project keeps its one permanent `board_purpose = "project"` record.
+   *
+   * An optional `projectId` pins the code to a project: the board must be that
+   * project's primary or replacement slot. `operation` lets the caller ask for a
+   * Wi-Fi repair (keeps pairing and MQTT credentials) instead of a re-pair, but a
+   * never-paired board always receives an initial-pair code.
+   */
   app.post(
     "/:id/regenerate-pairing-code",
     requireStaffRole("owner", "administrator"),
@@ -1077,13 +1142,18 @@ export function createBoardInstanceRoutes() {
       const auth = c.get("userAuth")!;
       const db = c.get("db");
       const boardInstanceId = c.req.param("id");
+      const body = (await c.req.json().catch(() => ({}))) as {
+        projectId?: string;
+        operation?: PairingCodeOperation;
+      };
 
       const { data: controller } = await db
         .from("board_instances")
-        .select("id,name,paired_at,pairing_status")
+        .select("id,name,paired_at,pairing_status,board_purpose")
         .eq("id", boardInstanceId)
         .eq("account_id", auth.accountId)
         .is("deleted_at", null)
+        .is("permanently_deleted_at", null)
         .maybeSingle();
 
       if (!controller) return c.json({ error: "Controller not found." }, 404);
@@ -1092,38 +1162,28 @@ export function createBoardInstanceRoutes() {
         name: string;
         paired_at: string | null;
         pairing_status: string;
+        board_purpose: string;
       };
-      const isRecovery = Boolean(cRow.paired_at || cRow.pairing_status === "recovery_pending");
 
-      const { data: settings } = await db
-        .from("platform_settings")
-        .select("pairing_code_expiration_seconds")
-        .eq("id", 1)
-        .maybeSingle();
+      if (body.projectId || cRow.board_purpose === "project") {
+        const lookup = await findProjectBoardForAccount(db, {
+          accountId: auth.accountId,
+          projectId: body.projectId ?? null,
+          boardInstanceId,
+          requireProjectLink: Boolean(body.projectId),
+        });
+        if (!lookup.ok) {
+          return c.json({ error: lookup.error }, lookup.status ?? 409);
+        }
+      }
 
-      const ttlSeconds =
-        (settings as { pairing_code_expiration_seconds?: number } | null)
-          ?.pairing_code_expiration_seconds ?? 300;
-
-      await db
-        .from("pairing_codes")
-        .update({ used_at: new Date().toISOString() })
-        .eq("board_instance_id", boardInstanceId)
-        .eq("account_id", auth.accountId)
-        .is("used_at", null);
-
-      const pairingCode = generateSixDigitPairingCode();
-      const codeHash = await sha256Hex(pairingCode);
-      const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
-
-      await db.from("pairing_codes").insert({
-        account_id: auth.accountId,
-        board_instance_id: boardInstanceId,
-        code_hash: codeHash,
-        purpose: isRecovery ? "recovery" : "initial_pair",
-        requires_physical_confirmation: isRecovery,
-        expires_at: expiresAt,
-        created_by: auth.userId,
+      const issued = await issueBoardPairingCode({
+        db,
+        accountId: auth.accountId,
+        userId: auth.userId,
+        boardInstanceId,
+        board: cRow,
+        requestedOperation: body.operation,
       });
 
       await recordActivity(db, {
@@ -1132,15 +1192,17 @@ export function createBoardInstanceRoutes() {
         boardInstanceId,
         category: "pairing",
         action: "controller.pairing_code_regenerated",
-        summary: `Generated new ${isRecovery ? "recovery " : ""}pairing code for "${cRow.name}"`,
+        summary: `Generated new ${issued.operation === "initial" ? "initial " : issued.operation === "recovery" ? "recovery " : "Wi-Fi repair "}pairing code for "${cRow.name}"`,
       });
 
       return c.json({
-        pairingCode,
-        purpose: isRecovery ? "recovery" : "initial_pair",
-        requiresPhysicalConfirmation: isRecovery,
-        expiresAt,
-        expiresInSeconds: ttlSeconds,
+        pairingCode: issued.pairingCode,
+        purpose: issued.purpose,
+        operation: issued.operation,
+        requiresPhysicalConfirmation: issued.requiresPhysicalConfirmation,
+        expiresAt: issued.expiresAt,
+        expiresInSeconds: issued.expiresInSeconds,
+        boardInstanceId,
       });
     }
   );

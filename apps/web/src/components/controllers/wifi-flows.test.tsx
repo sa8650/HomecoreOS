@@ -66,7 +66,16 @@ describe("Setup with Wi-Fi panel", () => {
         return json({ controller: makeController({ id: "ctrl-new", status: "pending", pairing_status: "pending" }), pairingCode: "135790" }, 201);
       }
       if (url === "/api/board-instances/pairing-status") {
-        return json({ controller: makeController({ id: "ctrl-new", pairing_status: "paired", mqtt_connected: true }) });
+        // Success requires a heartbeat the Worker actually saw.
+        return json({
+          controller: makeController({
+            id: "ctrl-new",
+            pairing_status: "paired",
+            mqtt_connected: true,
+            last_heartbeat_at: "2026-01-01T00:00:00.000Z",
+          }),
+          verified: true,
+        });
       }
       return json({});
     }) as typeof fetch;
@@ -105,6 +114,8 @@ describe("Setup with Wi-Fi panel", () => {
     expect(screen.getAllByText(/Save and Restart/).length).toBeGreaterThan(0);
     expect(screen.getByText(/this HomecoreOS address/)).toBeInTheDocument();
 
+    // Ordinary setup (no project): the controller record is created once, so a
+    // retry later reuses it instead of making a second record.
     expect(calls[0]).toEqual({
       url: "/api/board-instances",
       body: { name: "Porch Hub", boardProfileId: "board-s3" },
@@ -174,10 +185,24 @@ describe("Repair / Recover with Wi-Fi panel", () => {
       const url = typeof input === "string" ? input : input.toString();
       calls.push({ url, method: init?.method });
       if (url === "/api/board-instances/ctrl-1/regenerate-pairing-code") {
-        return json({ pairingCode: "908070", purpose: "recovery", requiresPhysicalConfirmation: true });
+        return json({
+          pairingCode: "908070",
+          boardInstanceId: "ctrl-1",
+          operation: "recovery",
+          purpose: "recovery",
+          requiresPhysicalConfirmation: true,
+        });
       }
       if (url === "/api/board-instances/pairing-status") {
-        return json({ controller: makeController({ id: "ctrl-1", pairing_status: "paired", mqtt_connected: true }) });
+        return json({
+          controller: makeController({
+            id: "ctrl-1",
+            pairing_status: "paired",
+            mqtt_connected: true,
+            last_heartbeat_at: "2026-01-01T00:00:00.000Z",
+          }),
+          verified: true,
+        });
       }
       return json({});
     }) as typeof fetch;
