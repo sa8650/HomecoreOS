@@ -44,13 +44,6 @@ static esp_err_t http_event_cb(esp_http_client_event_t *evt) {
     return ESP_OK;
 }
 
-static void copy_json_str(cJSON *obj, const char *key, char *dst, size_t max_len) {
-    cJSON *item = cJSON_GetObjectItem(obj, key);
-    if (cJSON_IsString(item) && item->valuestring) {
-        hc_copy_str(dst, max_len, item->valuestring);
-    }
-}
-
 void hc_net_get_sta_ip(char *out, size_t max_len) {
     snprintf(out, max_len, "0.0.0.0");
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
