@@ -58,6 +58,10 @@ jobs:
           set -eu
           python3 firmware/scripts/verify_firmware_image.py --verify-board-overlays firmware/boards
           python3 firmware/scripts/verify_board_capabilities.py
+          # Every .c in firmware/main must be in the component SRCS: a source that
+          # is present but unlisted compiles to nothing and only fails at the
+          # final link of every Wi-Fi target.
+          python3 firmware/scripts/verify_access_firmware.py
           python3 firmware/scripts/verify_firmware_image.py --verify-esp8266-profile firmware/esp8266/board-profile.json
           python3 -m unittest -v firmware/scripts/test_verify_firmware_image.py
           gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_connectivity_logic.c firmware/main/connectivity_logic.c -o /tmp/test_connectivity_logic
@@ -463,6 +467,32 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # A Docker Hub / CDN hiccup makes the toolchain image pull fail with exit
+      # code 125 before any source is compiled. Warm the image here with a
+      # bounded retry so a registry outage is reported as such, instead of
+      # looking like a firmware build failure in the matrix.
+      - name: Pre-pull the ESP-IDF toolchain image (retry on registry errors)
+        shell: bash
+        env:
+          IDF_VERSION: ${{ matrix.idf_version }}
+        run: |
+          set -u
+          image="espressif/idf:${IDF_VERSION}"
+          for attempt in 1 2 3 4; do
+            echo "Pulling ${image} (attempt ${attempt}/4)"
+            if docker pull "${image}"; then
+              echo "Toolchain image available."
+              exit 0
+            fi
+            if [ "${attempt}" -lt 4 ]; then
+              backoff=$(( attempt * 20 ))
+              echo "Registry pull failed; retrying in ${backoff}s"
+              sleep "${backoff}"
+            fi
+          done
+          echo "::error::Could not pull ${image} after 4 attempts. This is a registry/network failure, not a firmware problem."
+          exit 1
 
       - name: Build ESP-IDF firmware (${{ matrix.board_slug }})
         uses: espressif/esp-idf-ci-action@v1

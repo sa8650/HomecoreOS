@@ -50,6 +50,7 @@ idf_component_register(
     SRCS
         "main.c"
         "nvs_store.c"
+        "url_normalize.c"
         "wifi_portal.c"
         "ble_provisioning.c"
         "ble_protocol_logic.c"
