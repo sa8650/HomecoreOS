@@ -167,16 +167,23 @@ first-class, tested path rather than an error state.
 | **BUG-UI-02** | Manual card registration always failed | The dashboard POSTed to `/attendly/cards`, which has no POST handler (the route is `/attendly/cards/manual`) | Corrected URL; a UI test asserts the old URL is never used. |
 | **BUG-UI-03** | "Deactivate Card" reported "Invalid RFID card update." | The dashboard sent `status: "inactive"` and updated optimistically | Sends the DB id in path and body, uses the accepted token, and only reports success after the server returns the saved row. Reactivation is reachable from the same row. |
 | **BUG-API-01** | `GET /attendly/enrollments/active` always 404'd | `/:sessionId` was registered first and captured `"active"` | Reordered; a Worker test pins it. |
+| **BUG-CMP-01** | 20/20 ESP-IDF board builds red | `monotonic_ms()` defined below its first use, no prototype | Moved above its first use. |
+| **BUG-CMP-02** | 20/20 ESP-IDF board builds red | `dec->line1` is an inline array, so testing it against NULL is always true (`-Werror=address`) | Test `line1[0]` instead. |
+| **BUG-CMP-03** | 20/20 ESP-IDF board builds red | `%02u` into a 6-byte buffer, `%06lx…` into 37 bytes: `-Werror=format-truncation` | `batch_id` was genuinely 9 bytes too small (a corrupted id on every upload); the time buffers now clamp into a local so the bound is real rather than padding the buffer |
 
 ### 9.3 Verification for §9
 
 - Firmware: `test_access_logic` (offline decisions + RFC3339 round-trip over a full
   year), `test_offline_queue` (durability, CRC, wraparound, overflow),
   `test_attendance_policy` (24 shared vectors), `verify_access_locking`
-  (21 files / 181 functions), `offline_queue_report --check` (20/20).
+  (21 files / 182 functions), `offline_queue_report --check` (20/20).
 - Worker: 212/212 across 33 files, including 19 Attendly lifecycle and
   offline-batch cases.
 - Web: enrollment state machine 14/14; enrollment and card lifecycle UI 4/4.
+- ESP-IDF: **20/20 board targets build green** in CI run
+  [46495409827](https://github.com/sa8650/HomecoreOS/actions/runs/46495409827).
+  This is the only real compile check for the access firmware — three of the
+  four compile defects above could not appear in a host build.
 - Pending, and not claimed: a real power cut on hardware with a full 128-card
   cache, and an actual multi-hour offline window.
 
