@@ -160,6 +160,80 @@ def verify_access_tree() -> list[str]:
             errors.append("access_main.c must gate 'paired' on MQTT connectivity")
         if "hc_http_post_heartbeat" not in main_txt:
             errors.append("access_main.c must verify the board with a Worker heartbeat")
+        # Scan delivery is a single authoritative HTTPS operation. An MQTT
+        # copy of the scan event has no Worker consumer and could only
+        # create duplicate attendance records, so it must stay removed.
+        if "hc_access_mqtt_publish_project_event" in main_txt:
+            errors.append(
+                "access_main.c must not publish scan events over MQTT; "
+                "POST /api/device/project/scan is the single authoritative path"
+            )
+
+    # --- Attendly connectivity: direct cloud only, no ESP-NOW -------------
+    # HomecoreOS-Access connects Wi-Fi -> HTTPS pairing -> EMQX MQTT/TLS ->
+    # Worker heartbeat. It must never link the smart-home ESP-NOW transport,
+    # the Controller/Node role runtime, or carry ESP-NOW configuration.
+    for path in sorted(ACCESS_DIR.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="strict")
+        except (UnicodeDecodeError, OSError):
+            continue
+        lowered = text.lower()
+        for token in ("espnow", "esp_now", "esp-now"):
+            if token in lowered:
+                errors.append(
+                    f"{path.relative_to(REPO)} contains an ESP-NOW reference ({token!r}); "
+                    "HomecoreOS-Access must use direct Wi-Fi/MQTT connectivity only"
+                )
+                break
+
+    if access_cmake.exists():
+        for forbidden in ("espnow_link.c", "role_runtime.c"):
+            if forbidden in cmake_txt:
+                errors.append(
+                    f"firmware/access/main/CMakeLists.txt must not compile {forbidden}; "
+                    "the Access image links no ESP-NOW transport or Controller/Node role runtime"
+                )
+        if "portal_form_logic.c" not in cmake_txt:
+            errors.append("firmware/access/main/CMakeLists.txt must compile the shared portal_form_logic.c")
+
+    kconfig = ACCESS_DIR / "main" / "Kconfig.projbuild"
+    if kconfig.exists():
+        kconfig_txt = kconfig.read_text(encoding="utf-8")
+        for symbol in ("HOMECORE_ROLE_DEFAULT", "HOMECORE_ESPNOW_CHANNEL"):
+            if symbol in kconfig_txt:
+                errors.append(
+                    f"firmware/access/main/Kconfig.projbuild must not define {symbol}; "
+                    "Attendly boards have no Controller/Node role or ESP-NOW channel"
+                )
+
+    # The Access role bridge must report "access", never "controller"/"node",
+    # so a project board can never be mistaken for a smart-home board.
+    bridge = ACCESS_DIR / "main" / "access_config_bridge.c"
+    if bridge.exists():
+        bridge_txt = bridge.read_text(encoding="utf-8")
+        if '"role", "access"' not in bridge_txt:
+            errors.append('access_config_bridge.c must report heartbeat role "access"')
+        if '"role", "controller"' in bridge_txt or '"role", "node"' in bridge_txt:
+            errors.append("access_config_bridge.c must never report a Controller/Node role")
+
+    # The shared local portal must render the Attendly Reader profile for the
+    # Access family (and the shared form validator must be compiled in).
+    portal = REPO / "firmware/main/wifi_portal.c"
+    if portal.exists():
+        portal_txt = portal.read_text(encoding="utf-8")
+        if "Attendly Reader Setup" not in portal_txt:
+            errors.append("firmware/main/wifi_portal.c must render the Attendly Reader Setup page for HomecoreOS-Access")
+        if "hc_portal_evaluate_form" not in portal_txt:
+            errors.append("firmware/main/wifi_portal.c must validate submissions with hc_portal_evaluate_form")
+
+    main_cmake = REPO / "firmware/main/CMakeLists.txt"
+    if main_cmake.exists():
+        main_cmake_txt = main_cmake.read_text(encoding="utf-8")
+        if "portal_form_logic.c" not in main_cmake_txt:
+            errors.append("firmware/main/CMakeLists.txt must compile portal_form_logic.c")
 
     for part_csv in sorted(MAIN_PARTITIONS.glob("*.csv")):
         mirror = ACCESS_PARTITIONS / part_csv.name

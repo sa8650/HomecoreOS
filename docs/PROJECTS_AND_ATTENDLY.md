@@ -57,7 +57,7 @@ Smart-home controller/node boards and dedicated project terminals never share fi
 
 ---
 
-## 4. Device-to-Cloud Scan, Feedback & Offline Queue Protocol
+## 4. Device-to-Cloud Scan & Feedback Protocol
 
 1. **Dynamic Config Sync (`${prefix}/config/snapshot`)**:
    - When `board_purpose === 'project'`, `ConsolidatedControllerConfigSnapshot` includes:
@@ -82,11 +82,11 @@ Smart-home controller/node boards and dedicated project terminals never share fi
      }
      ```
 2. **Card Tap Flow**:
-   - `HomecoreOS-Access` reads ISO14443A UIDs over SPI (`rc522_driver.c`), normalizes uppercase hex, applies local debounce, and publishes a scan event to MQTT `${prefix}/project/event`. It also sends the event over authenticated HTTPS to `POST /api/device/project/scan`, where it is processed. A read indication is not attendance confirmation.
+   - `HomecoreOS-Access` reads ISO14443A UIDs over SPI (`rc522_driver.c`), normalizes uppercase hex, applies local debounce, and sends the scan event over authenticated HTTPS to `POST /api/device/project/scan`, where it is processed once by the Worker. There is **no** MQTT `${prefix}/project/event` copy: the Worker has no consumer for it, and a second delivery path could only create duplicate attendance records. A read indication is not attendance confirmation.
    - If an **Enrollment Session** is active (`project_rfid_enrollments.status = 'awaiting_scan'`), the Worker attempts to bind the UID or flags a duplicate-card conflict.
    - Otherwise, `evaluateAttendanceScan` classifies the tap (`check_in`, `late_check_in`, `check_out`, `duplicate_debounced`, `rejected_unregistered`, `rejected_inactive_card`) in the project's IANA timezone, updates `project_attendance_records`, publishes immediate buzzer/OLED feedback (`${prefix}/cmd/project`), and broadcasts a live `project` sync event to open browser tabs.
-3. **Offline behavior**:
-   - If Wi-Fi or MQTT is unavailable, the firmware indicates an error and does not record or queue the scan. A card must be scanned again after connectivity is restored.
+3. **Offline behavior (no offline queue)**:
+   - `POST /api/device/project/scan` is the single authoritative, idempotent attendance-processing operation (idempotency key: `(project_id, event_id)`). When Wi-Fi or MQTT is unavailable, the firmware indicates an error and does **not** record or queue the scan — there is no 64-scan offline queue and no deferred flush. A card must be scanned again after connectivity is restored.
 
 ---
 

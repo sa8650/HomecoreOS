@@ -58,6 +58,7 @@ idf_component_register(
         "${HC_SHARED_MAIN}/ble_provisioning.c"
         "${HC_SHARED_MAIN}/ble_protocol_logic.c"
         "${HC_SHARED_MAIN}/provisioning_logic.c"
+        "${HC_SHARED_MAIN}/portal_form_logic.c"
         "${HC_SHARED_MAIN}/pairing_client.c"
         "${HC_SHARED_MAIN}/pairing_logic.c"
         "${HC_SHARED_MAIN}/runtime_health.c"

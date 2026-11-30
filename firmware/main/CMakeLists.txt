@@ -62,6 +62,7 @@ idf_component_register(
         "ble_provisioning.c"
         "ble_protocol_logic.c"
         "provisioning_logic.c"
+        "portal_form_logic.c"
         "pairing_client.c"
         "pairing_logic.c"
         "runtime_health.c"

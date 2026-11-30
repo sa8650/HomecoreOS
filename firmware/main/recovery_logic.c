@@ -244,11 +244,23 @@ bool hc_rec_action_allowed(
         case HC_REC_ACTION_MQTT:
         case HC_REC_ACTION_CONFIG:
         case HC_REC_ACTION_RESTART:
-        case HC_REC_ACTION_ESPNOW:
         case HC_REC_ACTION_RETRY_PAIRING:
             /* Ordinary repairs never need physical confirmation: they keep
              * identity, pairing and every device assignment. A pairing retry
              * only re-sends the code the board already holds. */
+            return true;
+
+        case HC_REC_ACTION_ESPNOW:
+            /* A board without an ESP-NOW radio cannot re-open one. Every
+             * HomecoreOS-Access reader reports espnow_supported=false (it
+             * connects directly over Wi-Fi/MQTT), so this repair is refused
+             * for Attendly boards instead of pretending to re-link Nodes. */
+            if (!snap->espnow_supported) {
+                if (out_reason && reason_cap) {
+                    copy_str(out_reason, reason_cap, "This board has no ESP-NOW radio to re-open.");
+                }
+                return false;
+            }
             return true;
 
         case HC_REC_ACTION_PAIR:

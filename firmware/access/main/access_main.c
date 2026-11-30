@@ -383,11 +383,14 @@ static void dispatch_scan_event_to_cloud(const hc_access_scan_decision_t *dec) {
     cJSON_Delete(ev);
     if (!payload) return;
 
-    // 1. Publish over EMQX TLS MQTT (${topic_prefix}/project/event)
-    hc_access_mqtt_publish_project_event(payload);
-
-    // 2. Deliver to authoritative Worker endpoint (/api/device/project/scan)
-    //    Worker deduplicates by (project_id, event_id) and returns verified result.
+    // Single authoritative delivery: authenticated HTTPS to the Worker
+    // (/api/device/project/scan). The Worker deduplicates by
+    // (project_id, event_id) and returns the verified result in the HTTPS
+    // response. There is deliberately no MQTT copy of the scan event: the
+    // Worker has no consumer for it, and a second path could only create
+    // duplicate attendance records. (The Worker still echoes the result to
+    // the board over MQTT as a fallback; the firmware deduplicates that
+    // echo by event_id in hc_access_on_backend_result.)
     char *resp_buf = NULL;
     esp_err_t http_err = hc_http_post_authenticated_json(
         &s_config,
