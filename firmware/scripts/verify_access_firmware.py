@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -111,6 +112,33 @@ def verify_access_tree() -> list[str]:
         for own in ("access_progress.c", "url_normalize.c"):
             if own not in cmake_txt:
                 errors.append(f"firmware/access/main/CMakeLists.txt must compile {own}")
+
+    # Every shared source that is compiled into a firmware component must be
+    # listed. A source file that exists but is not in SRCS compiles to nothing,
+    # which only surfaces as an "undefined reference" at the very last link
+    # step of every Wi-Fi target — expensive, and easy to miss because the
+    # ESP32-H2 build (no Wi-Fi code paths) still links cleanly.
+    for component_dir in (REPO / "firmware/main", ACCESS_DIR / "main"):
+        cmake = component_dir / "CMakeLists.txt"
+        if not cmake.exists():
+            continue
+        cmake_text = cmake.read_text(encoding="utf-8")
+        # Match actual SRCS entries (quoted "name.c" or ${HC_SHARED_MAIN}/name.c),
+        # not a bare substring: mentioning a file in a comment must not pass.
+        registered = set(re.findall(r'"([\w.]+\.c)"', cmake_text))
+        registered |= set(re.findall(r"\$\{HC_SHARED_MAIN\}/([\w.]+)", cmake_text))
+        for source in sorted(component_dir.glob("*.c")):
+            if source.name not in registered:
+                errors.append(
+                    f"{component_dir.name}/CMakeLists.txt does not compile {source.name} "
+                    f"(a missing SRCS entry only fails at link time)"
+                )
+        # Shared sources referenced via ${HC_SHARED_MAIN} must resolve to real files.
+        for shared_ref in re.findall(r"\$\{HC_SHARED_MAIN\}/([\w.]+)", cmake_text):
+            if not (REPO / "firmware/main" / shared_ref).exists():
+                errors.append(
+                    f"{component_dir.name}/CMakeLists.txt references missing shared source {shared_ref}"
+                )
 
     access_main = ACCESS_DIR / "main" / "access_main.c"
     if access_main.exists():

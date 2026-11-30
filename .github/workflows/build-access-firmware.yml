@@ -91,6 +91,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The toolchain image (espressif/idf) is pulled from Docker Hub on every
+      # run. A transient CDN/registry hiccup kills the job with exit code 125
+      # before any source is compiled, which is indistinguishable from a real
+      # build failure once it reaches the matrix. Warm the image first with a
+      # bounded retry, then let the action reuse the cached layers.
+      - name: Pre-pull the ESP-IDF toolchain image (retry on registry errors)
+        shell: bash
+        env:
+          IDF_VERSION: ${{ matrix.idf_version }}
+        run: |
+          set -u
+          image="espressif/idf:${IDF_VERSION}"
+          for attempt in 1 2 3 4; do
+            echo "Pulling ${image} (attempt ${attempt}/4)"
+            if docker pull "${image}"; then
+              echo "Toolchain image available."
+              exit 0
+            fi
+            if [ "${attempt}" -lt 4 ]; then
+              backoff=$(( attempt * 20 ))
+              echo "Registry pull failed; retrying in ${backoff}s"
+              sleep "${backoff}"
+            fi
+          done
+          echo "::error::Could not pull ${image} after 4 attempts. This is a registry/network failure, not a firmware problem."
+          exit 1
+
       - name: Build ESP-IDF HomecoreOS-Access (${{ matrix.board_slug }})
         uses: espressif/esp-idf-ci-action@v1
         env:
