@@ -30,6 +30,93 @@ ACCESS_PARTITIONS = ACCESS_DIR / "partitions"
 
 EXCLUDED_CHIPS = {"esp8266", "esp32h2", "esp32h21", "esp32h4", "esp32p4"}
 
+# File extensions of maintained source/configuration files that the
+# ESP-NOW scan applies to. Build outputs, generated headers, linker maps,
+# binaries and other ESP-IDF-generated artifacts are intentionally excluded
+# because they can contain ESP-NOW references from ESP-IDF itself even though
+# Attendly never uses ESP-NOW.
+MAINTAINED_EXTENSIONS = {
+    ".c",
+    ".h",
+    ".cmake",
+    ".txt",  # CMakeLists.txt, Kconfig.projbuild
+    ".py",
+    ".json",
+    ".csv",
+    ".md",
+    ".sdkconfig",  # board sdkconfig overlays under firmware/boards/
+}
+
+# Exact filenames that always denote generated/build output and must never be
+# scanned for ESP-NOW references.
+GENERATED_EXACT_NAMES = {
+    "build.ninja",
+    "sdkconfig",
+    "sdkconfig.h",
+    "sdkconfig.old",
+    "sdkconfig.version",
+    "kconfig_menus.json",
+    "compile_commands.json",
+    "flasher_args.json",
+    "flash_args",
+    "app_description.json",
+}
+
+# Name prefixes that denote generated/build output.
+GENERATED_NAME_PREFIXES = ("gen_", "_generic.", "_periph.")
+
+# Directory name components that denote build/generated output.
+GENERATED_DIR_COMPONENTS = (
+    "build",
+    "generated",
+    ".git",
+    "__pycache__",
+)
+
+
+def is_maintained_source_file(path: pathlib.Path) -> bool:
+    """Return True if `path` is a maintained source/config file worth scanning.
+
+    Generated build outputs, ESP-IDF-generated configuration, binaries,
+    linker maps and similar artifacts are excluded: they can legitimately
+    contain ESP-NOW references from ESP-IDF itself even though Attendly
+    never uses ESP-NOW.
+    """
+    # Skip anything inside a build/generated directory.
+    parts = path.parts
+    for comp in GENERATED_DIR_COMPONENTS:
+        if comp in parts:
+            return False
+
+    name = path.name
+    # Skip generated files by exact name match.
+    if name in GENERATED_EXACT_NAMES:
+        return False
+
+    # Skip generated files by name prefix.
+    for prefix in GENERATED_NAME_PREFIXES:
+        if name.startswith(prefix):
+            return False
+
+    # Only scan maintained source/config extensions.
+    if path.suffix not in MAINTAINED_EXTENSIONS:
+        # Some maintained config files use non-standard extensions (or none).
+        if name.startswith("Kconfig") or name == "CMakeLists.txt":
+            pass
+        elif name.startswith("sdkconfig.defaults"):
+            pass
+        else:
+            return False
+
+    # sdkconfig / sdkconfig.version / sdkconfig.old are build outputs.
+    # sdkconfig.defaults* is maintained configuration.
+    if name == "sdkconfig":
+        return False
+    if name.startswith("sdkconfig.") and not name.startswith("sdkconfig.defaults"):
+        return False
+
+    return True
+
 
 def resolve_compatible_access_boards() -> list[dict]:
     data = json.loads(REGISTRY.read_text(encoding="utf-8"))
@@ -173,8 +260,13 @@ def verify_access_tree() -> list[str]:
     # HomecoreOS-Access connects Wi-Fi -> HTTPS pairing -> EMQX MQTT/TLS ->
     # Worker heartbeat. It must never link the smart-home ESP-NOW transport,
     # the Controller/Node role runtime, or carry ESP-NOW configuration.
+    #
+    # Only maintained source/config files are scanned. ESP-IDF-generated
+    # build outputs (build.ninja, sdkconfig.h, linker maps, binaries, etc.)
+    # are excluded because they can contain ESP-NOW references from ESP-IDF
+    # itself even though Attendly never uses ESP-NOW.
     for path in sorted(ACCESS_DIR.rglob("*")):
-        if not path.is_file():
+        if not path.is_file() or not is_maintained_source_file(path):
             continue
         try:
             text = path.read_text(encoding="utf-8", errors="strict")
