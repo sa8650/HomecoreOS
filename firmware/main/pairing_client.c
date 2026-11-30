@@ -726,3 +726,12 @@ esp_err_t hc_http_post_authenticated_json(
     if (!cfg || !cfg->paired || !path || !json_payload) return ESP_ERR_INVALID_STATE;
     return perform_http_json(cfg, HTTP_METHOD_POST, path, json_payload, true, out_resp_buf);
 }
+
+esp_err_t hc_http_get_authenticated(
+    const homecore_config_t *cfg,
+    const char *path,
+    char **out_resp_buf
+) {
+    if (!cfg || !cfg->paired || !path) return ESP_ERR_INVALID_STATE;
+    return perform_http_json(cfg, HTTP_METHOD_GET, path, NULL, true, out_resp_buf);
+}

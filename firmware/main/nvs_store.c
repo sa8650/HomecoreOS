@@ -381,6 +381,55 @@ esp_err_t hc_nvs_save_io_json(const char *json) {
     return err;
 }
 
+/*
+ * Stored as a BLOB, not a string.
+ *
+ * NVS limits strings to 4000 bytes; the authorisation cache is ~70 bytes per
+ * card and holds up to 128 cards, so a full roster overflows that limit and
+ * `nvs_set_str` fails with ESP_ERR_NVS_VALUE_TOO_LONG. The save looked successful
+ * at the call site while nothing was written, so a reboot during an outage came
+ * back with "Offline: No Cache" precisely on the sites with the most employees.
+ * Blobs have no such cap (only the partition budget), and the length travels
+ * with the data so a truncated read cannot be mistaken for valid JSON.
+ */
+#define HC_NVS_KEY_OFFLINE_CACHE "off_cach_b"
+
+esp_err_t hc_nvs_load_offline_cache(char *buf, size_t max_len) {
+    if (!buf || max_len < 2) return ESP_ERR_INVALID_ARG;
+    buf[0] = '\0';
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(HOMECORE_NVS_NAMESPACE, NVS_READONLY, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    /* One spare byte for the terminator the caller expects to find. */
+    size_t len = max_len - 1;
+    err = nvs_get_blob(h, HC_NVS_KEY_OFFLINE_CACHE, buf, &len);
+    nvs_close(h);
+    if (err != ESP_OK) {
+        buf[0] = '\0';
+        return err;
+    }
+    buf[len] = '\0';
+    return ESP_OK;
+}
+
+esp_err_t hc_nvs_save_offline_cache(const char *json) {
+    if (!json) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(HOMECORE_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    const size_t len = strlen(json);
+    err = nvs_set_blob(h, HC_NVS_KEY_OFFLINE_CACHE, json, len);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
 bool hc_nvs_health_check(void) {
     nvs_handle_t h;
     esp_err_t err = nvs_open(HOMECORE_NVS_NAMESPACE, NVS_READWRITE, &h);

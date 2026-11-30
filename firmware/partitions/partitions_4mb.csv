@@ -6,3 +6,8 @@ otadata,  data, ota,     0xf000,   0x2000,
 phy_init, data, phy,     0x11000,  0x1000,
 ota_0,    app,  ota_0,   0x20000,  0x1E0000,
 ota_1,    app,  ota_1,   0x200000, 0x1E0000,
+# HomecoreOS-Access offline attendance queue (append-only log, power-loss safe).
+# 64 KiB holds ~700 queued scans at 92 bytes each - far beyond any realistic
+# offline window for a 4 MB reader. Placed after both OTA slots so it survives
+# an OTA update to either slot.
+attendq,  data, nvs,     0x3E0000, 0x10000,

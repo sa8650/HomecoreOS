@@ -55,10 +55,26 @@ jobs:
         shell: bash
         run: |
           set -eu
-          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main firmware/access/main/access_logic.c firmware/test/test_access_logic.c -o /tmp/test_access_logic
+          # The offline decisions in access_logic call the shared policy engine,
+          # so the engine is linked here too. It used to be omitted and the link
+          # failure only showed up in this workflow.
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main \
+            firmware/access/main/access_logic.c firmware/access/main/attendance_policy.c \
+            firmware/test/test_access_logic.c -o /tmp/test_access_logic
           /tmp/test_access_logic
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main \
+            firmware/access/main/attendance_policy.c firmware/test/test_attendance_policy.c \
+            -o /tmp/test_attendance_policy
+          /tmp/test_attendance_policy
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main \
+            firmware/access/main/offline_queue.c firmware/test/test_offline_queue.c \
+            -o /tmp/test_offline_queue
+          /tmp/test_offline_queue
           python3 firmware/scripts/verify_access_firmware.py
-          python3 -m unittest discover -s firmware/scripts -p test_verify_access_firmware.py -v
+          python3 firmware/scripts/verify_firmware_includes.py
+          python3 firmware/scripts/verify_access_locking.py
+          python3 firmware/scripts/offline_queue_report.py --check
+          python3 -m unittest discover -s firmware/scripts -p "test_verify_*.py" -v
 
   prepare-matrix:
     name: Resolve HomecoreOS-Access Compatible ESP32 Matrix

@@ -28,14 +28,36 @@ jobs:
           # only an *implicit declaration* (and only fails under ESP-IDF), so the
           # firmware build caught it and every host test did not. Fail fast here.
           python3 firmware/scripts/verify_firmware_includes.py
+          # Access lock discipline. `hc_access_lock()` is a plain FreeRTOS mutex,
+          # so a public access call made while it is held self-deadlocks the
+          # reader with no log line. That shipped once; it is now a static check.
+          python3 firmware/scripts/verify_access_locking.py
+          # Offline queue capacity must fit every partition table.
+          python3 firmware/scripts/offline_queue_report.py --check
           PYTHONPATH=firmware/scripts python3 -m unittest -v firmware/scripts/test_verify_access_firmware.py
           PYTHONPATH=firmware/scripts python3 -m unittest -v firmware/scripts/test_verify_firmware_includes.py
+          PYTHONPATH=firmware/scripts python3 -m unittest -v firmware/scripts/test_verify_access_locking.py
       - name: Run firmware connectivity & HomecoreOS-Access host tests
         run: |
           gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_connectivity_logic.c firmware/main/connectivity_logic.c -o /tmp/test_connectivity_logic
           /tmp/test_connectivity_logic
-          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main firmware/access/main/access_logic.c firmware/test/test_access_logic.c -o /tmp/test_access_logic
+          # The access logic test also links the attendance policy engine: the
+          # offline decisions are only meaningful if the shared rule evaluation
+          # is the same code the vectors pin.
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main \
+            firmware/access/main/access_logic.c firmware/access/main/attendance_policy.c \
+            firmware/test/test_access_logic.c -o /tmp/test_access_logic
           /tmp/test_access_logic
+          # Offline attendance queue: power-loss-safe append-only log, CRC,
+          # wraparound, capacity accounting, drop reporting.
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main \
+            firmware/access/main/offline_queue.c firmware/test/test_offline_queue.c \
+            -o /tmp/test_offline_queue
+          /tmp/test_offline_queue
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main \
+            firmware/access/main/attendance_policy.c firmware/test/test_attendance_policy.c \
+            -o /tmp/test_attendance_policy
+          /tmp/test_attendance_policy
           # Access provisioning stages + backend URL normalisation (shared by
           # the local portal, BLE payload and recovery console).
           gcc -Wall -Wextra -Werror -std=c11 -I firmware/main -I firmware/access/main \

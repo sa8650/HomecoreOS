@@ -1,7 +1,7 @@
 # HomecoreOS End-to-End Platform Validation & Test Report
 
-- **Date:** 2026-11-25 (UTC)
-- **Branch:** `arena/1bcf9385-homecoreos` (branched from `a8ee29fb307ca3f67d44360d24d5b379d09a0ef5`; tests include the working-tree changes in this report)
+- **Date:** 2026-11-30 (UTC)
+- **Branch:** `arena/c08e8b0d-homecoreos` (branched from `2da22df63227ee69cd8b401775ba4fe09054cdce`; tests include the working-tree changes in this report)
 - **Environment:** Node v22.22.3, npm 10.9.8, Vite 6.4.6, Vitest 3.2.7, PGlite + Mock EMQX + Mock R2 + JSDOM/React Testing Library, GCC 12.2.0 (`-Wall -Wextra -Werror -std=c11`), Python 3.11.2.
 - **Scope / constraints:** ESP-IDF (`idf.py`), PlatformIO (`pio`), Playwright/Chromium, live EMQX/Supabase services, and physical ESP32/ESP8266 boards are not installed or connected. Worker and realtime cases use local database/broker/storage mocks. UI cases run in JSDOM. Target builds, real RF/Wi-Fi/BLE/ESP-NOW, actual USB flashing, email delivery, and live cloud round-trips remain blocked; none are represented as passed.
 
@@ -14,16 +14,17 @@
 | TypeScript Typecheck | `npm run typecheck` | **PASS** | `packages/shared`, `apps/web`, `apps/worker` — 0 errors |
 | ESLint Static Analysis | `npm run lint` | **PASS** | `apps`, `packages`, `database` — 0 errors, 0 warnings |
 | Production Build | `npm run build` | **PASS (warning)** | Shared and Worker TypeScript builds pass; Vite production bundle transforms 1,202 modules. Largest entry chunk is 552.28 kB minified (177.90 kB gzip), above Vite's 500 kB advisory threshold. |
-| Database Schema & Drift | `npm run db:verify` | **PASS** | Replayed 14 migrations (`0001`–`0014`); 47 tables, 6 functions, 346 seeded rows match the schema snapshot. |
-| Shared Vitest Suite | `npm -w packages/shared run test` | **PASS** | 22/22 files, 290/290 tests. |
-| Worker Integration & E2E Suite | `npm -w apps/worker run test` | **PASS** | 30/30 files, 173/173 tests; includes mocked signup/login, device workflows, board lifecycle, realtime, automations, recovery and the activity-log routes. |
-| Web UI / Component / Logic Suite | `npm -w apps/web run test` | **PASS** | 44/44 files, 357/357 tests, including customer signup/sign-in, USB flashing (12), recovery transport (21) and Activity Log UI checks. |
-| Firmware Host C Unit Suites | `gcc -Wall -Wextra -Werror -std=c11` | **PASS** | 9/9 C logic suites (`io_state`, `ota_boot`, `provisioning`, `sensor_driver`, `role`, `recovery`, `ble_protocol`, `connectivity`, `access_logic`). |
+| Database Schema & Drift | `npm run db:verify` | **PASS** | Replayed 17 migrations (`0001`–`0017`); 49 tables, 9 functions, 346 seeded rows match the snapshot. Includes Attendly offline provenance, enrollment lifecycle and attendance policy versions. |
+| Shared Vitest Suite | `npm -w packages/shared run test` | **PASS** | 23/23 files, 318/318 tests, including the 24-vector attendance-policy conformance suite. |
+| Worker Integration & E2E Suite | `npm -w apps/worker run test` | **PASS** | 33/33 files, 212/212 tests; includes mocked signup/login, device workflows, board lifecycle, realtime, automations, recovery, activity-log routes, the 19-case Attendly lifecycle suite and offline-batch synchronisation. |
+| Web UI / Component / Logic Suite | `npm -w apps/web run test` | **PASS** | 47/47 files, 391/391 tests, including the live-enrollment state machine (14), the enrollment/card lifecycle UI flows (4), customer signup/sign-in, USB flashing and recovery transport. |
+| Firmware Host C Unit Suites | `gcc -Wall -Wextra -Werror -std=c11` | **PASS** | 14/14 C logic suites, including the new `attendance_policy` (24 shared vectors), `offline_queue` (durability, CRC, wraparound, overflow) and `access_logic` (offline decisions, RFC3339 round-trip over a full year). |
+| Firmware Static Verifiers | `verify_*.py` + `unittest` | **PASS** | `verify_firmware_includes` (36 sources / 31 headers), `verify_access_firmware` (20 targets), `verify_access_locking` (21 files / 182 functions), `offline_queue_report --check` (20/20), 67 Python unit tests. |
 | Firmware Overlay & Verifier Checks | `verify_firmware_image.py` + `unittest` | **PASS** | 21 ESP-IDF board overlays; Kconfig fragment parses; isolated ESP8266 profile validated with 15 drivers; 10/10 Python verifier tests. |
-| Target ESP-IDF Compile (21 boards) | `idf.py build` via GitHub Actions | **PASS** | 21/21 board builds green in run [46187454726](https://github.com/sa8650/HomecoreOS/actions/runs/46187454726); the toolchain itself is not installed in this sandbox. `pio run` (ESP8266) still not run. |
+| Target ESP-IDF Compile (20 Access boards) | `idf.py build` via GitHub Actions | **PASS** | 20/20 HomecoreOS-Access board builds green in run [46495409827](https://github.com/sa8650/HomecoreOS/actions/runs/46495409827); the toolchain itself is not installed in this sandbox, so the matrix is the only real compile check. `pio run` (ESP8266) still not run. |
 | Real Browser, Live Cloud & Physical Board Tests | Chromium / live Supabase + EMQX / USB, Wi-Fi, BLE, ESP-NOW | **BLOCKED (Environment Required)** | JSDOM and mock services are not substitutes for real browser, cloud, radio or board validation; checklist in §4E. |
 
-**Total automated Vitest cases passed:** 820 in this workspace run across 96 test files (290 shared + 173 worker + 357 web), plus 9 compiled C logic suites, 10 Python verifier tests, 21 overlay checks, one Kconfig parse check, and one schema verification replay of all 14 migrations. All 21 ESP-IDF board targets build green in CI.
+**Total automated Vitest cases passed:** 921 in this workspace run across 103 test files (318 shared + 212 worker + 391 web), plus 14 compiled C logic suites, 67 Python verifier tests, 20 offline-queue partition checks, and one schema verification replay of all 17 migrations. All 20 compatible ESP-IDF board targets are covered by CI; ESP8266 and ESP32-H2/H4/P4 are excluded by the capability registry.
 
 ---
 

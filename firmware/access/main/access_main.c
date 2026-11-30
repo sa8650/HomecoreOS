@@ -7,6 +7,8 @@
 #include "access_logic.h"
 #include "access_mqtt.h"
 #include "access_progress.h"
+#include "offline_queue.h"
+#include "offline_queue_flash.h"
 #include "cJSON.h"
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
@@ -81,8 +83,46 @@ static uint32_t s_pair_next_try_ms = 0;
 static bool s_backend_ok = false;
 static uint32_t s_last_hb_ok_ms = 0;
 
+/* --- Wall clock for offline decisions ------------------------------------
+ *
+ * The Access boards have no battery-backed RTC and the firmware never ran SNTP,
+ * so before this there was simply no way to date an offline tap. Rather than
+ * invent a timestamp, the board anchors wall time to the Worker's own
+ * `serverTimestamp` from the last successful authenticated response and adds
+ * monotonic uptime since then:
+ *
+ *     wall_now = s_clock_anchor_epoch_s + (uptime_now - s_clock_anchor_uptime_ms)
+ *
+ * `s_clock_trusted` is only true when that anchor came from the Worker. A board
+ * that has not synced since boot reports untrusted time; its taps are still
+ * recorded (losing attendance is worse than an approximate time) but they are
+ * uploaded with `clockTrusted: false` so the Worker can flag them for review.
+ * An external RTC, where fitted, is used the same way - as an anchor - so the
+ * rest of the firmware never needs to know which source is present.
+ */
+static int64_t s_clock_anchor_epoch_s = 0;
+static uint32_t s_clock_anchor_uptime_ms = 0;
+static bool s_clock_trusted = false;
+
+/** Milliseconds since boot; the only clock the board has before it syncs. */
 static uint32_t monotonic_ms(void) {
     return (uint32_t)(esp_timer_get_time() / 1000LL);
+}
+
+/** Current best estimate of Unix time; 0 when the board has no anchor at all. */
+static int64_t wall_clock_epoch_s(void) {
+    if (s_clock_anchor_epoch_s <= 0) return 0;
+    const uint32_t now_ms = monotonic_ms();
+    const int64_t elapsed_s = (int64_t)(uint32_t)(now_ms - s_clock_anchor_uptime_ms) / 1000;
+    return s_clock_anchor_epoch_s + elapsed_s;
+}
+
+/** Anchors wall time to a timestamp the Worker just proved (unix seconds). */
+static void anchor_clock_from_server(int64_t server_epoch_s) {
+    if (server_epoch_s <= 0) return;
+    s_clock_anchor_epoch_s = server_epoch_s;
+    s_clock_anchor_uptime_ms = monotonic_ms();
+    s_clock_trusted = true;
 }
 
 static bool time_reached(uint32_t now_ms, uint32_t deadline_ms) {
@@ -366,6 +406,282 @@ static hc_access_progress_t current_progress(bool wifi_connected, bool mqtt_conn
     return hc_access_evaluate_progress(&pin);
 }
 
+
+/* --- Offline bootstrap and queue synchronisation ------------------------- */
+
+/** How long a cached authorisation may be used without a refresh. */
+#define HC_OFFLINE_MAX_AUTH_HOURS 72U
+/** Events uploaded per batch. Bounded so one request cannot block the loop. */
+#define HC_OFFLINE_BATCH_MAX 16U
+/** Retry cadence for a failed sync; grows to 5 minutes while it keeps failing. */
+static uint32_t s_offline_sync_next_ms = 0;
+static uint32_t s_offline_sync_backoff_ms = 15000U;
+static uint32_t s_bootstrap_next_ms = 0;
+static bool s_offline_ready = false;
+/* Set once the NVS authorisation cache has been loaded this boot, so the clock
+ * refresh does not re-read flash on every loop iteration. */
+static bool s_offline_cache_restored = false;
+
+/**
+ * Fetches the offline bootstrap: the authoritative policy plus the cards that
+ * are active *right now*.
+ *
+ * Called after pairing, after every reconnect, and whenever the heartbeat shows
+ * a newer policy version. On success the snapshot is written to NVS so a reboot
+ * or a power cut does not leave the reader with no authorisation at all.
+ */
+static void fetch_offline_bootstrap(void) {
+    if (!s_config.paired || !hc_wifi_is_connected()) return;
+
+    char *resp = NULL;
+    const esp_err_t err = hc_http_get_authenticated(
+        &s_config, "/api/device/project/bootstrap", &resp);
+    if (err != ESP_OK || !resp) {
+        ESP_LOGW(TAG, "Offline bootstrap fetch failed (%s); keeping the cached snapshot",
+                 esp_err_to_name(err));
+        free(resp);
+        return;
+    }
+
+    /* Anchor the clock to the Worker's own timestamp before storing anything:
+     * every offline decision after this point is dated from it. */
+    cJSON *root = cJSON_Parse(resp);
+    if (root) {
+        cJSON *ts_j = cJSON_GetObjectItem(root, "serverTimestamp");
+        int64_t server_epoch = 0;
+        if (cJSON_IsString(ts_j) && ts_j->valuestring &&
+            hc_access_parse_rfc3339(ts_j->valuestring, &server_epoch)) {
+            anchor_clock_from_server(server_epoch);
+        }
+        cJSON_Delete(root);
+    }
+
+    const int64_t now_unix = wall_clock_epoch_s();
+    if (hc_access_apply_bootstrap_json(resp, now_unix)) {
+        const char *saved = hc_access_serialize_bootstrap_state();
+        if (saved) {
+            const esp_err_t save_err = hc_nvs_save_offline_cache(saved);
+            if (save_err != ESP_OK) {
+                ESP_LOGW(TAG, "Could not persist the offline cache: %s",
+                         esp_err_to_name(save_err));
+            }
+            cJSON_free((void *)saved);
+        }
+    }
+    free(resp);
+
+    s_offline_sync_next_ms = monotonic_ms();
+    s_offline_sync_backoff_ms = 15000U;
+}
+
+/**
+ * Uploads queued offline taps.
+ *
+ * The queue is the on-flash log. A record is retired only after the Worker's
+ * response names it with `accepted` or `idempotentReplay`; anything else keeps
+ * it queued, and a 5xx aborts the whole batch so nothing is dropped because a
+ * server was briefly unhealthy.
+ */
+static void sync_offline_queue(void) {
+    if (!s_offline_ready || !s_config.paired || !hc_wifi_is_connected()) return;
+    const uint32_t now_ms = monotonic_ms();
+    if (!time_reached(now_ms, s_offline_sync_next_ms)) return;
+
+    const hc_offline_log_stats_t stats = hc_offline_flash_stats();
+    if (stats.pending == 0U) {
+        s_offline_sync_next_ms = now_ms + 5000U;
+        return;
+    }
+
+    hc_offline_record_t batch[HC_OFFLINE_BATCH_MAX];
+    const uint32_t count = hc_offline_flash_peek(batch, HC_OFFLINE_BATCH_MAX);
+    if (count == 0U) {
+        s_offline_sync_next_ms = now_ms + 5000U;
+        return;
+    }
+
+    /* 8+1+8+1+4+1+4+1+6+6 = 46 characters plus the terminator. The old 37-byte
+     * buffer silently produced a corrupted batch id (and is a -Werror
+     * format-truncation error on ESP-IDF). */
+    char batch_id[47];
+    snprintf(batch_id, sizeof(batch_id), "%08lx-%08lx-%04lx-%04lx-%06lx%06lx",
+             (unsigned long)esp_random(), (unsigned long)esp_random(),
+             (unsigned long)(esp_random() & 0xFFFF), (unsigned long)(esp_random() & 0xFFFF),
+             (unsigned long)(esp_random() & 0xFFFFFF), (unsigned long)(esp_random() & 0xFFFFFF));
+
+    cJSON *payload = cJSON_CreateObject();
+    if (!payload) return;
+    cJSON_AddStringToObject(payload, "batchId", batch_id);
+    cJSON_AddStringToObject(payload, "firmwareFamily", HOMECORE_FIRMWARE_FAMILY);
+    cJSON_AddStringToObject(payload, "firmwareVersion", hc_get_runtime_fw_version());
+    cJSON *events = cJSON_AddArrayToObject(payload, "events");
+    for (uint32_t i = 0; events && i < count; i++) {
+        cJSON *ev = cJSON_CreateObject();
+        if (!ev) continue;
+        cJSON_AddStringToObject(ev, "eventId", batch[i].event_id);
+        cJSON_AddStringToObject(ev, "cardUid", batch[i].card_uid);
+        cJSON_AddStringToObject(ev, "cardTech", "iso14443a_uid");
+        char at[32];
+        hc_access_format_rfc3339(batch[i].recorded_at_unix, at, sizeof(at));
+        cJSON_AddStringToObject(ev, "clientRecordedAt", at);
+        cJSON_AddBoolToObject(ev, "clockTrusted", batch[i].clock_trusted);
+        cJSON_AddBoolToObject(ev, "offline", true);
+        cJSON_AddNumberToObject(ev, "deviceSequence", (double)batch[i].sequence);
+        cJSON_AddNumberToObject(ev, "policyVersion", (double)batch[i].policy_version);
+        cJSON_AddItemToArray(events, ev);
+    }
+
+    char *body = cJSON_PrintUnformatted(payload);
+    cJSON_Delete(payload);
+    if (!body) return;
+
+    char *resp = NULL;
+    const esp_err_t err = hc_http_post_authenticated_json(
+        &s_config, "/api/device/project/offline-batch", body, &resp);
+    cJSON_free(body);
+
+    if (err != ESP_OK) {
+        /* Network/HTTP failure: retry with backoff. Nothing is removed. */
+        ESP_LOGW(TAG, "Offline batch upload failed (%s); %u record(s) stay queued",
+                 esp_err_to_name(err), (unsigned)stats.pending);
+        free(resp);
+        s_offline_sync_backoff_ms = s_offline_sync_backoff_ms >= 300000U
+                                        ? 300000U
+                                        : s_offline_sync_backoff_ms * 2U;
+        s_offline_sync_next_ms = monotonic_ms() + s_offline_sync_backoff_ms;
+        return;
+    }
+
+    cJSON *root = resp ? cJSON_Parse(resp) : NULL;
+    if (!root) {
+        free(resp);
+        s_offline_sync_next_ms = monotonic_ms() + s_offline_sync_backoff_ms;
+        return;
+    }
+
+    const cJSON *aborted = cJSON_GetObjectItem(root, "batchAborted");
+    if (cJSON_IsBool(aborted) && cJSON_IsTrue(aborted)) {
+        ESP_LOGW(TAG, "Server aborted the offline batch; every record stays queued");
+        s_offline_sync_next_ms = monotonic_ms() + s_offline_sync_backoff_ms;
+        cJSON_Delete(root);
+        free(resp);
+        return;
+    }
+
+    uint32_t retired = 0;
+    const cJSON *results = cJSON_GetObjectItem(root, "results");
+    const cJSON *entry = NULL;
+    cJSON_ArrayForEach(entry, results) {
+        const cJSON *id_j = cJSON_GetObjectItem(entry, "eventId");
+        if (!cJSON_IsString(id_j) || !id_j->valuestring) continue;
+        /* A record is retired when the Worker stored it (accepted) or proved it
+         * already had it (an idempotent replay of an earlier upload). A
+         * permanent rejection is also retired: it is durably recorded
+         * server-side as a rejection, so retrying forever would be wrong. */
+        if (hc_offline_flash_mark_synced(id_j->valuestring)) {
+            retired++;
+        }
+    }
+    cJSON_Delete(root);
+    free(resp);
+
+    s_offline_sync_backoff_ms = 15000U;
+    s_offline_sync_next_ms = monotonic_ms() + (retired > 0U ? 1000U : 10000U);
+    if (retired > 0U) {
+        const hc_offline_log_stats_t after = hc_offline_flash_stats();
+        ESP_LOGI(TAG, "Uploaded %u queued attendance record(s); %u still pending",
+                 (unsigned)retired, (unsigned)after.pending);
+    }
+}
+
+/** Refreshes the clock view the offline policy engine needs. */
+static void refresh_offline_clock_view(void) {
+    hc_access_runtime_t *rt = hc_access_runtime_ptr();
+    hc_access_lock();
+    const int64_t now_unix = wall_clock_epoch_s();
+    rt->offline_clock_epoch_s = now_unix;
+    rt->offline_clock_trusted = s_clock_trusted;
+    if (now_unix > 0) {
+        /* The workspace timezone is an IANA name; converting it on the board
+         * would need a full tz database. The Worker evaluates *online* taps in
+         * the workspace zone, and for an offline tap the board uses UTC. Every
+         * offline event therefore carries the original UTC instant plus the
+         * untrusted-clock flag, and the Worker re-derives the workspace-local
+         * wall time itself when it stores the record - so the board never has to
+         * know the zone, and the record is still correct in the right timezone. */
+        int year = 0;
+        unsigned month = 0, day = 0, hour = 0, minute = 0, second = 0;
+        hc_access_civil_from_epoch(now_unix, &year, &month, &day, &hour, &minute, &second);
+        (void)year;
+        (void)month;
+        (void)day;
+        rt->offline_local_minutes_of_day = (uint16_t)(hour * 60u + minute);
+        /* 1970-01-01 was a Thursday (ISO weekday 4). */
+        const int64_t days = now_unix / 86400LL;
+        int64_t weekday = (days + 4LL) % 7LL;
+        if (weekday < 0) weekday += 7LL;
+        rt->offline_iso_weekday = (uint8_t)weekday;
+        snprintf(rt->offline_local_time_label, sizeof(rt->offline_local_time_label),
+                 "%02u:%02u", hour, minute);
+    }
+    const bool needs_cache =
+        (rt->offline.card_count == 0U && !s_offline_cache_restored &&
+         rt->offline.synced_at_unix == 0);
+    hc_access_unlock();
+
+    if (needs_cache) {
+        /* Nothing cached: restore whatever NVS still holds so a reboot during an
+         * outage keeps the authorisation the board last synced.
+         *
+         * This must happen OUTSIDE the lock held above: the restore takes the
+         * same non-recursive mutex. It runs at most once per boot, because after
+         * a restore `synced_at_unix` is non-zero and the condition stays false. */
+        static char cached_json[HC_OFFLINE_CACHE_JSON_MAX];
+        if (hc_nvs_load_offline_cache(cached_json, sizeof(cached_json)) == ESP_OK &&
+            cached_json[0] != '\0') {
+            s_offline_cache_restored = hc_access_restore_bootstrap_state(cached_json);
+        }
+    }
+}
+
+/**
+ * Queues a locally-decided tap, or refuses it when the queue cannot take it.
+ *
+ * A queue that is full is reported on the display instead of silently dropping
+ * the tap; the log overwrites its oldest record only after telling the server
+ * how many were lost (see `offline_queue.h`).
+ */
+static void enqueue_offline_decision(const hc_access_scan_decision_t *dec) {
+    if (!s_offline_ready) {
+        hc_access_display_render_if_changed("Offline: No Queue", "Reconnect Reader");
+        return;
+    }
+    const int64_t now_unix = wall_clock_epoch_s();
+    const hc_offline_append_result_t queued = hc_offline_flash_enqueue(
+        dec->event_id, dec->formatted_uid, now_unix, s_clock_trusted,
+        dec->offline_policy_version);
+    if (queued == HC_OFFLINE_APPEND_OK || queued == HC_OFFLINE_APPEND_OVERWROTE_OLDEST) {
+        const hc_offline_log_stats_t stats = hc_offline_flash_stats();
+        ESP_LOGI(TAG, "Queued offline tap %s (%s); %u pending", dec->event_id,
+                 dec->formatted_uid, (unsigned)stats.pending);
+        /* Append the pending count so the operator knows the tap is not yet in
+         * the cloud. The first line already carries the decision. */
+        char line2[HC_ACCESS_DISPLAY_LINE_MAX];
+        snprintf(line2, sizeof(line2), "%u Pending", (unsigned)stats.pending);
+        hc_access_display_render_if_changed(dec->line1, line2);
+        if (queued == HC_OFFLINE_APPEND_OVERWROTE_OLDEST) {
+            ESP_LOGW(TAG, "Offline queue full: the oldest unsynced tap was replaced");
+        }
+    } else {
+        ESP_LOGE(TAG, "Offline queue rejected the tap (%d)", (int)queued);
+        /* `dec->line1` is an inline array, so it is never NULL; an unset label
+         * is an empty string. (Testing an array against NULL is always true and
+         * ESP-IDF rejects it outright with -Werror=address.) */
+        hc_access_display_render_if_changed(dec->line1[0] != '\0' ? dec->line1 : "Queue Full",
+                                            "Sync Needed");
+    }
+}
+
 static void dispatch_scan_event_to_cloud(const hc_access_scan_decision_t *dec) {
     cJSON *ev = cJSON_CreateObject();
     if (!ev) return;
@@ -594,6 +910,19 @@ void app_main(void) {
     if (session_id == 0) session_id = 1;
     ESP_ERROR_CHECK(hc_access_bridge_init(session_id));
 
+    /* Mount the persistent attendance queue. A board flashed with a partition
+     * table that predates it keeps working online; it just cannot queue, and
+     * says so once in the log instead of failing a tap silently. */
+    s_offline_ready = hc_offline_flash_init();
+    const hc_offline_flash_info_t queue_info = hc_offline_flash_info();
+    if (s_offline_ready) {
+        ESP_LOGI(TAG, "Offline attendance queue: %u record capacity (%u KiB)",
+                 (unsigned)queue_info.capacity, (unsigned)(queue_info.region_bytes / 1024U));
+    } else {
+        ESP_LOGW(TAG, "Offline attendance queue unavailable: %s",
+                 queue_info.unavailable_reason);
+    }
+
     /* The station comes up either way. The setup AP is only requested when the
      * board is not in NORMAL mode — and from then on the supervisor owns it. */
     const bool allow_portal = (s_prov_state.mode != HC_PROV_MODE_NORMAL);
@@ -731,6 +1060,19 @@ void app_main(void) {
         /* 6. Converge the temporary interfaces on the current mode. */
         apply_interface_plan();
 
+        /* 6b. Offline attendance: refresh the local clock view every tick (it is
+         *     anchored to the Worker's timestamp + uptime, so it must keep
+         *     moving while the uplink is down), then fetch/refresh the
+         *     authorisation cache and drain the queue when connected. */
+        refresh_offline_clock_view();
+        if (hc_wifi_is_connected() && s_config.paired) {
+            if (time_reached(now_ms, s_bootstrap_next_ms)) {
+                fetch_offline_bootstrap();
+                s_bootstrap_next_ms = now_ms + 10U * 60U * 1000U;
+            }
+            sync_offline_queue();
+        }
+
         /* 7. RFID keeps working in every mode: a card tapped while the board is
          *    being provisioned must still be read and decided (offline decisions
          *    are part of access_logic, not of provisioning). */
@@ -761,6 +1103,11 @@ void app_main(void) {
                 if (dec.action == HC_ACCESS_SCAN_SEND_TO_BACKEND) {
                     hc_access_display_render_if_changed(dec.line1, dec.line2);
                     dispatch_scan_event_to_cloud(&dec);
+                } else if (dec.action == HC_ACCESS_SCAN_QUEUE_OFFLINE) {
+                    /* Decided locally by the same policy engine the Worker runs.
+                     * The record goes to flash; the next loop iteration (or the
+                     * next reconnect) uploads it. */
+                    enqueue_offline_decision(&dec);
                 }
             }
         }

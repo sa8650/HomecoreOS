@@ -1,6 +1,8 @@
 #include "access_config_bridge.h"
+#include "esp_err.h"
 #include <string.h>
 #include "access_buzzer.h"
+#include "attendance_policy.h"
 #include "access_display.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -31,6 +33,385 @@ void hc_access_unlock(void) {
 
 hc_access_runtime_t *hc_access_runtime_ptr(void) {
     return &s_rt;
+}
+
+
+/* --- Offline bootstrap: policy + authorisation cache --------------------- */
+
+/** Reads "HH:MM" into minutes of day; leaves the default on malformed input. */
+static uint16_t read_hhmm(cJSON *obj, const char *key, uint16_t fallback) {
+    cJSON *item = cJSON_GetObjectItem(obj, key);
+    uint16_t minutes = 0;
+    if (cJSON_IsString(item) && item->valuestring &&
+        hc_policy_parse_hhmm(item->valuestring, &minutes)) {
+        return minutes;
+    }
+    return fallback;
+}
+
+static uint16_t read_clamped_u16(cJSON *obj, const char *key, uint16_t fallback,
+                                 uint16_t lo, uint16_t hi) {
+    cJSON *item = cJSON_GetObjectItem(obj, key);
+    if (!cJSON_IsNumber(item)) return fallback;
+    int value = item->valueint;
+    if (value < (int)lo) value = (int)lo;
+    if (value > (int)hi) value = (int)hi;
+    return (uint16_t)value;
+}
+
+static bool read_bool(cJSON *obj, const char *key, bool fallback) {
+    cJSON *item = cJSON_GetObjectItem(obj, key);
+    if (cJSON_IsBool(item)) return cJSON_IsTrue(item);
+    return fallback;
+}
+
+/**
+ * Parses the policy object exactly as the Worker serialises it
+ * (`AttendlyPolicySettings`). Unknown keys are ignored; missing keys keep the
+ * sanitised defaults, so an older Worker cannot brick a newer board.
+ */
+static void parse_policy(cJSON *policy_json, hc_attendance_policy_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+
+    /* Defaults mirror DEFAULT_ATTENDLY_POLICY on the TypeScript side. */
+    out->check_in_open_min = 0;
+    out->check_in_close_min = 1439;
+    out->work_start_min = 540;
+    out->work_end_min = 1020;
+    out->late_grace_min = 15;
+    out->allow_late_check_in = true;
+    out->allow_after_hours_check_in = false;
+    out->check_out_open_min = 0;
+    out->check_out_close_min = 1439;
+    out->early_departure_grace_min = 0;
+    out->allow_early_checkout = true;
+    out->allow_late_checkout = true;
+    out->min_checkout_interval_min = 0;
+    out->scan_debounce_sec = 10;
+    out->repeat_check_in_policy = HC_POLICY_REPEAT_IGNORE;
+    out->allow_repeat_check_in_after_checkout = false;
+    out->working_days_mask = 0x3E;
+    out->enforce_working_days = false;
+    out->rejected_scan_behavior = HC_POLICY_REJECT;
+    out->attendance_mode = HC_POLICY_MODE_CHECK_IN_OUT;
+    out->policy_version = 1;
+
+    if (cJSON_IsObject(policy_json)) {
+        out->check_in_open_min =
+            read_hhmm(policy_json, "checkInOpenTime", out->check_in_open_min);
+        out->check_in_close_min =
+            read_hhmm(policy_json, "checkInCloseTime", out->check_in_close_min);
+        out->work_start_min = read_hhmm(policy_json, "workStartTime", out->work_start_min);
+        out->work_end_min = read_hhmm(policy_json, "workEndTime", out->work_end_min);
+        out->check_out_open_min =
+            read_hhmm(policy_json, "checkOutOpenTime", out->check_out_open_min);
+        out->check_out_close_min =
+            read_hhmm(policy_json, "checkOutCloseTime", out->check_out_close_min);
+        out->late_grace_min = read_clamped_u16(policy_json, "lateGraceMinutes",
+                                              out->late_grace_min, 0, 240);
+        out->early_departure_grace_min = read_clamped_u16(
+            policy_json, "earlyDepartureGraceMinutes", out->early_departure_grace_min, 0, 240);
+        out->min_checkout_interval_min = read_clamped_u16(
+            policy_json, "minCheckoutIntervalMinutes", out->min_checkout_interval_min, 0, 480);
+        out->scan_debounce_sec = read_clamped_u16(policy_json, "scanDebounceSeconds",
+                                                  out->scan_debounce_sec, 2, 300);
+        out->allow_late_check_in =
+            read_bool(policy_json, "allowLateCheckIn", out->allow_late_check_in);
+        out->allow_after_hours_check_in = read_bool(policy_json, "allowAfterHoursCheckIn",
+                                                    out->allow_after_hours_check_in);
+        out->allow_early_checkout =
+            read_bool(policy_json, "allowEarlyCheckout", out->allow_early_checkout);
+        out->allow_late_checkout =
+            read_bool(policy_json, "allowLateCheckout", out->allow_late_checkout);
+        out->allow_repeat_check_in_after_checkout =
+            read_bool(policy_json, "allowRepeatCheckInAfterCheckout",
+                      out->allow_repeat_check_in_after_checkout);
+        out->enforce_working_days =
+            read_bool(policy_json, "enforceWorkingDays", out->enforce_working_days);
+
+        cJSON *mode_j = cJSON_GetObjectItem(policy_json, "attendanceMode");
+        if (cJSON_IsString(mode_j) && mode_j->valuestring &&
+            strcmp(mode_j->valuestring, "check_in_only") == 0) {
+            out->attendance_mode = HC_POLICY_MODE_CHECK_IN_ONLY;
+        } else {
+            out->attendance_mode = HC_POLICY_MODE_CHECK_IN_OUT;
+        }
+
+        cJSON *repeat_j = cJSON_GetObjectItem(policy_json, "repeatCheckInPolicy");
+        if (cJSON_IsString(repeat_j) && repeat_j->valuestring) {
+            if (strcmp(repeat_j->valuestring, "flag_duplicate") == 0) {
+                out->repeat_check_in_policy = HC_POLICY_REPEAT_FLAG_DUPLICATE;
+            } else if (strcmp(repeat_j->valuestring, "reject") == 0) {
+                out->repeat_check_in_policy = HC_POLICY_REPEAT_REJECT;
+            }
+        }
+
+        cJSON *rejected_j = cJSON_GetObjectItem(policy_json, "rejectedScanBehavior");
+        if (cJSON_IsString(rejected_j) && rejected_j->valuestring &&
+            strcmp(rejected_j->valuestring, "record_and_flag") == 0) {
+            out->rejected_scan_behavior = HC_POLICY_RECORD_AND_FLAG;
+        }
+
+        cJSON *days_j = cJSON_GetObjectItem(policy_json, "workingDays");
+        if (cJSON_IsArray(days_j)) {
+            uint8_t mask = 0;
+            cJSON *day = NULL;
+            cJSON_ArrayForEach(day, days_j) {
+                if (cJSON_IsNumber(day) && day->valueint >= 0 && day->valueint <= 6) {
+                    mask |= (uint8_t)(1u << (uint8_t)day->valueint);
+                }
+            }
+            if (mask != 0) out->working_days_mask = mask;
+        }
+    }
+
+    /* policyVersion lives on the bootstrap root, not inside the policy object;
+     * apply_bootstrap_json sets it after this returns. */
+    hc_policy_sanitize(out);
+}
+
+/* Every `_locked` body below requires `hc_access_lock()` to be held already.
+ *
+ * The split exists because the loop's clock refresh holds the lock when it
+ * restores the NVS cache, and `s_rt_mutex` is a plain FreeRTOS mutex (not
+ * recursive), so calling the public wrapper from there self-deadlocks. */
+static char *serialize_bootstrap_locked(void);
+static bool restore_bootstrap_locked(const char *json);
+
+/* Internal body: the caller must already hold `hc_access_lock()`. */
+static bool apply_bootstrap_locked(const char *json, int64_t synced_at_unix,
+                                  bool persist_to_nvs) {
+    if (!json || strlen(json) == 0) return false;
+    cJSON *root = cJSON_Parse(json);
+    if (!root) return false;
+
+    cJSON *policy_json = cJSON_GetObjectItem(root, "policy");
+    cJSON *cards_json = cJSON_GetObjectItem(root, "authorizedCards");
+    cJSON *version_j = cJSON_GetObjectItem(root, "policyVersion");
+    cJSON *tz_j = cJSON_GetObjectItem(root, "timezone");
+
+    if (!cJSON_IsObject(policy_json)) {
+        cJSON_Delete(root);
+        return false;
+    }
+
+    hc_attendance_policy_t policy;
+    parse_policy(policy_json, &policy);
+    if (cJSON_IsNumber(version_j) && version_j->valueint > 0) {
+        policy.policy_version = (uint32_t)version_j->valueint;
+    }
+
+    hc_access_cached_card_t cards[HC_ACCESS_MAX_CACHED_CARDS];
+    memset(cards, 0, sizeof(cards));
+    uint32_t count = 0;
+    if (cJSON_IsArray(cards_json)) {
+        cJSON *card = NULL;
+        cJSON_ArrayForEach(card, cards_json) {
+            if (count >= HC_ACCESS_MAX_CACHED_CARDS) break;
+            cJSON *uid_j = cJSON_GetObjectItem(card, "cardUid");
+            if (!cJSON_IsString(uid_j) || !uid_j->valuestring) continue;
+            hc_copy_str(cards[count].card_uid, sizeof(cards[count].card_uid),
+                        uid_j->valuestring);
+            cJSON *name_j = cJSON_GetObjectItem(card, "displayName");
+            if (cJSON_IsString(name_j) && name_j->valuestring) {
+                hc_copy_str(cards[count].display_name, sizeof(cards[count].display_name),
+                            name_j->valuestring);
+            }
+            count++;
+        }
+    }
+
+    uint32_t max_hours = 72;
+    cJSON *max_j = cJSON_GetObjectItem(root, "maxOfflineAuthorizationHours");
+    if (cJSON_IsNumber(max_j) && max_j->valueint > 0) {
+        max_hours = (uint32_t)max_j->valueint;
+    }
+
+    hc_access_set_offline_cache(&s_rt, cards, count, synced_at_unix, policy.policy_version,
+                                max_hours);
+    s_rt.offline.policy = policy;
+    if (cJSON_IsString(tz_j) && tz_j->valuestring) {
+        hc_copy_str(s_rt.offline.timezone, sizeof(s_rt.offline.timezone), tz_j->valuestring);
+    }
+    const uint32_t cached_count = s_rt.offline.card_count;
+
+    ESP_LOGI(TAG, "Offline cache updated: policy v%u, %u authorised card(s), window %u h",
+             (unsigned)policy.policy_version, (unsigned)cached_count, (unsigned)max_hours);
+    cJSON_Delete(root);
+
+    /* Persisting is done here, still under the caller's lock, so a concurrent
+     * bootstrap cannot overwrite the NVS copy between the in-RAM apply and the
+     * flash write. */
+    if (persist_to_nvs) {
+        char *snapshot = serialize_bootstrap_locked();
+        if (snapshot) {
+            /* A persistence failure must be loud: the RAM cache is still valid,
+             * so taps keep working, but the next reboot would come back with no
+             * authorisation at all. */
+            const esp_err_t save_err = hc_nvs_save_offline_cache(snapshot);
+            if (save_err != ESP_OK) {
+                ESP_LOGE(TAG,
+                         "Offline cache could not be saved to NVS (%s); it will be lost on "
+                         "the next reboot",
+                         esp_err_to_name(save_err));
+            }
+            cJSON_free(snapshot);
+        } else {
+            ESP_LOGE(TAG, "Offline cache could not be serialised for NVS");
+        }
+    }
+    return true;
+}
+
+bool hc_access_apply_bootstrap_json(const char *json, int64_t synced_at_unix) {
+    if (!json || json[0] == '\0') return false;
+    hc_access_lock();
+    const bool ok = apply_bootstrap_locked(json, synced_at_unix, true);
+    hc_access_unlock();
+    return ok;
+}
+
+/**
+ * Formats minutes-of-day as "HH:MM".
+ *
+ * The value is clamped to 0..1439 before it is split, which is what lets the
+ * compiler prove a 6-byte destination is enough. `% 1440u / 60u` inside the
+ * argument list does not: the compiler sees the modulo applied to an unbounded
+ * unsigned and rejects the call under -Werror=format-truncation, so the bound has
+ * to be a real variable rather than an expression.
+ */
+static void hc_policy_format_hhmm(unsigned minutes, char *out, size_t out_size) {
+    const unsigned clamped = minutes % 1440u;
+    snprintf(out, out_size, "%02u:%02u", clamped / 60u, clamped % 60u);
+}
+
+/* Internal body: the caller must already hold `hc_access_lock()`. */
+static char *serialize_bootstrap_locked(void) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return NULL;
+
+    cJSON_AddNumberToObject(root, "schema", 1);
+    cJSON_AddNumberToObject(root, "syncedAtUnix", (double)s_rt.offline.synced_at_unix);
+    cJSON_AddNumberToObject(root, "policyVersion", (double)s_rt.offline.policy_version);
+    cJSON_AddNumberToObject(root, "maxOfflineAuthorizationHours",
+                            (double)s_rt.offline.max_offline_authorization_hours);
+    cJSON_AddStringToObject(root, "timezone", s_rt.offline.timezone);
+
+    cJSON *policy = cJSON_AddObjectToObject(root, "policy");
+    if (policy) {
+        const hc_attendance_policy_t *p = &s_rt.offline.policy;
+        /* A minutes-of-day value is clamped to 0..1439 *before* splitting it into
+         * hours and minutes, so each field is provably 0..23 / 0..59 and a 6-byte
+         * "HH:MM" buffer is provably sufficient. Clamping inside the formatting
+         * expression instead (`x % 1440u / 60u`) does not give the compiler that
+         * bound, so it rejects the snprintf under -Werror=format-truncation. */
+        char hhmm[6];
+        hc_policy_format_hhmm(p->check_in_open_min, hhmm, sizeof(hhmm));
+        cJSON_AddStringToObject(policy, "checkInOpenTime", hhmm);
+        hc_policy_format_hhmm(p->check_in_close_min, hhmm, sizeof(hhmm));
+        cJSON_AddStringToObject(policy, "checkInCloseTime", hhmm);
+        hc_policy_format_hhmm(p->work_start_min, hhmm, sizeof(hhmm));
+        cJSON_AddStringToObject(policy, "workStartTime", hhmm);
+        hc_policy_format_hhmm(p->work_end_min, hhmm, sizeof(hhmm));
+        cJSON_AddStringToObject(policy, "workEndTime", hhmm);
+        hc_policy_format_hhmm(p->check_out_open_min, hhmm, sizeof(hhmm));
+        cJSON_AddStringToObject(policy, "checkOutOpenTime", hhmm);
+        hc_policy_format_hhmm(p->check_out_close_min, hhmm, sizeof(hhmm));
+        cJSON_AddStringToObject(policy, "checkOutCloseTime", hhmm);
+        cJSON_AddNumberToObject(policy, "lateGraceMinutes", p->late_grace_min);
+        cJSON_AddNumberToObject(policy, "earlyDepartureGraceMinutes",
+                                p->early_departure_grace_min);
+        cJSON_AddNumberToObject(policy, "minCheckoutIntervalMinutes",
+                                p->min_checkout_interval_min);
+        cJSON_AddNumberToObject(policy, "scanDebounceSeconds", p->scan_debounce_sec);
+        cJSON_AddBoolToObject(policy, "allowLateCheckIn", p->allow_late_check_in);
+        cJSON_AddBoolToObject(policy, "allowAfterHoursCheckIn",
+                              p->allow_after_hours_check_in);
+        cJSON_AddBoolToObject(policy, "allowEarlyCheckout", p->allow_early_checkout);
+        cJSON_AddBoolToObject(policy, "allowLateCheckout", p->allow_late_checkout);
+        cJSON_AddBoolToObject(policy, "allowRepeatCheckInAfterCheckout",
+                              p->allow_repeat_check_in_after_checkout);
+        cJSON_AddBoolToObject(policy, "enforceWorkingDays", p->enforce_working_days);
+        cJSON_AddStringToObject(policy, "attendanceMode",
+                                p->attendance_mode == HC_POLICY_MODE_CHECK_IN_ONLY
+                                    ? "check_in_only"
+                                    : "check_in_out");
+        cJSON_AddStringToObject(policy, "repeatCheckInPolicy",
+                                p->repeat_check_in_policy == HC_POLICY_REPEAT_FLAG_DUPLICATE
+                                    ? "flag_duplicate"
+                                    : (p->repeat_check_in_policy == HC_POLICY_REPEAT_REJECT
+                                           ? "reject"
+                                           : "ignore"));
+        cJSON_AddStringToObject(policy, "rejectedScanBehavior",
+                                p->rejected_scan_behavior == HC_POLICY_RECORD_AND_FLAG
+                                    ? "record_and_flag"
+                                    : "reject");
+        cJSON *days = cJSON_AddArrayToObject(policy, "workingDays");
+        if (days) {
+            for (int day = 0; day <= 6; day++) {
+                if (p->working_days_mask & (1u << (uint8_t)day)) {
+                    cJSON_AddItemToArray(days, cJSON_CreateNumber(day));
+                }
+            }
+        }
+    }
+
+    cJSON *cards = cJSON_AddArrayToObject(root, "authorizedCards");
+    if (cards) {
+        for (uint32_t i = 0; i < s_rt.offline.card_count; i++) {
+            cJSON *card = cJSON_CreateObject();
+            if (!card) continue;
+            cJSON_AddStringToObject(card, "cardUid", s_rt.offline.cards[i].card_uid);
+            cJSON_AddStringToObject(card, "displayName", s_rt.offline.cards[i].display_name);
+            cJSON_AddItemToArray(cards, card);
+        }
+    }
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return json;
+}
+
+char *hc_access_serialize_bootstrap_state(void) {
+    hc_access_lock();
+    char *json = serialize_bootstrap_locked();
+    hc_access_unlock();
+    return json;
+}
+
+/* Internal body: the caller must already hold `hc_access_lock()`. */
+static bool restore_bootstrap_locked(const char *json) {
+    /* Restoration is the same parse as a fresh bootstrap, with the stored sync
+     * time as the reference instant so the freshness window keeps running from
+     * the original sync rather than resetting on every boot. */
+    if (!json || strlen(json) == 0) return false;
+    cJSON *root = cJSON_Parse(json);
+    if (!root) return false;
+    cJSON *synced_j = cJSON_GetObjectItem(root, "syncedAtUnix");
+    const int64_t synced_at =
+        cJSON_IsNumber(synced_j) ? (int64_t)synced_j->valuedouble : 0;
+    cJSON_Delete(root);
+    /* Already holding the lock, and the state came *from* NVS: do not write it
+     * straight back. */
+    return apply_bootstrap_locked(json, synced_at, false);
+}
+
+bool hc_access_restore_bootstrap_state(const char *json) {
+    hc_access_lock();
+    const bool ok = restore_bootstrap_locked(json);
+    hc_access_unlock();
+    if (ok) {
+        ESP_LOGI(TAG, "Restored offline authorisation cache from flash");
+    }
+    return ok;
+}
+
+bool hc_access_restore_bootstrap_state_locked(const char *json) {
+    const bool ok = restore_bootstrap_locked(json);
+    if (ok) {
+        ESP_LOGI(TAG, "Restored offline authorisation cache from flash");
+    }
+    return ok;
 }
 
 bool hc_access_is_rc522_ready(void) {
@@ -288,8 +669,8 @@ void hc_access_run_hardware_self_test(cJSON *out_report) {
     bool display_ok = (dtype == HC_DISPLAY_NONE) ? true : hc_access_display_is_ready();
 
     if (out_report) {
-        char ver_hex[8];
-        snprintf(ver_hex, sizeof(ver_hex), "0x%02X", ver);
+        char ver_hex[5];
+        snprintf(ver_hex, sizeof(ver_hex), "0x%02X", (unsigned)(ver & 0xFFu));
         cJSON_AddBoolToObject(out_report, "configured", configured);
         cJSON_AddBoolToObject(out_report, "rc522Ok", rc522_ok);
         cJSON_AddStringToObject(out_report, "rc522VersionHex", ver_hex);

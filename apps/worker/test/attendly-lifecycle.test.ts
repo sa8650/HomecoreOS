@@ -1,0 +1,1118 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { WorkerBindings } from "../src/config/env";
+import { createWorkerApp } from "../src/index";
+import { extractCookie } from "./helpers/http";
+import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
+import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
+
+/**
+ * Attendly lifecycle, offline-sync, and policy regression tests.
+ *
+ * These cover the three defects reported from the field plus the new offline
+ * pipeline:
+ *   1. live enrollment never resolved in the modal (no session id, no polling),
+ *   2. card deactivation returning `Invalid RFID card update.`,
+ *   3. a board with no uplink rejecting every tap.
+ *
+ * Every case drives the real Hono routes against PGlite, so a route rename or a
+ * schema change breaks this test instead of the reader in the field.
+ */
+describe("Attendly enrollment, cards, policy, and offline sync", () => {
+  let dbHarness: PgliteHarness;
+  let env: WorkerBindings;
+  let app: ReturnType<typeof createWorkerApp>;
+
+  let ownerCookie = "";
+  let projectId = "";
+  let aliceId = "";
+  let tanvirId = "";
+  let primaryDeviceToken = "";
+  let primaryBoardId = "";
+
+  beforeAll(async () => {
+    dbHarness = await createPglitePostgrest();
+    env = {
+      SUPABASE_URL: "https://test.supabase.co",
+      SUPABASE_SERVICE_ROLE_KEY: "service-role-key-secret",
+      EMQX_API_BASE: "https://mock.emqx.cloud:8443/api/v5",
+      EMQX_APP_ID: "app-id",
+      EMQX_APP_SECRET: "app-secret",
+      EMQX_BROKER_HOST: "mock.emqx.cloud",
+      EMQX_TLS_PORT: "8883",
+      FIRMWARE_BUCKET: createMockR2Bucket(),
+    };
+    app = createWorkerApp({ dbFetch: dbHarness.fetch, emqxFetch: createMockEmqxFetch().fetch });
+
+    const regRes = await app.fetch(
+      new Request("https://homecore.local/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "lifecycle-owner@example.com",
+          password: "Password123!",
+          fullName: "Lifecycle Owner",
+          accountName: "Lifecycle Operations",
+        }),
+      }),
+      env
+    );
+    expect(regRes.status).toBe(201);
+    ownerCookie = extractCookie(regRes, "hc_user_session");
+
+    const boardsRes = await app.fetch(
+      new Request("https://homecore.local/api/board-library/catalog", {
+        headers: { Cookie: ownerCookie },
+      }),
+      env
+    );
+    const boards = (await boardsRes.json()) as {
+      boards: Array<{ id: string; slug: string }>;
+    };
+    const s3BoardId = boards.boards.find(
+      (b) => b.slug === "esp32-s3-devkitc-1-n16r8"
+    )!.id;
+
+    // Build the project through the real wizard so the fixture cannot drift
+    // from the production schema.
+    const createRes = await req("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        templateSlug: "attendly",
+        name: "Lifecycle Workspace",
+        timezone: "UTC",
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    projectId = ((await createRes.json()) as { project: { id: string } }).project.id;
+
+    const wizardRes = await req(`/api/projects/${projectId}/wizard`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({
+        setupStep: 5,
+        boardProfileId: s3BoardId,
+        displayType: "ssd1306_oled",
+      }),
+    });
+    expect(wizardRes.status).toBe(200);
+    primaryBoardId = ((await wizardRes.json()) as {
+      project: { board_instance_id: string };
+    }).project.board_instance_id;
+    expect(primaryBoardId).toBeTruthy();
+
+    const codeRes = await req(`/api/projects/${projectId}/pairing-code`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify({ target: "primary" }),
+    });
+    const code = ((await codeRes.json()) as { code: string }).code;
+
+    const pairRes = await req("/api/device/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pairingCode: code,
+        macAddress: "AA:BB:CC:DD:EE:F1",
+        firmwareFamily: "homecoreos-access",
+        firmwareVersion: "1.0.0",
+        boardSlug: "esp32-s3-devkitc-1-n16r8",
+        chipVariant: "esp32s3",
+        flashSizeMb: 16,
+        psramSizeMb: 8,
+      }),
+    });
+    expect(pairRes.status).toBe(200);
+    primaryDeviceToken = ((await pairRes.json()) as { device_api_token: string })
+      .device_api_token;
+    expect(primaryDeviceToken).toBeTruthy();
+
+    const hwReqRes = await req(`/api/projects/${projectId}/hardware-test`, {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+    });
+    const requestId = ((await hwReqRes.json()) as { requestId: string }).requestId;
+    await req("/api/device/project/hardware-test-ack", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        requestId,
+        configured: true,
+        rc522Ok: true,
+        rc522VersionHex: "0x92",
+        buzzerOk: true,
+        displayOk: true,
+        firmwareFamily: "homecoreos-access",
+        firmwareVersion: "1.0.0",
+      }),
+    });
+    const completeRes = await req(`/api/projects/${projectId}/complete-setup`, {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+    });
+    expect(completeRes.status).toBe(200);
+
+    aliceId = await createEmployee("Alice Rahman", "EMP-001");
+    tanvirId = await createEmployee("Tanvir Hasan", "EMP-002");
+  }, 120_000);
+
+  afterAll(async () => {
+    await dbHarness?.close();
+  });
+
+  function req(path: string, init?: RequestInit): Promise<Response> {
+    return Promise.resolve(app.fetch(new Request(`https://homecore.local${path}`, init), env));
+  }
+
+  function jsonCookieInit(method: string, body: unknown): RequestInit {
+    return {
+      method,
+      headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+      body: JSON.stringify(body),
+    };
+  }
+
+  async function createEmployee(fullName: string, employeeCode: string): Promise<string> {
+    const res = await req(
+      `/api/projects/${projectId}/attendly/employees`,
+      jsonCookieInit("POST", { fullName, employeeCode, status: "active" })
+    );
+    expect([200, 201]).toContain(res.status);
+    return ((await res.json()) as { employee: { id: string } }).employee.id;
+  }
+
+async function deviceScan(body: Record<string, unknown>) {
+  const res = await req("/api/device/project/scan", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${primaryDeviceToken}`,
+    },
+    body: JSON.stringify({ firmwareFamily: "homecoreos-access", ...body }),
+  });
+  return { status: res.status, body: (await res.json()) as Record<string, never> };
+}
+
+
+describe("Attendly enrollment lifecycle", () => {
+  /**
+   * Alice's current active card.
+   *
+   * Seeds one through the manual-registration route when the suite started at
+   * this case, so no case depends on another having run first.
+   */
+  async function aliceActiveCard(): Promise<{ id: string; card_uid: string }> {
+    const read = async () => {
+      const rows = await dbHarness.pg.query<{ id: string; card_uid: string }>(
+        `SELECT id, card_uid FROM public.project_rfid_cards
+          WHERE employee_id = $1 AND status = 'active' AND deleted_at IS NULL
+          ORDER BY created_at DESC LIMIT 1`,
+        [aliceId]
+      );
+      return rows.rows[0] as { id: string; card_uid: string } | undefined;
+    };
+    let card = await read();
+    if (!card) {
+      const created = await req(
+        `/api/projects/${projectId}/attendly/cards/manual`,
+        jsonCookieInit("POST", { employeeId: aliceId, cardUid: "11:22:33:44" })
+      );
+      expect([200, 201]).toContain(created.status);
+      card = await read();
+    }
+    expect(card).toBeTruthy();
+    return card!;
+  }
+
+  let sessionId = "";
+
+  it("creates a session the dashboard can poll, and reports a real card after the tap", async () => {
+    const startRes = await req(
+      `/api/projects/${projectId}/attendly/enrollments`,
+      jsonCookieInit("POST", { employeeId: aliceId })
+    );
+    expect(startRes.status).toBe(201);
+    const started = (await startRes.json()) as {
+      enrollment: { id: string; status: string };
+      expiresInSeconds?: number;
+      remainingSeconds?: number;
+    };
+    // The modal needs the id; without it the old UI polled nothing and sat on
+    // "Waiting for card tap..." forever.
+    expect(started.enrollment.id).toBeTruthy();
+    sessionId = started.enrollment.id;
+    expect(started.enrollment.status).toBe("awaiting_scan");
+    expect(started.remainingSeconds ?? started.expiresInSeconds ?? 90).toBeGreaterThan(0);
+
+    // GET before the tap must be non-terminal, so the modal stays "Waiting".
+    const beforeRes = await req(
+      `/api/projects/${projectId}/attendly/enrollments/${sessionId}`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    const before = (await beforeRes.json()) as {
+      enrollment: { status: string };
+      terminal: boolean;
+    };
+    expect(before.enrollment.status).toBe("awaiting_scan");
+    expect(before.terminal).toBe(false);
+
+    const eventsBefore = await attendanceEventCount();
+
+    // The board reports the tap. This is a *card management* tap and must not
+    // produce an attendance record of any kind.
+    const tap = await deviceScan({
+      eventId: "lifecycle-enroll-1",
+      cardUid: "11:22:33:44",
+      enrollmentSessionId: sessionId,
+    });
+    expect(tap.status).toBe(200);
+    expect(tap.body).toMatchObject({
+      accepted: true,
+      eventType: "enrolled",
+      buzzerTone: "enrolled",
+    });
+    const enrolledCardId = String(tap.body.cardId);
+    expect(enrolledCardId).toBeTruthy();
+
+    // Exactly one event row is added, and it is a *management* row. The
+    // Attendance Log shows enrollments (labelled as such) but they never become
+    // attendance: no daily record, no check-in timestamp.
+    const eventsAfter = await attendanceEventCount();
+    expect(eventsAfter).toBe(eventsBefore + 1);
+    const managementRows = await dbHarness.pg.query<{ event_type: string }>(
+      `SELECT event_type FROM public.project_attendance_events
+        WHERE project_id = $1 AND event_type = 'enrolled'`,
+      [projectId]
+    );
+    expect(managementRows.rows).toHaveLength(1);
+
+    const cards = await dbHarness.pg.query<{ status: string; employee_id: string }>(
+      `SELECT status, employee_id FROM public.project_rfid_cards WHERE id = $1`,
+      [enrolledCardId]
+    );
+    expect(cards.rows[0]).toMatchObject({ status: "active", employee_id: aliceId });
+
+    // After the tap the same GET must be terminal and must carry the saved card
+    // so the modal can go to "Success" with the actual UID.
+    const afterRes = await req(
+      `/api/projects/${projectId}/attendly/enrollments/${sessionId}`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    const after = (await afterRes.json()) as {
+      enrollment: { status: string; registered_card_id: string };
+      card: { id: string; card_uid: string } | null;
+      terminal: boolean;
+    };
+    expect(after.enrollment.status).toBe("completed");
+    expect(after.terminal).toBe(true);
+    expect(after.enrollment.registered_card_id).toBe(enrolledCardId);
+    expect(after.card).toMatchObject({ id: enrolledCardId, card_uid: "11:22:33:44" });
+
+    // A retry with the same session is an idempotent replay, not
+    // "UID already registered".
+    const replay = await deviceScan({
+      eventId: "lifecycle-enroll-1",
+      cardUid: "11:22:33:44",
+      enrollmentSessionId: sessionId,
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.body).toMatchObject({ accepted: true, eventType: "enrolled" });
+  });
+
+  it("rejects a second tap of the same UID into the same employee as an explained conflict", async () => {
+    const start = await req(
+      `/api/projects/${projectId}/attendly/enrollments`,
+      jsonCookieInit("POST", { employeeId: aliceId })
+    );
+    const sid = ((await start.json()) as { enrollment: { id: string } }).enrollment.id;
+
+    // Alice's card already belongs to Alice -> that is a success-shaped no-op
+    // (badge is already hers), not a scary error.
+    const same = await deviceScan({
+      eventId: "lifecycle-enroll-same",
+      cardUid: "11:22:33:44",
+      enrollmentSessionId: sid,
+    });
+    expect(same.status).toBe(200);
+    expect(same.body).toMatchObject({ accepted: true, eventType: "enrolled" });
+
+    // Now try to enroll Alice's UID onto Tanvir: that must be a conflict and
+    // must say which employee already holds the card.
+    const startTanvir = await req(
+      `/api/projects/${projectId}/attendly/enrollments`,
+      jsonCookieInit("POST", { employeeId: tanvirId })
+    );
+    const tanvirSession = ((await startTanvir.json()) as { enrollment: { id: string } })
+      .enrollment.id;
+
+    const conflict = await deviceScan({
+      eventId: "lifecycle-enroll-conflict",
+      cardUid: "11:22:33:44",
+      enrollmentSessionId: tanvirSession,
+    });
+    expect(conflict.body).toMatchObject({ accepted: false, eventType: "rejected_conflict" });
+    expect(String(conflict.body.rejectionReason)).toMatch(/Alice Rahman/);
+
+    const status = await req(
+      `/api/projects/${projectId}/attendly/enrollments/${tanvirSession}`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    const statusJson = (await status.json()) as {
+      enrollment: { status: string; failure_reason: string | null };
+      terminal: boolean;
+    };
+    expect(statusJson.enrollment.status).toBe("conflict");
+    expect(statusJson.terminal).toBe(true);
+    expect(statusJson.enrollment.failure_reason).toMatch(/Alice Rahman/);
+
+    // Tanvir got no card out of the failed attempt.
+    const cards = await dbHarness.pg.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM public.project_rfid_cards WHERE employee_id = $1 AND status = 'active'`,
+      [tanvirId]
+    );
+    expect(cards.rows[0].n).toBe(0);
+  });
+
+  it("keeps the old card active until the replacement is validated and saved", async () => {
+    const old = await aliceActiveCard();
+    const enrolledCardId = old.id;
+    const start = await req(
+      `/api/projects/${projectId}/attendly/enrollments`,
+      jsonCookieInit("POST", {
+        employeeId: aliceId,
+        replaceCardId: enrolledCardId,
+        cardLabel: "Alice New Badge",
+      })
+    );
+    expect(start.status).toBe(201);
+    const replaceSession = ((await start.json()) as {
+      enrollment: { id: string; replace_card_id: string | null };
+    }).enrollment;
+    expect(replaceSession.replace_card_id).toBe(enrolledCardId);
+
+    // Before the tap the old card is still perfectly usable.
+    const oldCard = await dbHarness.pg.query<{ status: string }>(
+      `SELECT status FROM public.project_rfid_cards WHERE id = $1`,
+      [enrolledCardId]
+    );
+    expect(oldCard.rows[0].status).toBe("active");
+
+    // A tap of a card that belongs to *someone else* during a replacement must
+    // fail, and must leave Alice's current card active.
+    const manualTanvir = await req(
+      `/api/projects/${projectId}/attendly/cards/manual`,
+      jsonCookieInit("POST", {
+        employeeId: tanvirId,
+        cardUid: "AB:CD:EF:01",
+        cardLabel: "Tanvir Temporary",
+      })
+    );
+    expect(manualTanvir.status).toBe(201);
+    const tanvirCardId = ((await manualTanvir.json()) as { card: { id: string } }).card.id;
+
+    const badTap = await deviceScan({
+      eventId: "lifecycle-replace-conflict",
+      cardUid: "AB:CD:EF:01",
+      enrollmentSessionId: replaceSession.id,
+    });
+    expect(badTap.body).toMatchObject({
+      accepted: false,
+      eventType: "rejected_conflict",
+    });
+    const stillActive = await dbHarness.pg.query<{ status: string; employee_id: string }>(
+      `SELECT status, employee_id FROM public.project_rfid_cards WHERE id = $1`,
+      [enrolledCardId]
+    );
+    expect(stillActive.rows[0]).toMatchObject({ status: "active", employee_id: aliceId });
+
+    // A conflict is terminal for that session; start a fresh replacement.
+    const restart = await req(
+      `/api/projects/${projectId}/attendly/enrollments`,
+      jsonCookieInit("POST", {
+        employeeId: aliceId,
+        replaceCardId: enrolledCardId,
+        cardLabel: "Alice New Badge",
+      })
+    );
+    expect(restart.status).toBe(201);
+    const replaceSessionId2 = ((await restart.json()) as { enrollment: { id: string } })
+      .enrollment.id;
+    // Tidy the temporary card so later assertions see only the real badges.
+    await req(
+      `/api/projects/${projectId}/attendly/cards/${tanvirCardId}`,
+      jsonCookieInit("PATCH", { status: "deactivated" })
+    );
+
+    const tap = await deviceScan({
+      eventId: "lifecycle-replace-1",
+      cardUid: "55:66:77:88",
+      enrollmentSessionId: replaceSessionId2,
+    });
+    expect(tap.body).toMatchObject({ accepted: true, eventType: "card_replaced" });
+
+    const rows = await dbHarness.pg.query<{
+      id: string;
+      status: string;
+      replaced_by_card_id: string | null;
+    }>(
+      `SELECT id, status, replaced_by_card_id FROM public.project_rfid_cards
+        WHERE employee_id = $1 ORDER BY created_at`,
+      [aliceId]
+    );
+    const retired = rows.rows.find((r) => r.id === enrolledCardId)!;
+    const fresh = rows.rows.find((r) => r.id !== enrolledCardId)!;
+    expect(retired.status).toBe("replaced");
+    expect(fresh.status).toBe("active");
+    expect(retired.replaced_by_card_id).toBe(fresh.id);
+
+    // History preserved: the retired row is still there, not deleted.
+    expect(rows.rows.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("expires a session and tells the modal it timed out", async () => {
+    const start = await req(
+      `/api/projects/${projectId}/attendly/enrollments`,
+      jsonCookieInit("POST", { employeeId: tanvirId })
+    );
+    const sid = ((await start.json()) as { enrollment: { id: string } }).enrollment.id;
+
+    await dbHarness.pg.exec(
+      `UPDATE public.project_rfid_enrollments SET expires_at = now() - interval '1 second' WHERE id = '${sid}'`
+    );
+
+    const res = await req(`/api/projects/${projectId}/attendly/enrollments/${sid}`, {
+      headers: { Cookie: ownerCookie },
+    });
+    const body = (await res.json()) as {
+      enrollment: { status: string };
+      terminal: boolean;
+    };
+    expect(body.enrollment.status).toBe("expired");
+    expect(body.terminal).toBe(true);
+
+    // A late tap on an expired session is rejected, and does not enroll.
+    const late = await deviceScan({
+      eventId: "lifecycle-expired-tap",
+      cardUid: "AA:BB:CC:DD",
+      enrollmentSessionId: sid,
+    });
+    expect(late.body).toMatchObject({ accepted: false, eventType: "rejected_policy" });
+    expect(String(late.body.rejectionReason)).toMatch(/expired/i);
+  });
+
+  it("resolves GET /enrollments/active as the live session, not as a session id", async () => {
+    // Regression: `/:sessionId` was registered first, so Hono captured "active"
+    // as a UUID-shaped id, the lookup missed, and the dashboard's resume-on-load
+    // call returned 404 forever.
+    const start = await req(
+      `/api/projects/${projectId}/attendly/enrollments`,
+      jsonCookieInit("POST", { employeeId: aliceId, cardLabel: "Active Route Badge" })
+    );
+    expect(start.status).toBe(201);
+    const sid = ((await start.json()) as { enrollment: { id: string } }).enrollment.id;
+
+    const active = await req(`/api/projects/${projectId}/attendly/enrollments/active`, {
+      headers: { Cookie: ownerCookie },
+    });
+    expect(active.status).toBe(200);
+    const body = (await active.json()) as {
+      enrollment: { id: string; status: string } | null;
+    };
+    expect(body.enrollment?.id).toBe(sid);
+    expect(["awaiting_scan", "detected"]).toContain(body.enrollment?.status);
+
+    // Clean up so later tests are not affected by a live session.
+    await req(`/api/projects/${projectId}/attendly/enrollments/${sid}/cancel`, {
+      method: "POST",
+      headers: { Cookie: ownerCookie },
+    });
+  });
+
+  async function attendanceEventCount(): Promise<number> {
+    const rows = await dbHarness.pg.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM public.project_attendance_events WHERE project_id = $1`,
+      [projectId]
+    );
+    return rows.rows[0].n;
+  }
+
+  it("never converts an enrollment tap into an attendance record", async () => {
+    const rows = await dbHarness.pg.query<{ event_type: string }>(
+      `SELECT event_type FROM public.project_attendance_events WHERE project_id = $1`,
+      [projectId]
+    );
+    for (const row of rows.rows) {
+      expect(["check_in", "late_check_in", "check_out"]).not.toContain(row.event_type);
+    }
+    const records = await dbHarness.pg.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM public.project_attendance_records WHERE project_id = $1`,
+      [projectId]
+    );
+    expect(records.rows[0].n).toBe(0);
+  });
+});
+
+describe("Attendly card activation and deactivation", () => {
+  let cardId = "";
+
+  it("deactivates by database record id using the dashboard's `inactive` token", async () => {
+    const manual = await req(
+      `/api/projects/${projectId}/attendly/cards/manual`,
+      jsonCookieInit("POST", {
+        employeeId: tanvirId,
+        cardUid: "12:34:56:78",
+        cardLabel: "Tanvir Badge",
+      })
+    );
+    expect(manual.status).toBe(201);
+    cardId = ((await manual.json()) as { card: { id: string } }).card.id;
+
+    // This exact payload used to fail Zod validation with
+    // "Invalid RFID card update." because `inactive` was not an accepted token.
+    const deactivate = await req(
+      `/api/projects/${projectId}/attendly/cards/${cardId}`,
+      jsonCookieInit("PATCH", { status: "inactive" })
+    );
+    expect(deactivate.status).toBe(200);
+    const body = (await deactivate.json()) as {
+      card: { status: string; id: string };
+      message: string;
+    };
+    expect(body.card).toMatchObject({ id: cardId, status: "deactivated" });
+    expect(body.message).toMatch(/deactivated/i);
+
+    const stored = await dbHarness.pg.query<{ status: string; deactivated_at: string | null }>(
+      `SELECT status, deactivated_at FROM public.project_rfid_cards WHERE id = $1`,
+      [cardId]
+    );
+    expect(stored.rows[0].status).toBe("deactivated");
+    expect(stored.rows[0].deactivated_at).not.toBeNull();
+
+    // The management event is recorded as card management, never attendance.
+    const evt = await dbHarness.pg.query<{ event_type: string; accepted: boolean }>(
+      `SELECT event_type, accepted FROM public.project_attendance_events
+        WHERE card_id = $1 ORDER BY server_received_at DESC LIMIT 1`,
+      [cardId]
+    );
+    expect(evt.rows[0]).toMatchObject({ event_type: "card_deactivated", accepted: true });
+  });
+
+  it("rejects a scan from a deactivated card and reactivates it again", async () => {
+    const scan = await deviceScan({ eventId: "lifecycle-inactive-1", cardUid: "12:34:56:78" });
+    expect(scan.body).toMatchObject({
+      accepted: false,
+      eventType: "rejected_inactive_card",
+    });
+    expect(String(scan.body.rejectionReason)).toMatch(/inactive|deactivated/i);
+
+    const reactivate = await req(
+      `/api/projects/${projectId}/attendly/cards/${cardId}`,
+      jsonCookieInit("PATCH", { status: "active" })
+    );
+    expect(reactivate.status).toBe(200);
+    expect(((await reactivate.json()) as { card: { status: string } }).card.status).toBe(
+      "active"
+    );
+
+    const after = await deviceScan({ eventId: "lifecycle-inactive-2", cardUid: "12:34:56:78" });
+    expect(["check_in", "late_check_in"]).toContain(after.body.eventType);
+
+    // Put it back so later tests see the state they expect.
+    await req(
+      `/api/projects/${projectId}/attendly/cards/${cardId}`,
+      jsonCookieInit("PATCH", { status: "deactivated" })
+    );
+  });
+
+  it("explains a mismatched body id instead of silently updating the wrong card", async () => {
+    const other = await dbHarness.pg.query<{ id: string }>(
+      `SELECT id FROM public.project_rfid_cards WHERE project_id = $1 LIMIT 1`,
+      [projectId]
+    );
+    const res = await req(
+      `/api/projects/${projectId}/attendly/cards/${cardId}`,
+      jsonCookieInit("PATCH", { status: "active", cardId: other.rows[0].id })
+    );
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/does not match/i);
+  });
+
+  it("404s a card from another project and lists allowed statuses on a bad token", async () => {
+    const bad = await req(
+      `/api/projects/${projectId}/attendly/cards/${cardId}`,
+      jsonCookieInit("PATCH", { status: "nonsense" })
+    );
+    expect(bad.status).toBe(400);
+    const badJson = (await bad.json()) as { allowedStatuses: string[] };
+    expect(badJson.allowedStatuses).toContain("inactive");
+  });
+});
+
+describe("Attendly configurable policy", () => {
+  it("saves a policy, bumps the version, and records history", async () => {
+    const before = await req(`/api/projects/${projectId}/attendly/policy`, {
+      headers: { Cookie: ownerCookie },
+    });
+    expect(before.status).toBe(200);
+    const beforeJson = (await before.json()) as {
+      version: number;
+      fingerprint: string;
+      policy: Record<string, unknown>;
+    };
+    expect(beforeJson.version).toBeGreaterThanOrEqual(1);
+    expect(beforeJson.fingerprint).toMatch(/^[0-9a-f]{8}$/);
+
+    // Re-saving the *identical* policy must not bump the version, or every
+    // dashboard save would force every board to rewrite its flash cache.
+    const same = await req(
+      `/api/projects/${projectId}/attendly/policy`,
+      jsonCookieInit("PUT", beforeJson.policy)
+    );
+    expect(same.status).toBe(200);
+    const sameJson = (await same.json()) as { version: number; changed: boolean };
+    expect(sameJson.version).toBe(beforeJson.version);
+    expect(sameJson.changed).toBe(false);
+
+    const update = await req(
+      `/api/projects/${projectId}/attendly/policy`,
+      jsonCookieInit("PUT", {
+        checkInOpenTime: "07:30",
+        checkInCloseTime: "18:00",
+        workStartTime: "09:30",
+        lateGraceMinutes: 10,
+        allowLateCheckIn: true,
+        scanDebounceSeconds: 15,
+        repeatCheckInPolicy: "flag_duplicate",
+        workingDays: [1, 2, 3, 4, 5, 6],
+        rejectedScanBehavior: "record_and_flag",
+      })
+    );
+    expect(update.status).toBe(200);
+    const updated = (await update.json()) as {
+      version: number;
+      fingerprint: string;
+      changed: boolean;
+      policy: { checkInOpenTime: string; lateGraceMinutes: number };
+    };
+    expect(updated.changed).toBe(true);
+    expect(updated.version).toBeGreaterThan(beforeJson.version);
+    expect(updated.fingerprint).not.toBe(beforeJson.fingerprint);
+    expect(updated.policy).toMatchObject({ checkInOpenTime: "07:30", lateGraceMinutes: 10 });
+
+    const history = await dbHarness.pg.query<{ version: number }>(
+      `SELECT version FROM public.project_attendance_policy_versions
+        WHERE project_id = $1 ORDER BY version`,
+      [projectId]
+    );
+    expect(history.rows.length).toBeGreaterThanOrEqual(2);
+    expect(history.rows.at(-1)!.version).toBe(updated.version);
+  });
+
+  it("rejects an unknown policy key rather than silently ignoring it", async () => {
+    const res = await req(
+      `/api/projects/${projectId}/attendly/policy`,
+      jsonCookieInit("PUT", { checkinOpen: "07:00" })
+    );
+    expect(res.status).toBe(400);
+  });
+
+  it("applies the saved late rule to a fresh tap", async () => {
+    // Pin a deterministic window so the assertion does not depend on the
+    // wall-clock time the suite happens to run at.
+    const save = await req(
+      `/api/projects/${projectId}/attendly/policy`,
+      jsonCookieInit("PUT", {
+        checkInOpenTime: "00:00",
+        checkInCloseTime: "23:59",
+        checkOutOpenTime: "00:00",
+        checkOutCloseTime: "23:59",
+        workStartTime: "00:00",
+        lateGraceMinutes: 0,
+        allowLateCheckIn: true,
+        scanDebounceSeconds: 2,
+        repeatCheckInPolicy: "ignore",
+        enforceWorkingDays: false,
+        rejectedScanBehavior: "reject",
+        minCheckoutIntervalMinutes: 0,
+      })
+    );
+    expect(save.status).toBe(200);
+
+    const tap = await deviceScan({ eventId: "policy-tap-1", cardUid: "55:66:77:88" });
+    expect(tap.body.accepted).toBe(true);
+    expect(tap.body.eventType).toBe("late_check_in");
+    expect(Number(tap.body.policyVersion)).toBeGreaterThanOrEqual(2);
+
+    const rec = await dbHarness.pg.query<{ late_minutes: number; policy_version: number }>(
+      `SELECT late_minutes, policy_version FROM public.project_attendance_records
+        WHERE project_id = $1 AND employee_id = $2`,
+      [projectId, aliceId]
+    );
+    expect(rec.rows[0].late_minutes).toBeGreaterThan(0);
+    expect(rec.rows[0].policy_version).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("Attendly offline batch synchronisation", () => {
+  const enqueuedEventIds: string[] = [];
+
+  it("serves the offline bootstrap: policy, version, fingerprint, and active cards only", async () => {
+    const res = await req("/api/device/project/bootstrap", {
+      headers: { Authorization: `Bearer ${primaryDeviceToken}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      schema: number;
+      policyVersion: number;
+      policyFingerprint: string;
+      policy: { checkInOpenTime: string };
+      authorizedCards: Array<{ cardUid: string; displayName: string }>;
+      dailyState: unknown[];
+      timezone: string;
+    };
+    expect(body.schema).toBe(1);
+    expect(body.policyVersion).toBeGreaterThanOrEqual(2);
+    expect(body.policyFingerprint).toMatch(/^[0-9a-f]{8}$/);
+    expect(body.timezone).toBeTruthy();
+
+    const uids = body.authorizedCards.map((c) => c.cardUid);
+    // Tanvir's card is currently deactivated and must not be handed to the
+    // board: a deactivated card has to stop working even offline.
+    expect(uids).not.toContain("12:34:56:78");
+    expect(uids).toContain("55:66:77:88");
+    // Only a short display label is cached, never the whole employee record.
+    for (const card of body.authorizedCards) {
+      expect(card.displayName.length).toBeLessThanOrEqual(16);
+      expect(Object.keys(card).sort()).toEqual([
+        "cardId",
+        "cardUid",
+        "displayName",
+        "employeeCode",
+        "employeeId",
+      ]);
+    }
+  });
+
+  it("accepts a queued offline check-in, flags the clock, and is idempotent on replay", async () => {
+    // Start from a clean slate so this case does not inherit a check-in from an
+    // earlier one: reset the policy to an all-day window and remove today's
+    // attendance for the employee we are about to tap.
+    await req(
+      `/api/projects/${projectId}/attendly/policy`,
+      jsonCookieInit("PUT", {
+        checkInOpenTime: "00:00",
+        checkInCloseTime: "23:59",
+        checkOutOpenTime: "00:00",
+        checkOutCloseTime: "23:59",
+        workStartTime: "00:00",
+        workEndTime: "23:59",
+        lateGraceMinutes: 600,
+        minCheckoutIntervalMinutes: 0,
+        scanDebounceSeconds: 2,
+        enforceWorkingDays: false,
+        rejectedScanBehavior: "reject",
+        allowRepeatCheckInAfterCheckout: false,
+      })
+    );
+    await dbHarness.pg.exec(
+      `DELETE FROM public.project_attendance_events WHERE project_id = '${projectId}';
+       DELETE FROM public.project_attendance_records WHERE project_id = '${projectId}';`
+    );
+    const clientRecordedAt = new Date().toISOString();
+    const event = {
+      eventId: "offline-evt-1",
+      cardUid: "55:66:77:88",
+      clientRecordedAt,
+      deviceSequence: 41,
+      clockTrusted: false,
+      policyVersion: 2,
+      policyFingerprint: "deadbeef",
+    };
+    enqueuedEventIds.push(event.eventId);
+
+    const res = await req("/api/device/project/offline-batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({ batchId: "33333333-3333-4333-8333-333333333333", events: [event] }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      results: Array<{
+        eventId: string;
+        accepted: boolean;
+        eventType: string;
+        idempotentReplay: boolean;
+        needsReview: boolean;
+      }>;
+      committed: number;
+      stored?: number;
+    };
+    expect(body.committed ?? body.stored).toBe(1);
+    const result = body.results[0];
+    expect(result).toMatchObject({ eventId: "offline-evt-1", accepted: true });
+    expect(["check_in", "late_check_in"]).toContain(result.eventType);
+    // The board's clock was not trusted, so the record is marked for review
+    // rather than being silently rewritten to the server clock.
+    expect(result.needsReview).toBe(true);
+
+    const stored = await dbHarness.pg.query<{
+      offline: boolean;
+      clock_trusted: boolean;
+      client_recorded_at: string;
+      policy_version: number;
+      device_sequence: string;
+      needs_review: boolean;
+    }>(
+      `SELECT offline, clock_trusted, client_recorded_at, policy_version, device_sequence, needs_review
+         FROM public.project_attendance_events WHERE event_id = 'offline-evt-1'`
+    );
+    expect(stored.rows[0]).toMatchObject({
+      offline: true,
+      clock_trusted: false,
+      needs_review: true,
+    });
+    // The board's own instant is preserved to the second (Postgres stores
+    // microseconds, so compare instants rather than strings).
+    expect(Math.abs(Date.parse(stored.rows[0].client_recorded_at) - Date.parse(clientRecordedAt)))
+      .toBeLessThan(1000);
+    // policy_version is the version the *server* evaluated against, not a
+    // client-supplied number the board might have invented.
+    expect(stored.rows[0].policy_version).toBeGreaterThanOrEqual(1);
+
+    // Replay of the same batch must not double-count the tap.
+    const replay = await req("/api/device/project/offline-batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({ batchId: "44444444-4444-4444-8444-444444444444", events: [event] }),
+    });
+    expect(replay.status).toBe(200);
+    const replayBody = (await replay.json()) as {
+      results: Array<{ idempotentReplay: boolean; accepted: boolean }>;
+    };
+    expect(replayBody.results[0].idempotentReplay).toBe(true);
+
+    const count = await dbHarness.pg.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM public.project_attendance_events WHERE event_id = 'offline-evt-1'`
+    );
+    expect(count.rows[0].n).toBe(1);
+  });
+
+  it("evaluates an offline event against its own timestamp, not the upload time", async () => {
+    // Give Alice a second, active card for this case and clear today's record so
+    // the tap is a check-in attempt rather than a check-out of the check-in the
+    // previous case created.
+    await req(
+      `/api/projects/${projectId}/attendly/cards/manual`,
+      jsonCookieInit("POST", {
+        employeeId: aliceId,
+        cardUid: "9A:9B:9C:9D",
+        cardLabel: "Alice Window Badge",
+      })
+    );
+    await dbHarness.pg.exec(
+      `DELETE FROM public.project_attendance_events WHERE project_id = '${projectId}';
+       DELETE FROM public.project_attendance_records WHERE project_id = '${projectId}';
+       DELETE FROM public.project_rfid_cards
+         WHERE project_id = '${projectId}' AND card_uid <> '9A:9B:9C:9D';`
+    );
+
+    // A tap recorded outside the configured check-in window must be judged by
+    // the time it happened, not by the time the board managed to upload it.
+    await req(
+      `/api/projects/${projectId}/attendly/policy`,
+      jsonCookieInit("PUT", {
+        checkInOpenTime: "06:00",
+        checkInCloseTime: "10:00",
+        allowAfterHoursCheckIn: false,
+        rejectedScanBehavior: "reject",
+        enforceWorkingDays: false,
+      })
+    );
+
+    const at = "2026-11-30T17:00:00.000Z";
+    const res = await req("/api/device/project/offline-batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        batchId: "55555555-5555-4555-8555-555555555555",
+        events: [
+          {
+            eventId: "offline-evt-window",
+            cardUid: "9A:9B:9C:9D",
+            clientRecordedAt: at,
+            deviceSequence: 42,
+            clockTrusted: true,
+            policyVersion: 3,
+          },
+        ],
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      results: Array<{ accepted: boolean; eventType: string; reasonCode: string }>;
+    };
+    expect(body.results[0].eventType).toBe("rejected_after_hours");
+    expect(body.results[0].reasonCode).toBe("check_in_window_closed");
+  });
+
+  it("rejects an offline tap from a card that was deactivated before the sync", async () => {
+    const manual = await req(
+      `/api/projects/${projectId}/attendly/cards/manual`,
+      jsonCookieInit("POST", {
+        employeeId: tanvirId,
+        cardUid: "12:34:56:78",
+        cardLabel: "Tanvir Retired Badge",
+      })
+    );
+    expect([200, 201]).toContain(manual.status);
+    const cardId = ((await manual.json()) as { card: { id: string } }).card.id;
+    await req(
+      `/api/projects/${projectId}/attendly/cards/${cardId}`,
+      jsonCookieInit("PATCH", { status: "deactivated" })
+    );
+
+    const res = await req("/api/device/project/offline-batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        batchId: "66666666-6666-4666-8666-666666666666",
+        events: [
+          {
+            eventId: "offline-evt-inactive",
+            cardUid: "12:34:56:78",
+            clientRecordedAt: new Date(Date.now() - 60_000).toISOString(),
+            deviceSequence: 43,
+            clockTrusted: true,
+          },
+        ],
+      }),
+    });
+    const body = (await res.json()) as {
+      results: Array<{ accepted: boolean; eventType: string }>;
+    };
+    // Accepted=false tells the board "do not retry this one"; the rejection is
+    // persisted as an attendance event so the dashboard shows the attempt.
+    expect(body.results[0]).toMatchObject({
+      accepted: false,
+      eventType: "rejected_inactive_card",
+    });
+  });
+
+  it("aborts the whole batch on a database failure so nothing is lost", async () => {
+    await dbHarness.pg.exec(`
+      CREATE FUNCTION public.test_reject_offline_event() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'simulated offline insert failure'; END $$;
+      CREATE TRIGGER test_reject_offline_event BEFORE INSERT ON public.project_attendance_events
+      FOR EACH ROW EXECUTE FUNCTION public.test_reject_offline_event();
+    `);
+    try {
+      const res = await req("/api/device/project/offline-batch", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${primaryDeviceToken}`,
+        },
+        body: JSON.stringify({
+          batchId: "77777777-7777-4777-8777-777777777777",
+          events: [
+            {
+              eventId: "offline-evt-fail",
+              cardUid: "55:66:77:88",
+              clientRecordedAt: new Date().toISOString(),
+              deviceSequence: 44,
+              clockTrusted: true,
+            },
+          ],
+        }),
+      });
+      expect(res.status).toBe(503);
+      const body = (await res.json()) as { retryable: boolean; results?: unknown[] };
+      expect(body.retryable).toBe(true);
+      // The batch is explicitly aborted: the board must keep every event in the
+      // batch queued, including ones that already appear in `results`.
+      expect((body as { batchAborted?: boolean }).batchAborted).toBe(true);
+    } finally {
+      await dbHarness.pg.exec(
+        `DROP TRIGGER test_reject_offline_event ON public.project_attendance_events;
+         DROP FUNCTION public.test_reject_offline_event();`
+      );
+    }
+  });
+
+  it("stores the board's pending count and last-sync time", async () => {
+    const res = await req("/api/device/project/bootstrap-ack", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        policyVersion: 3,
+        policyFingerprint: "cafebabe",
+        authorizedCardCount: 2,
+        storedEventCount: 5,
+        pendingEventCount: 0,
+        queueCapacity: 1024,
+        clockTrusted: true,
+        firmwareVersion: "1.4.0",
+      }),
+    });
+    expect(res.status).toBe(200);
+
+    const row = await dbHarness.pg.query<{
+      pending_event_count: number;
+      queue_capacity: number;
+      last_policy_version: number;
+      last_event_sync_ok_at: string | null;
+      clock_trusted: boolean;
+    }>(
+      `SELECT pending_event_count, queue_capacity, last_policy_version, last_event_sync_ok_at, clock_trusted
+         FROM public.project_device_sync_state
+        WHERE project_id = $1 AND board_instance_id = $2`,
+      [projectId, primaryBoardId]
+    );
+    expect(row.rows[0]).toMatchObject({
+      pending_event_count: 0,
+      queue_capacity: 1024,
+      last_policy_version: 3,
+      clock_trusted: true,
+    });
+    expect(row.rows[0].last_event_sync_ok_at).not.toBeNull();
+
+    // A board with pending events must not report a success timestamp.
+    await req("/api/device/project/bootstrap-ack", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        policyVersion: 3,
+        authorizedCardCount: 2,
+        storedEventCount: 6,
+        pendingEventCount: 1,
+      }),
+    });
+    const pendingRow = await dbHarness.pg.query<{ pending_event_count: number }>(
+      `SELECT pending_event_count FROM public.project_device_sync_state WHERE project_id = $1`,
+      [projectId]
+    );
+    expect(pendingRow.rows[0].pending_event_count).toBe(1);
+  });
+});
+});

@@ -233,6 +233,17 @@ export interface AttendlyEmployeeRow {
     status: AttendlyCardStatus;
     last_scanned_at: string | null;
   } | null;
+  /**
+   * The employee's most recent card of any status. Equals `activeCard` when one
+   * is active; lets the row offer "Reactivate" after a mistaken deactivation.
+   */
+  card?: {
+    id: string;
+    card_uid: string;
+    card_label: string | null;
+    status: AttendlyCardStatus;
+    last_scanned_at: string | null;
+  } | null;
 }
 
 export interface AttendlyCardRow {

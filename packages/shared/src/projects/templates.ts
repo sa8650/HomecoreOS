@@ -28,16 +28,49 @@ export function normalizeFirmwareFamily(value: unknown): FirmwareFamily {
   return "homecoreos";
 }
 
+/**
+ * Defaults for a brand-new Attendly workspace.
+ *
+ * The defaults are deliberately permissive enough that a fresh install records
+ * ordinary attendance without being configured first, while still being driven
+ * entirely by the policy object (nothing here is a hidden firmware rule).
+ */
 export const DEFAULT_ATTENDLY_POLICY: Readonly<AttendlyPolicySettings> = {
   attendanceMode: "check_in_out",
+
+  // A brand-new workspace must be able to record a tap at *any* time of day
+  // before anyone configures a window (otherwise a fresh install silently
+  // rejects every scan made in the evening). Window enforcement is opt-in and
+  // immediately visible in Settings.
+  checkInOpenTime: "00:00",
+  checkInCloseTime: "23:59",
   workStartTime: "09:00",
   workEndTime: "17:00",
   lateGraceMinutes: 15,
+  allowLateCheckIn: true,
+  allowAfterHoursCheckIn: false,
+
+  checkOutOpenTime: "00:00",
+  checkOutCloseTime: "23:59",
   earlyDepartureGraceMinutes: 15,
+  allowEarlyCheckout: true,
+  allowLateCheckout: false,
   minCheckoutIntervalMinutes: 5,
+
   scanDebounceSeconds: 10,
+  repeatCheckInPolicy: "ignore",
   allowRepeatCheckInAfterCheckout: false,
+
+  workingDays: [1, 2, 3, 4, 5],
+  enforceWorkingDays: false,
+
+  rejectedScanBehavior: "reject",
+
+  timezone: "UTC",
 };
+
+/** Places the workspace may reasonably allow a scan to be recorded anyway. */
+export const ATTENDLY_POLICY_TIMEZONE_FALLBACK = "UTC";
 
 export const ATTENDLY_WORKSPACE_SECTIONS = [
   "overview",

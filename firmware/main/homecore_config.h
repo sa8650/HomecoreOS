@@ -243,6 +243,14 @@ esp_err_t hc_nvs_factory_reset(void);
 esp_err_t hc_nvs_save_binding_if_changed(const homecore_config_t *cfg);
 esp_err_t hc_nvs_load_io_json(char *buf, size_t max_len);
 esp_err_t hc_nvs_save_io_json(const char *json);
+/**
+ * Small offline snapshot for HomecoreOS-Access: the attendance policy and the
+ * authorised-card cache. Never used for attendance records - those live in the
+ * `attendq` partition, because NVS is an append-only key/value log and is the
+ * wrong place for a high-frequency event queue.
+ */
+esp_err_t hc_nvs_load_offline_cache(char *buf, size_t max_len);
+esp_err_t hc_nvs_save_offline_cache(const char *json);
 
 // Wi-Fi & Unified Local Setup / Recovery Portal
 esp_err_t hc_wifi_start(homecore_config_t *cfg, bool allow_ap_portal);
@@ -329,6 +337,18 @@ esp_err_t hc_http_post_authenticated_json(
     const homecore_config_t *cfg,
     const char *path,
     const char *json_payload,
+    char **out_resp_buf
+);
+/**
+ * Authenticated HTTPS GET returning the raw response body.
+ *
+ * Used by HomecoreOS-Access to fetch its offline bootstrap (policy + card
+ * authorisation cache). Declared here rather than in the Access component so
+ * the TLS/credential handling stays in one place.
+ */
+esp_err_t hc_http_get_authenticated(
+    const homecore_config_t *cfg,
+    const char *path,
     char **out_resp_buf
 );
 

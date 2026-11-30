@@ -480,7 +480,9 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
       buzzerTone: string;
     };
     expect(dupTap.accepted).toBe(false);
-    expect(dupTap.eventType).toBe("rejected_policy");
+    // Tapping Alice's card while enrolling Tanvir is an ownership conflict, and
+    // it is reported as one so the modal can say *who* already holds the badge.
+    expect(dupTap.eventType).toBe("rejected_conflict");
     expect(dupTap.buzzerTone).toBe("error_rejected");
 
     // Register Tanvir's distinct card via manual fallback
