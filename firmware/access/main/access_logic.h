@@ -4,11 +4,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "attendance_policy.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define HC_ACCESS_UID_STR_MAX 32
+/** Authorised cards cached for offline use. Sized for a reader, not a campus. */
+#define HC_ACCESS_MAX_CACHED_CARDS 128
+#define HC_ACCESS_CARD_LABEL_MAX 17
 #define HC_ACCESS_EVENT_ID_MAX 48
 #define HC_ACCESS_SESSION_ID_MAX 48
 #define HC_ACCESS_DISPLAY_LINE_MAX 21
@@ -61,10 +66,56 @@ typedef struct {
 typedef enum {
     HC_ACCESS_SCAN_IGNORE_DEBOUNCE = 0,
     HC_ACCESS_SCAN_INVALID_UID = 1,
-    HC_ACCESS_SCAN_OFFLINE_REJECT = 2,
+    /**
+     * The uplink is down and the tap was *queued locally* under the cached
+     * policy. This is a real attendance decision and must reach the queue: it
+     * replaces the old behaviour of rejecting every tap whenever the cloud was
+     * unreachable, which lost attendance whenever Wi-Fi wobbled.
+     */
+    HC_ACCESS_SCAN_QUEUE_OFFLINE = 2,
     HC_ACCESS_SCAN_UNCONFIGURED_REJECT = 3,
     HC_ACCESS_SCAN_SEND_TO_BACKEND = 4,
+    /**
+     * The uplink is down and the tap was refused by the cached policy (unknown
+     * card, deactivated card, outside the window, ...). Nothing is queued.
+     */
+    HC_ACCESS_SCAN_OFFLINE_REJECT = 5,
 } hc_access_scan_action_t;
+
+/** One card the board may accept while it has no uplink. */
+typedef struct {
+    char card_uid[HC_ACCESS_UID_STR_MAX];
+    char display_name[HC_ACCESS_CARD_LABEL_MAX];
+    uint32_t card_seq;
+} hc_access_cached_card_t;
+
+/**
+ * The authorisation and policy snapshot cached for offline use.
+ *
+ * Populated from `GET /api/device/project/bootstrap`: only cards that were
+ * active at the last successful sync are present, so a card deactivated while
+ * the board was offline stops working once the cache is refreshed and cannot be
+ * re-added by tapping it. There is deliberately no "allow everything" mode.
+ */
+typedef struct {
+    bool valid;
+    /** Epoch seconds of the last successful bootstrap; 0 when never synced. */
+    int64_t synced_at_unix;
+    /** Policy version this cache was fetched with (0 = never). */
+    uint32_t policy_version;
+    /**
+     * The attendance policy itself, exactly as the Worker evaluated it. The
+     * board re-runs the same engine offline, so a tap judged at the door is
+     * byte-identical to the decision the Worker would have made.
+     */
+    hc_attendance_policy_t policy;
+    /** Workspace timezone as an IANA name; "" when the board must use UTC. */
+    char timezone[48];
+    /** How long the cache may be trusted without a refresh (0 = forever). */
+    uint32_t max_offline_authorization_hours;
+    hc_access_cached_card_t cards[HC_ACCESS_MAX_CACHED_CARDS];
+    uint32_t card_count;
+} hc_access_offline_cache_t;
 
 typedef struct {
     bool configured;
@@ -92,6 +143,29 @@ typedef struct {
     char enroll_label[HC_ACCESS_DISPLAY_LINE_MAX];
     uint32_t enroll_expires_ms;
 
+    /** Authorisation cache and the policy used to judge offline taps. */
+    hc_access_offline_cache_t offline;
+
+    /**
+     * Wall-clock view for offline decisions. Filled by the caller from whatever
+     * time source the board has (SNTP, an external RTC, or the Worker's own
+     * timestamp) each time it is refreshed; 0 when unknown.
+     *
+     * `offline_clock_trusted` is the important one: it is only true while the
+     * board believes its clock. Offline records captured while it is false are
+     * uploaded with `clockTrusted: false` and the Worker marks them for review.
+     */
+    int64_t offline_clock_epoch_s;
+    bool offline_clock_trusted;
+    uint16_t offline_local_minutes_of_day;
+    uint8_t offline_iso_weekday;
+    char offline_local_time_label[HC_POLICY_TIME_STR_MAX];
+    bool offline_daily_exists;
+    int64_t offline_daily_first_check_in_epoch_s;
+    bool offline_daily_has_check_out;
+    int64_t offline_daily_last_check_out_epoch_s;
+    int64_t offline_last_card_event_epoch_s;
+
     // Current 2-line display text + expiry back to idle screen
     char display_line1[HC_ACCESS_DISPLAY_LINE_MAX];
     char display_line2[HC_ACCESS_DISPLAY_LINE_MAX];
@@ -108,6 +182,16 @@ typedef struct {
     hc_buzzer_pattern_t immediate_buzzer;
     char line1[HC_ACCESS_DISPLAY_LINE_MAX];
     char line2[HC_ACCESS_DISPLAY_LINE_MAX];
+
+    /**
+     * The local verdict when `action == HC_ACCESS_SCAN_QUEUE_OFFLINE`, so the
+     * caller can store it in the queue without re-running the policy. Unused
+     * for online actions.
+     */
+    hc_policy_event_t offline_event;
+    hc_policy_reason_t offline_reason;
+    bool offline_clock_trusted;
+    uint32_t offline_policy_version;
 } hc_access_scan_decision_t;
 
 void hc_access_pin_config_defaults(hc_access_pin_config_t *out);
@@ -135,6 +219,77 @@ void hc_access_start_enrollment(
 );
 
 void hc_access_cancel_enrollment(hc_access_runtime_t *rt);
+
+/**
+ * Replaces the offline authorisation cache wholesale.
+ *
+ * Called once per successful bootstrap. Replacing rather than merging is the
+ * point: a card removed from the new list must stop working, and a merge would
+ * keep a stale authorisation alive forever.
+ */
+void hc_access_set_offline_cache(
+    hc_access_runtime_t *rt,
+    const hc_access_cached_card_t *cards,
+    uint32_t card_count,
+    int64_t synced_at_unix,
+    uint32_t policy_version,
+    uint32_t max_offline_authorization_hours
+);
+
+/**
+ * Parses an RFC 3339 / ISO 8601 UTC timestamp ("2026-11-30T18:04:05.123Z") into
+ * Unix seconds.
+ *
+ * Written by hand rather than with `strptime`/`timegm`: newlib's coverage of
+ * those differs between ESP-IDF versions and target libcs, and this is the one
+ * conversion that must never silently fail - it is what dates every offline
+ * attendance record. A fractional part and a numeric offset (+hh:mm) are
+ * accepted; any malformed input returns false and the caller keeps its previous
+ * clock anchor rather than jumping to a wrong time.
+ */
+bool hc_access_parse_rfc3339(const char *text, int64_t *out_epoch_s);
+
+/** Days-from-civil helper used by the timestamp parser (exposed for the test). */
+int64_t hc_access_days_from_civil(int year, unsigned month, unsigned day);
+
+/** Inverse of the above: UTC civil date/time for a Unix instant. */
+void hc_access_civil_from_epoch(
+    int64_t epoch_s,
+    int *out_year,
+    unsigned *out_month,
+    unsigned *out_day,
+    unsigned *out_hour,
+    unsigned *out_minute,
+    unsigned *out_second
+);
+
+/** Formats a Unix instant as "YYYY-MM-DDTHH:MM:SSZ"; false on a bad argument. */
+bool hc_access_format_rfc3339(int64_t epoch_s, char *out, size_t out_cap);
+
+/** True when the cache exists and is still inside its authorisation window. */
+bool hc_access_offline_cache_usable(
+    const hc_access_runtime_t *rt,
+    int64_t now_unix
+);
+
+/** Looks a card up in the cache; returns NULL when it is not authorised. */
+const hc_access_cached_card_t *hc_access_offline_lookup(
+    const hc_access_runtime_t *rt,
+    const char *card_uid
+);
+
+/**
+ * Associates a cached card with the server-side card id.
+ *
+ * `card_seq` is a small per-board identifier the Worker sends with the bootstrap
+ * so an offline event can name the card without shipping the whole uid again.
+ * Returns false when the card is not cached.
+ */
+bool hc_access_offline_assign_card_seq(
+    hc_access_runtime_t *rt,
+    const char *card_uid,
+    uint32_t card_seq
+);
 
 void hc_access_on_raw_uid(
     hc_access_runtime_t *rt,

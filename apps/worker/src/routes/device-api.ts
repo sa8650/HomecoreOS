@@ -45,9 +45,16 @@ import {
 import type { DbClient } from "../lib/db";
 import { requireDeviceBearerAuth } from "../middleware/auth";
 import {
+  buildAttendlyOfflineBootstrap,
+  deviceAttendlyBootstrapAckSchema,
+  recordDeviceSyncState,
+} from "../lib/attendly-bootstrap";
+import {
   deviceHardwareTestAckSchema,
+  deviceOfflineBatchSchema,
   deviceProjectScanSchema,
   processDeviceHardwareTestAck,
+  processDeviceOfflineBatch,
   processDeviceProjectScan,
 } from "../lib/project-scan-processor";
 import type { AppEnv } from "../types/context";
@@ -2540,6 +2547,96 @@ export function createDeviceApiRoutes() {
     const db = c.get("db");
     const deps = c.get("deps") ?? {};
     const result = await processDeviceProjectScan({
+      db,
+      env: c.env ?? {},
+      deps,
+      accountId: dev.accountId,
+      boardInstanceId: dev.boardInstanceId,
+      input: parsed.data,
+    });
+
+    return c.json(result.body, result.status as 200 | 400 | 403 | 409 | 503);
+  });
+
+  /**
+   * GET /api/device/project/bootstrap
+   * The offline authorisation cache: the current policy + version and the
+   * active card list. Fetched after pairing, on every reconnect, and whenever
+   * the board's cached policy version differs from its heartbeat.
+   */
+  app.get("/project/bootstrap", requireDeviceBearerAuth(), async (c) => {
+    const dev = c.get("deviceAuth")!;
+    const db = c.get("db");
+    const result = await buildAttendlyOfflineBootstrap({
+      db,
+      env: c.env ?? {},
+      accountId: dev.accountId,
+      boardInstanceId: dev.boardInstanceId,
+    });
+    return c.json(result.body, result.status as 200 | 403);
+  });
+
+  /**
+   * POST /api/device/project/bootstrap-ack
+   * The board reporting what it actually stored: policy version reached, card
+   * count cached, and how many events are still queued. Drives the dashboard's
+   * "pending synchronisation" panel. Never authoritative for attendance.
+   */
+  app.post("/project/bootstrap-ack", requireDeviceBearerAuth(), async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = deviceAttendlyBootstrapAckSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid bootstrap acknowledgement.", details: parsed.error.flatten() },
+        400
+      );
+    }
+
+    const dev = c.get("deviceAuth")!;
+    const db = c.get("db");
+    const { data: projRow } = await db
+      .from("projects")
+      .select("id")
+      .eq("account_id", dev.accountId)
+      .eq("board_instance_id", dev.boardInstanceId)
+      .is("deleted_at", null)
+      .maybeSingle();
+    if (!projRow) return c.json({ error: "No project assigned to this board." }, 403);
+
+    await recordDeviceSyncState({
+      db,
+      accountId: dev.accountId,
+      projectId: (projRow as { id: string }).id,
+      boardInstanceId: dev.boardInstanceId,
+      input: parsed.data,
+    });
+
+    return c.json({ ok: true, serverTimestamp: new Date().toISOString() });
+  });
+
+  /**
+   * POST /api/device/project/offline-batch
+   * Device-authenticated upload of queued off-line attendance events.
+   *
+   * The board keeps every event in its persistent queue until this endpoint
+   * answers with a per-event result, and only deletes the events whose entry is
+   * `accepted` or `idempotentReplay`. A 5xx aborts the batch and leaves the
+   * queue untouched, so a retry after a network failure cannot lose a record.
+   */
+  app.post("/project/offline-batch", requireDeviceBearerAuth(), async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = deviceOfflineBatchSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid offline batch payload.", details: parsed.error.flatten() },
+        400
+      );
+    }
+
+    const dev = c.get("deviceAuth")!;
+    const db = c.get("db");
+    const deps = c.get("deps") ?? {};
+    const result = await processDeviceOfflineBatch({
       db,
       env: c.env ?? {},
       deps,

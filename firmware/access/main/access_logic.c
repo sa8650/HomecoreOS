@@ -32,6 +32,207 @@ void hc_access_pin_config_defaults(hc_access_pin_config_t *out) {
     out->debounce_ms = HC_ACCESS_DEFAULT_DEBOUNCE_MS;
 }
 
+
+
+/* --- Timestamp parsing --------------------------------------------------- */
+
+int64_t hc_access_days_from_civil(int year, unsigned month, unsigned day) {
+    /* Howard Hinnant's algorithm: exact for the whole proleptic Gregorian
+     * calendar, no lookup tables, no libc dependency. */
+    const int y = year - (month <= 2u ? 1 : 0);
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (153u * (month + (month > 2u ? -3u : 9u)) + 2u) / 5u + day - 1u;
+    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return (int64_t)era * 146097LL + (int64_t)doe - 719468LL;
+}
+
+static bool parse_fixed_uint(const char *text, size_t digits, unsigned *out) {
+    unsigned value = 0;
+    for (size_t i = 0; i < digits; i++) {
+        if (text[i] < '0' || text[i] > '9') return false;
+        value = value * 10u + (unsigned)(text[i] - '0');
+    }
+    *out = value;
+    return true;
+}
+
+void hc_access_civil_from_epoch(int64_t epoch_s,
+                                int *out_year,
+                                unsigned *out_month,
+                                unsigned *out_day,
+                                unsigned *out_hour,
+                                unsigned *out_minute,
+                                unsigned *out_second) {
+    int64_t days = epoch_s / 86400LL;
+    int64_t remainder = epoch_s % 86400LL;
+    if (remainder < 0) {
+        remainder += 86400LL;
+        days -= 1;
+    }
+    const unsigned hour = (unsigned)(remainder / 3600LL);
+    const unsigned minute = (unsigned)((remainder % 3600LL) / 60LL);
+    const unsigned second = (unsigned)(remainder % 60LL);
+
+    /* Inverse of days_from_civil (Hinnant). */
+    days += 719468LL;
+    const int64_t era = (days >= 0 ? days : days - 146096LL) / 146097LL;
+    const unsigned doe = (unsigned)(days - era * 146097LL);
+    const unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    const int64_t year = (int64_t)yoe + era * 400LL;
+    const unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    const unsigned mp = (5u * doy + 2u) / 153u;
+    const unsigned day = doy - (153u * mp + 2u) / 5u + 1u;
+    const unsigned month = mp + (mp < 10u ? 3u : -9u);
+    const int64_t adjusted_year = year + (month <= 2u ? 1 : 0);
+
+    if (out_year) *out_year = (int)adjusted_year;
+    if (out_month) *out_month = month;
+    if (out_day) *out_day = day;
+    if (out_hour) *out_hour = hour;
+    if (out_minute) *out_minute = minute;
+    if (out_second) *out_second = second;
+}
+
+bool hc_access_format_rfc3339(int64_t epoch_s, char *out, size_t out_cap) {
+    if (!out || out_cap < 21u) return false;
+    int year = 0;
+    unsigned month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    hc_access_civil_from_epoch(epoch_s, &year, &month, &day, &hour, &minute, &second);
+    const int written = snprintf(out, out_cap, "%04d-%02u-%02uT%02u:%02u:%02uZ", year, month,
+                                 day, hour, minute, second);
+    return written > 0 && (size_t)written < out_cap;
+}
+
+bool hc_access_parse_rfc3339(const char *text, int64_t *out_epoch_s) {
+    if (!text || !out_epoch_s) return false;
+    /* Shortest accepted form: "YYYY-MM-DDTHH:MM:SSZ" = 20 characters. */
+    if (strlen(text) < 20) return false;
+
+    unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    if (!parse_fixed_uint(text, 4, &year)) return false;
+    if (text[4] != '-') return false;
+    if (!parse_fixed_uint(text + 5, 2, &month)) return false;
+    if (text[7] != '-') return false;
+    if (!parse_fixed_uint(text + 8, 2, &day)) return false;
+    if (text[10] != 'T' && text[10] != 't' && text[10] != ' ') return false;
+    if (!parse_fixed_uint(text + 11, 2, &hour)) return false;
+    if (text[13] != ':') return false;
+    if (!parse_fixed_uint(text + 14, 2, &minute)) return false;
+    if (text[16] != ':') return false;
+    if (!parse_fixed_uint(text + 17, 2, &second)) return false;
+
+    if (month < 1u || month > 12u) return false;
+    if (day < 1u || day > 31u) return false;
+    if (hour > 23u || minute > 59u || second > 60u) return false;
+
+    size_t pos = 19;
+    /* Optional fraction: ignored (sub-second precision is not stored). */
+    if (text[pos] == '.') {
+        pos++;
+        size_t digits = 0;
+        while (text[pos] >= '0' && text[pos] <= '9') {
+            pos++;
+            digits++;
+        }
+        if (digits == 0) return false;
+    }
+
+    int32_t offset_seconds = 0;
+    if (text[pos] == 'Z' || text[pos] == 'z') {
+        pos++;
+    } else if (text[pos] == '+' || text[pos] == '-') {
+        const int sign = text[pos] == '-' ? -1 : 1;
+        unsigned oh = 0, om = 0;
+        if (!parse_fixed_uint(text + pos + 1, 2, &oh)) return false;
+        if (text[pos + 3] != ':') return false;
+        if (!parse_fixed_uint(text + pos + 4, 2, &om)) return false;
+        if (oh > 23u || om > 59u) return false;
+        offset_seconds = sign * (int32_t)(oh * 3600u + om * 60u);
+        pos += 6;
+    } else {
+        return false;
+    }
+    if (text[pos] != '\0') return false;
+
+    const int64_t days = hc_access_days_from_civil((int)year, month, day);
+    /* Leap seconds are clamped to :59 so the timestamp still sorts correctly. */
+    const unsigned effective_second = second > 59u ? 59u : second;
+    const int64_t epoch = days * 86400LL + (int64_t)hour * 3600LL +
+                          (int64_t)minute * 60LL + (int64_t)effective_second -
+                          (int64_t)offset_seconds;
+    *out_epoch_s = epoch;
+    return true;
+}
+
+/* --- Offline authorisation cache ----------------------------------------- */
+
+void hc_access_set_offline_cache(hc_access_runtime_t *rt,
+                                 const hc_access_cached_card_t *cards,
+                                 uint32_t card_count,
+                                 int64_t synced_at_unix,
+                                 uint32_t policy_version,
+                                 uint32_t max_offline_authorization_hours) {
+    if (!rt) return;
+    memset(&rt->offline, 0, sizeof(rt->offline));
+    rt->offline.synced_at_unix = synced_at_unix;
+    rt->offline.policy_version = policy_version;
+    rt->offline.max_offline_authorization_hours = max_offline_authorization_hours;
+    rt->offline.valid = true;
+
+    if (!cards) return;
+    uint32_t stored = 0;
+    for (uint32_t i = 0; i < card_count && stored < HC_ACCESS_MAX_CACHED_CARDS; i++) {
+        if (cards[i].card_uid[0] == '\0') continue;
+        rt->offline.cards[stored] = cards[i];
+        rt->offline.cards[stored].card_uid[HC_ACCESS_UID_STR_MAX - 1] = '\0';
+        rt->offline.cards[stored].display_name[HC_ACCESS_CARD_LABEL_MAX - 1] = '\0';
+        stored++;
+    }
+    rt->offline.card_count = stored;
+}
+
+bool hc_access_offline_cache_usable(const hc_access_runtime_t *rt, int64_t now_unix) {
+    if (!rt || !rt->offline.valid) return false;
+    if (rt->offline.synced_at_unix <= 0) return false;
+    const uint32_t hours = rt->offline.max_offline_authorization_hours;
+    /* 0 means "no time limit" and is only reachable when an operator
+     * deliberately configured it; the Worker always sends a real value. */
+    if (hours == 0) return true;
+    if (now_unix <= 0) {
+        /* The clock is not set, so the age of the cache cannot be established.
+         * Treating that as "still fresh" would let a board with a dead RTC
+         * accept a card deactivated months ago. */
+        return false;
+    }
+    const int64_t age_seconds = now_unix - rt->offline.synced_at_unix;
+    if (age_seconds < 0) return false; /* clock moved backwards: do not trust */
+    return age_seconds <= (int64_t)hours * 3600;
+}
+
+const hc_access_cached_card_t *hc_access_offline_lookup(const hc_access_runtime_t *rt,
+                                                        const char *card_uid) {
+    if (!rt || !card_uid) return NULL;
+    for (uint32_t i = 0; i < rt->offline.card_count; i++) {
+        if (strcmp(rt->offline.cards[i].card_uid, card_uid) == 0) {
+            return &rt->offline.cards[i];
+        }
+    }
+    return NULL;
+}
+
+bool hc_access_offline_assign_card_seq(hc_access_runtime_t *rt, const char *card_uid,
+                                       uint32_t card_seq) {
+    if (!rt || !card_uid) return false;
+    for (uint32_t i = 0; i < rt->offline.card_count; i++) {
+        if (strcmp(rt->offline.cards[i].card_uid, card_uid) == 0) {
+            rt->offline.cards[i].card_seq = card_seq;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool hc_access_validate_pins(
     const hc_access_pin_config_t *cfg,
     char *err_buf,
@@ -258,16 +459,162 @@ void hc_access_on_raw_uid(
     safe_copy(rt->last_uid, sizeof(rt->last_uid), out->formatted_uid);
     rt->last_uid_ms = now_ms;
 
-    // Truthful offline behavior: NEVER pretend attendance was recorded without live cloud verification
+    /* --- Offline path ----------------------------------------------------
+     *
+     * An earlier revision rejected every tap whenever the uplink was down
+     * ("Terminal Offline / Scan Not Saved"). That is not offline-first: a Wi-Fi
+     * wobble at 09:00 lost the morning's attendance outright. The board now
+     * judges the tap locally with the cached policy, using the same engine the
+     * Worker runs, and queues the result for upload. The rules are strict:
+     *
+     *   - only cards in the last synced authorisation cache are accepted, and
+     *     only while that cache is inside its configured freshness window;
+     *   - nothing is queued for an unknown, deactivated or expired card;
+     *   - no enrollment, activation, deactivation or policy change is ever
+     *     performed offline - those need the Worker;
+     *   - the decision is identified as offline with an untrusted-clock flag so
+     *     the Worker can mark it for review rather than invent a timestamp.
+     *
+     * When the cache is missing or stale the tap is *refused with a specific
+     * message* rather than silently accepted: the reader tells the operator
+     * why, which is the difference between a safe failure and a mystery.
+     */
     if (!paired || !wifi_connected || !cloud_reachable) {
-        out->action = HC_ACCESS_SCAN_OFFLINE_REJECT;
-        out->immediate_buzzer = HC_BUZZER_OFFLINE_ERR;
-        safe_copy(out->line1, sizeof(out->line1), "Terminal Offline");
-        safe_copy(out->line2, sizeof(out->line2), "Scan Not Saved");
-        safe_copy(rt->display_line1, sizeof(rt->display_line1), out->line1);
-        safe_copy(rt->display_line2, sizeof(rt->display_line2), out->line2);
+        /* Enrollment taps are card management and must never happen offline:
+         * the Worker owns the session and the uniqueness checks. */
+        if (rt->enroll_active) {
+            out->action = HC_ACCESS_SCAN_OFFLINE_REJECT;
+            out->immediate_buzzer = HC_BUZZER_ERROR_REJECTED;
+            safe_copy(out->line1, sizeof(out->line1), "Enroll Needs Cloud");
+            safe_copy(out->line2, sizeof(out->line2), "Reconnect First");
+            safe_copy(rt->display_line1, sizeof(rt->display_line1), out->line1);
+            safe_copy(rt->display_line2, sizeof(rt->display_line2), out->line2);
+            rt->has_transient_message = true;
+            rt->message_until_ms = now_ms + 4000U;
+            return;
+        }
+
+        const int64_t now_epoch_s = rt->offline_clock_epoch_s;
+
+        if (!rt->offline.valid || rt->offline.card_count == 0) {
+            out->action = HC_ACCESS_SCAN_OFFLINE_REJECT;
+            out->immediate_buzzer = HC_BUZZER_OFFLINE_ERR;
+            safe_copy(out->line1, sizeof(out->line1), "Offline: No Cache");
+            safe_copy(out->line2, sizeof(out->line2), "Reconnect Reader");
+            safe_copy(rt->display_line1, sizeof(rt->display_line1), out->line1);
+            safe_copy(rt->display_line2, sizeof(rt->display_line2), out->line2);
+            rt->has_transient_message = true;
+            rt->message_until_ms = now_ms + 4000U;
+            return;
+        }
+
+        if (!hc_access_offline_cache_usable(rt, now_epoch_s)) {
+            out->action = HC_ACCESS_SCAN_OFFLINE_REJECT;
+            out->immediate_buzzer = HC_BUZZER_OFFLINE_ERR;
+            safe_copy(out->line1, sizeof(out->line1), "Auth Cache Stale");
+            safe_copy(out->line2, sizeof(out->line2), "Reconnect Reader");
+            safe_copy(rt->display_line1, sizeof(rt->display_line1), out->line1);
+            safe_copy(rt->display_line2, sizeof(rt->display_line2), out->line2);
+            rt->has_transient_message = true;
+            rt->message_until_ms = now_ms + 4000U;
+            return;
+        }
+
+        const hc_access_cached_card_t *cached =
+            hc_access_offline_lookup(rt, out->formatted_uid);
+        if (!cached) {
+            out->action = HC_ACCESS_SCAN_OFFLINE_REJECT;
+            out->immediate_buzzer = HC_BUZZER_ERROR_REJECTED;
+            safe_copy(out->line1, sizeof(out->line1), "Not Authorised");
+            safe_copy(out->line2, sizeof(out->line2), "Offline Check");
+            safe_copy(rt->display_line1, sizeof(rt->display_line1), out->line1);
+            safe_copy(rt->display_line2, sizeof(rt->display_line2), out->line2);
+            rt->has_transient_message = true;
+            rt->message_until_ms = now_ms + 3000U;
+            return;
+        }
+
+        /* Clock trust: the Worker is the only thing that can prove the time.
+         * Before the first successful sync (or after a reboot with no RTC) the
+         * board knows the *sequence* of taps but not when they happened. It
+         * still records them - losing attendance is worse - and marks the event
+         * untrusted so the Worker flags it for review instead of inventing a
+         * timestamp. */
+        hc_policy_scan_input_t pin;
+        memset(&pin, 0, sizeof(pin));
+        pin.now_epoch_s = now_epoch_s;
+        pin.local_minutes_of_day = rt->offline_local_minutes_of_day;
+        pin.iso_weekday = rt->offline_iso_weekday;
+        safe_copy(pin.local_time_label, sizeof(pin.local_time_label),
+                  rt->offline_local_time_label);
+        pin.daily.exists = rt->offline_daily_exists;
+        pin.daily.first_check_in_epoch_s = rt->offline_daily_first_check_in_epoch_s;
+        pin.daily.has_check_out = rt->offline_daily_has_check_out;
+        pin.daily.last_check_out_epoch_s = rt->offline_daily_last_check_out_epoch_s;
+        pin.last_card_event_epoch_s = rt->offline_last_card_event_epoch_s;
+
+        hc_policy_decision_t decision;
+        memset(&decision, 0, sizeof(decision));
+        hc_policy_evaluate(&rt->offline.policy, &pin, cached->display_name, &decision);
+
+        rt->event_seq += 1U;
+        snprintf(out->event_id, sizeof(out->event_id), "%08lx-%lu-%lu",
+                 (unsigned long)rt->boot_session_id, (unsigned long)rt->event_seq,
+                 (unsigned long)now_ms);
+
+        if (!decision.accepted) {
+            out->action = HC_ACCESS_SCAN_OFFLINE_REJECT;
+            out->immediate_buzzer = HC_BUZZER_ERROR_REJECTED;
+            safe_copy(out->line1, sizeof(out->line1), decision.display_line1);
+            safe_copy(out->line2, sizeof(out->line2), decision.display_line2);
+            safe_copy(rt->display_line1, sizeof(rt->display_line1), decision.display_line1);
+            safe_copy(rt->display_line2, sizeof(rt->display_line2), decision.display_line2);
+            rt->has_transient_message = true;
+            rt->message_until_ms = now_ms + 3000U;
+            /* Expose the local verdict so the caller can log it and so a
+             * rejection is never uploaded as an attendance record. */
+            out->offline_event = decision.event;
+            out->offline_reason = decision.reason;
+            out->offline_clock_trusted = rt->offline_clock_trusted;
+            out->offline_policy_version = rt->offline.policy.policy_version;
+            return;
+        }
+
+        /* Accepted locally: the caller must enqueue this record and upload it
+         * when connectivity returns. The display shows the same words the
+         * Worker would have produced. */
+        out->action = HC_ACCESS_SCAN_QUEUE_OFFLINE;
+        out->immediate_buzzer = decision.event == HC_POLICY_EVENT_CHECK_OUT
+                                    ? HC_BUZZER_SUCCESS_OUT
+                                    : (decision.event == HC_POLICY_EVENT_LATE_CHECK_IN
+                                           ? HC_BUZZER_SUCCESS_LATE
+                                           : HC_BUZZER_SUCCESS_IN);
+        safe_copy(out->line1, sizeof(out->line1), decision.display_line1);
+        safe_copy(out->line2, sizeof(out->line2), decision.display_line2);
+        safe_copy(rt->display_line1, sizeof(rt->display_line1), decision.display_line1);
+        safe_copy(rt->display_line2, sizeof(rt->display_line2), decision.display_line2);
         rt->has_transient_message = true;
         rt->message_until_ms = now_ms + 3000U;
+
+        out->offline_event = decision.event;
+        out->offline_reason = decision.reason;
+        out->offline_clock_trusted = rt->offline_clock_trusted;
+        out->offline_policy_version = rt->offline.policy.policy_version;
+
+        /* Keep the local daily state in step so a second tap in the same
+         * offline window takes the check-out branch instead of checking in
+         * again. */
+        if (decision.event == HC_POLICY_EVENT_CHECK_IN ||
+            decision.event == HC_POLICY_EVENT_LATE_CHECK_IN) {
+            rt->offline_daily_exists = true;
+            rt->offline_daily_first_check_in_epoch_s = now_epoch_s;
+            rt->offline_daily_has_check_out = false;
+            rt->offline_daily_last_check_out_epoch_s = 0;
+        } else if (decision.event == HC_POLICY_EVENT_CHECK_OUT) {
+            rt->offline_daily_has_check_out = true;
+            rt->offline_daily_last_check_out_epoch_s = now_epoch_s;
+        }
+        rt->offline_last_card_event_epoch_s = now_epoch_s;
         return;
     }
 

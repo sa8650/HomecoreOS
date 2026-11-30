@@ -62,7 +62,18 @@ import {
   type ProjectPinFieldKey,
   type ProjectPinFieldMeta,
 } from "./ProjectPinEditorModal";
+import { AttendlyPolicyEditor } from "./AttendlyPolicyEditor";
 import { ReplaceBoardDialog } from "./ReplaceBoardDialog";
+import {
+  INITIAL_ENROLLMENT_STATE,
+  isPollingPhase,
+  isTerminalPhase,
+  phasePresentation,
+  pollIntervalMs,
+  reduceEnrollment,
+  type EnrollmentPollPayload,
+  type EnrollmentState,
+} from "./attendly-enrollment-machine";
 import type {
   AttendlyCardRow,
   AttendlyEmployeeRow,
@@ -125,7 +136,13 @@ export function AttendlyWorkspacePage({
   const [manualCardUid, setManualCardUid] = useState("");
   const [cardLabel, setCardLabel] = useState("");
   const [enrollingCard, setEnrollingCard] = useState(false);
-  const [liveEnrollActive, setLiveEnrollActive] = useState(false);
+  /**
+   * Live enrollment is a polled session, not a fire-and-forget POST. The old
+   * `liveEnrollActive` boolean was set true, never revisited, and produced the
+   * "Waiting for card tap..." modal that never resolved even though the card had
+   * been saved.
+   */
+  const [enrollment, setEnrollment] = useState<EnrollmentState>(INITIAL_ENROLLMENT_STATE);
 
   // Attendance Log filters & pagination
   const [logSearch, setLogSearch] = useState("");
@@ -342,23 +359,163 @@ export function AttendlyWorkspacePage({
   }
 
   // RFID Card registration & management
+
+  /**
+   * Starts a live enrollment session and remembers its id.
+   *
+   * The session id is the whole point: without it the dashboard has nothing to
+   * poll, which is exactly how the modal used to get stuck on "Waiting for card
+   * tap..." after the card had already been saved.
+   */
   async function handleStartLiveEnrollment(emp: AttendlyEmployeeRow) {
-    setLiveEnrollActive(true);
+    setEnrollment({
+      ...INITIAL_ENROLLMENT_STATE,
+      phase: "starting",
+      message: "Opening the reader's enrollment window…",
+    });
     try {
-      await apiFetch(`/api/projects/${projectId}/attendly/enrollments`, {
+      const res = await apiFetch<{
+        enrollment: { id: string; status: string; expires_at: string };
+        remainingSeconds?: number;
+      }>(`/api/projects/${projectId}/attendly/enrollments`, {
         method: "POST",
         body: JSON.stringify({
           employeeId: emp.id,
+          ...(emp.activeCard ? { replaceCardId: emp.activeCard.id } : {}),
           cardLabel: cardLabel.trim() || `${emp.full_name} Card`,
         }),
       });
-      toast.success("Live enrollment started! Tap the RFID card on your Attendly reader.");
-      await loadWorkspace();
+      const sessionId = res?.enrollment?.id ?? null;
+      if (!sessionId) {
+        setEnrollment({
+          ...INITIAL_ENROLLMENT_STATE,
+          phase: "error",
+          message:
+            "The reader did not return an enrollment session. The board may not be reachable.",
+          canRetry: true,
+        });
+        return;
+      }
+      setEnrollment({
+        phase: "waiting",
+        sessionId,
+        detectedCardUid: null,
+        savedCard: null,
+        message: "Tap the new RFID card on the reader.",
+        remainingSeconds: res.remainingSeconds ?? 90,
+        canRetry: false,
+        needsNewSession: false,
+      });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not start live enrollment.");
-    } finally {
-      setLiveEnrollActive(false);
+      setEnrollment({
+        ...INITIAL_ENROLLMENT_STATE,
+        phase: "error",
+        message:
+          err instanceof Error ? err.message : "Could not start live enrollment.",
+        canRetry: true,
+      });
     }
+  }
+
+  /**
+   * Polls the live session until it reaches a terminal state.
+   *
+   * Polling stops on a terminal phase and resumes if the session id changes, so
+   * a restored tab picks the session back up where it left off instead of
+   * forgetting it. The interval lengthens when the tab is hidden.
+   */
+  useEffect(() => {
+    const sessionId = enrollment.sessionId;
+    if (!sessionId || isTerminalPhase(enrollment.phase)) return;
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const tick = async () => {
+      const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      try {
+        const payload = await apiFetch<EnrollmentPollPayload>(
+          `/api/projects/${projectId}/attendly/enrollments/${sessionId}`
+        );
+        if (cancelled) return;
+        setEnrollment((prev) => {
+          const next = reduceEnrollment(prev, payload, { documentHidden: hidden });
+          if (next.phase !== prev.phase) {
+            if (next.phase === "success") {
+              toast.success(next.message);
+            } else if (
+              next.phase === "conflict" ||
+              next.phase === "rejected" ||
+              next.phase === "error"
+            ) {
+              toast.error(next.message);
+            }
+          }
+          return next;
+        });
+      } catch (err) {
+        if (cancelled) return;
+        setEnrollment((prev) =>
+          reduceEnrollment(prev, null, {
+            pollError:
+              err instanceof Error
+                ? `Connection problem while waiting: ${err.message}`
+                : "Connection problem while waiting.",
+            documentHidden: hidden,
+          })
+        );
+      }
+      if (cancelled) return;
+      /* The effect re-runs whenever the phase changes, so the cadence below is
+       * computed from the phase this tick started in. A hidden tab polls four
+       * times slower; a terminal phase would have torn the effect down already. */
+      const interval = pollIntervalMs(
+        enrollment.phase,
+        typeof document !== "undefined" && document.visibilityState === "hidden"
+      );
+      timer = setTimeout(tick, interval > 0 ? interval : 900);
+    };
+
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [enrollment.sessionId, enrollment.phase, projectId]);
+
+  /**
+   * Reloads the workspace the moment a session succeeds, so the user list and
+   * card list update *under* the modal. The modal is not closed and re-opened;
+   * the operator sees the new card appear without losing the confirmation.
+   */
+  useEffect(() => {
+    if (enrollment.phase === "success") {
+      void loadWorkspace();
+    }
+    // `loadWorkspace` is a useCallback keyed on projectId, so it is stable and
+    // belongs in the dependency list rather than being suppressed.
+  }, [enrollment.phase, loadWorkspace]);
+
+  /** Operator cancels: tell the Worker so the reader closes its window too. */
+  async function handleCancelEnrollment() {
+    const sessionId = enrollment.sessionId;
+    if (sessionId) {
+      try {
+        await apiFetch(
+          `/api/projects/${projectId}/attendly/enrollments/${sessionId}/cancel`,
+          { method: "POST" }
+        );
+      } catch {
+        // A failed cancel is not worth blocking the UI: the session expires on
+        // its own, and the modal has already stopped polling.
+      }
+    }
+    setEnrollment({
+      ...INITIAL_ENROLLMENT_STATE,
+      phase: "cancelled",
+      message: "Enrollment cancelled. Nothing was saved.",
+      needsNewSession: true,
+    });
   }
 
   async function handleRegisterManualCard() {
@@ -374,12 +531,16 @@ export function AttendlyWorkspacePage({
     }
     setEnrollingCard(true);
     try {
-      await apiFetch(`/api/projects/${projectId}/attendly/cards`, {
+      /* The Worker exposes manual entry at /attendly/cards/manual. The old
+       * /attendly/cards path has no POST handler, so every manual registration
+       * failed with a 404 that read like a validation error. */
+      await apiFetch(`/api/projects/${projectId}/attendly/cards/manual`, {
         method: "POST",
         body: JSON.stringify({
           employeeId: cardTargetUser.id,
           cardUid: normalizedUid,
           cardLabel: cardLabel.trim() || `${cardTargetUser.full_name} Card`,
+          ...(cardTargetUser.activeCard ? { replaceCardId: cardTargetUser.activeCard.id } : {}),
         }),
       });
       toast.success("RFID card registered.");
@@ -394,17 +555,56 @@ export function AttendlyWorkspacePage({
     }
   }
 
-  async function handleDeactivateCard(cardId: string) {
+  /**
+   * Activates or deactivates a card by its stable database id.
+   *
+   * Two defects met here: the dashboard sent `status: "inactive"`, which the
+   * Worker's schema rejected with "Invalid RFID card update.", and it updated
+   * the list optimistically. Now the request carries the card id in both the
+   * path and the body (so a mix-up between `card.id` and `card.card_uid` is
+   * caught server-side) and the UI only changes after the saved row comes back.
+   */
+  async function handleSetCardStatus(cardId: string, next: "active" | "deactivated") {
+    if (!cardId) {
+      toast.error("This card has no database id, so it cannot be updated.");
+      return;
+    }
     try {
-      await apiFetch(`/api/projects/${projectId}/attendly/cards/${cardId}`, {
+      const res = await apiFetch<{
+        card: { id: string; status: string; card_uid: string };
+        message: string;
+      }>(`/api/projects/${projectId}/attendly/cards/${cardId}`, {
         method: "PATCH",
-        body: JSON.stringify({ status: "inactive" }),
+        body: JSON.stringify({ cardId, status: next }),
       });
-      toast.success("RFID card deactivated.");
+      if (!res?.card || res.card.status !== next) {
+        toast.error(
+          "The reader did not confirm the card status change. Refresh and check the list."
+        );
+        await loadWorkspace();
+        return;
+      }
+      toast.success(
+        res.message ?? (next === "active" ? "RFID card reactivated." : "RFID card deactivated.")
+      );
       await loadWorkspace();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not deactivate card.");
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : next === "active"
+            ? "Could not reactivate card."
+            : "Could not deactivate card."
+      );
     }
+  }
+
+  function handleDeactivateCard(cardId: string) {
+    return handleSetCardStatus(cardId, "deactivated");
+  }
+
+  function handleActivateCard(cardId: string) {
+    return handleSetCardStatus(cardId, "active");
   }
 
   // Settings handlers
@@ -740,15 +940,28 @@ export function AttendlyWorkspacePage({
                         <RiRfidLine className="mr-1 size-3.5" />
                         {emp.activeCard ? "Replace Card" : "Register Card"}
                       </Button>
-                      {emp.activeCard && (
+                      {emp.activeCard ? (
                         <Button
                           size="sm"
                           variant="outline"
+                          data-testid={`deactivate-card-${emp.id}`}
                           onClick={() => void handleDeactivateCard(emp.activeCard!.id)}
                         >
                           Deactivate Card
                         </Button>
-                      )}
+                      ) : emp.card && emp.card.status !== "active" ? (
+                        /* Reactivation must be reachable from the same row, or a
+                         * card deactivated by mistake can only be fixed by
+                         * registering a new one. */
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          data-testid={`activate-card-${emp.id}`}
+                          onClick={() => void handleActivateCard(emp.card!.id)}
+                        >
+                          Reactivate Card
+                        </Button>
+                      ) : null}
                       <Button size="sm" variant="ghost" onClick={() => openEditUser(emp)}>
                         <RiEditLine className="size-4" />
                       </Button>
@@ -952,6 +1165,9 @@ export function AttendlyWorkspacePage({
               </div>
             </div>
           </section>
+
+          {/* 4.1b Attendance policy: every attendance rule lives here. */}
+          <AttendlyPolicyEditor projectId={projectId} canManage={canManage} />
 
           {/* 4.2 Wiring and Pins */}
           {detail.boardSpec && (
@@ -1214,7 +1430,21 @@ export function AttendlyWorkspacePage({
       {/* Register / Replace RFID Card Dialog */}
       <Dialog
         open={Boolean(cardTargetUser)}
-        onOpenChange={(open) => !open && setCardTargetUser(null)}
+        onOpenChange={(open) => {
+          if (!open) {
+            // Closing the modal must also cancel a live session, or the reader
+            // keeps its enrollment window open and the next tap becomes a
+            // surprise enrollment the operator never asked for.
+            if (isPollingPhase(enrollment.phase)) {
+              void handleCancelEnrollment();
+            } else {
+              setEnrollment(INITIAL_ENROLLMENT_STATE);
+            }
+            setCardTargetUser(null);
+            setManualCardUid("");
+            setCardLabel("");
+          }
+        }}
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
@@ -1222,58 +1452,238 @@ export function AttendlyWorkspacePage({
               {cardTargetUser?.activeCard ? "Replace RFID Card" : "Register RFID Card"}
             </DialogTitle>
             <DialogDescription>
-              Assign an RFID card to {cardTargetUser?.full_name}. Duplicate card assignments are
-              blocked automatically.
+              {cardTargetUser?.activeCard
+                ? `The current card stays active until a replacement is confirmed. Reading for ${cardTargetUser.full_name}.`
+                : `Assign an RFID card to ${cardTargetUser?.full_name}. Duplicate card assignments are blocked automatically.`}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
-            {cardTargetUser && (
-              <div className="rounded-xl border border-border/70 bg-muted/30 p-3.5 space-y-2">
-                <div className="text-xs font-medium text-foreground">
-                  Option 1: Live Tap on ESP32 Reader
+            {cardTargetUser && isPollingPhase(enrollment.phase) ? (
+              <div
+                className="space-y-3 rounded-xl border border-border/70 bg-muted/30 p-3.5"
+                data-testid="attendly-enrollment-status"
+                data-phase={enrollment.phase}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-medium text-foreground">
+                    {phasePresentation(enrollment.phase).label}
+                  </div>
+                  {enrollment.remainingSeconds > 0 ? (
+                    <span className="text-[11px] tabular-nums text-muted-foreground">
+                      {enrollment.remainingSeconds}s left
+                    </span>
+                  ) : null}
+                </div>
+                <p className="text-[11px] text-muted-foreground">{enrollment.message}</p>
+
+                {enrollment.detectedCardUid ? (
+                  <div className="rounded-lg border border-border/60 bg-background/60 px-2.5 py-2">
+                    <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                      Detected card
+                    </div>
+                    <div className="font-mono text-sm text-foreground">
+                      {enrollment.detectedCardUid}
+                    </div>
+                  </div>
+                ) : null}
+
+                <ol className="space-y-1 text-[11px] text-muted-foreground">
+                  {(
+                    [
+                      ["waiting", "Waiting for the card tap"],
+                      ["detected", "Card detected"],
+                      ["validating", "Validating with the server"],
+                      ["saving", "Saving the assignment"],
+                    ] as const
+                  ).map(([phase, label]) => {
+                    const order = ["waiting", "detected", "validating", "saving"];
+                    const currentIndex = order.indexOf(
+                      enrollment.phase === "starting" ? "waiting" : enrollment.phase
+                    );
+                    const index = order.indexOf(phase);
+                    const done = index < currentIndex;
+                    const active = index === currentIndex;
+                    return (
+                      <li
+                        key={phase}
+                        className={cn(
+                          "flex items-center gap-1.5",
+                          done && "text-emerald-600",
+                          active && "font-medium text-foreground"
+                        )}
+                      >
+                        {done ? (
+                          <RiCheckLine className="size-3" />
+                        ) : active ? (
+                          <RiLoader4Line className="size-3 animate-spin" />
+                        ) : (
+                          <span className="size-3" />
+                        )}
+                        {label}
+                      </li>
+                    );
+                  })}
+                </ol>
+
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="w-full"
+                  onClick={() => void handleCancelEnrollment()}
+                >
+                  Cancel Enrollment
+                </Button>
+              </div>
+            ) : null}
+
+            {enrollment.phase === "success" && enrollment.savedCard ? (
+              <div
+                className="space-y-2 rounded-xl border border-emerald-500/40 bg-emerald-500/5 p-3.5"
+                data-testid="attendly-enrollment-success"
+              >
+                <div className="flex items-center gap-1.5 text-sm font-medium text-emerald-700 dark:text-emerald-400">
+                  <RiShieldCheckLine className="size-4" />
+                  {phasePresentation("success").label}
+                </div>
+                <p className="text-[11px] text-muted-foreground">{enrollment.message}</p>
+                <div className="rounded-lg border border-border/60 bg-background/60 px-2.5 py-2">
+                  <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                    Assigned card
+                  </div>
+                  <div className="font-mono text-sm">{enrollment.savedCard.cardUid}</div>
+                  {enrollment.savedCard.cardLabel ? (
+                    <div className="text-[11px] text-muted-foreground">
+                      {enrollment.savedCard.cardLabel}
+                    </div>
+                  ) : null}
                 </div>
                 <Button
                   size="sm"
+                  variant="outline"
                   className="w-full"
-                  disabled={liveEnrollActive || !boardOnline}
-                  onClick={() => void handleStartLiveEnrollment(cardTargetUser)}
+                  onClick={() => {
+                    setEnrollment(INITIAL_ENROLLMENT_STATE);
+                    setCardTargetUser(null);
+                    setManualCardUid("");
+                    setCardLabel("");
+                  }}
                 >
-                  <RiRfidLine className="mr-1.5 size-4" />
-                  {liveEnrollActive ? "Waiting for card tap..." : "Start Live Card Enrollment"}
+                  Done
                 </Button>
-                {!boardOnline && (
-                  <p className="text-[11px] text-muted-foreground">
-                    Board must be online for live tap enrollment.
-                  </p>
-                )}
               </div>
-            )}
+            ) : null}
 
-            <div className="space-y-2">
-              <div className="text-xs font-medium text-foreground">
-                Option 2: Enter RFID Card UID Manually
+            {enrollment.phase !== "idle" &&
+            enrollment.phase !== "success" &&
+            !isPollingPhase(enrollment.phase) ? (
+              <div
+                className={cn(
+                  "space-y-2 rounded-xl border p-3.5",
+                  enrollment.phase === "conflict" ||
+                    enrollment.phase === "timeout" ||
+                    enrollment.phase === "already_registered"
+                    ? "border-amber-500/40 bg-amber-500/5"
+                    : enrollment.phase === "cancelled"
+                      ? "border-border/70 bg-muted/30"
+                      : "border-destructive/40 bg-destructive/5"
+                )}
+                data-testid="attendly-enrollment-terminal"
+                data-phase={enrollment.phase}
+              >
+                <div className="flex items-center gap-1.5 text-sm font-medium">
+                  <RiAlertLine className="size-4" />
+                  {phasePresentation(enrollment.phase).label}
+                </div>
+                <p className="text-[11px] text-muted-foreground">{enrollment.message}</p>
+                {enrollment.needsNewSession && cardTargetUser ? (
+                  <Button
+                    size="sm"
+                    className="w-full"
+                    onClick={() => {
+                      setEnrollment(INITIAL_ENROLLMENT_STATE);
+                      void handleStartLiveEnrollment(cardTargetUser);
+                    }}
+                  >
+                    <RiRefreshLine className="mr-1.5 size-4" />
+                    Start a New Enrollment
+                  </Button>
+                ) : enrollment.canRetry && cardTargetUser ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-full"
+                    onClick={() => {
+                      setEnrollment(INITIAL_ENROLLMENT_STATE);
+                      void handleStartLiveEnrollment(cardTargetUser);
+                    }}
+                  >
+                    Try Again
+                  </Button>
+                ) : null}
               </div>
-              <Input
-                value={manualCardUid}
-                onChange={(e) => setManualCardUid(e.target.value)}
-                placeholder="e.g. A1B2C3D4"
-              />
-              <Input
-                value={cardLabel}
-                onChange={(e) => setCardLabel(e.target.value)}
-                placeholder="Card label (optional)"
-              />
-            </div>
+            ) : null}
+
+            {cardTargetUser && !isPollingPhase(enrollment.phase) && enrollment.phase !== "success" ? (
+              <div className="space-y-3">
+                <div className="rounded-xl border border-border/70 bg-muted/30 p-3.5 space-y-2">
+                  <div className="text-xs font-medium text-foreground">
+                    Option 1: Live Tap on ESP32 Reader
+                  </div>
+                  <Button
+                    size="sm"
+                    className="w-full"
+                    disabled={!boardOnline}
+                    onClick={() => void handleStartLiveEnrollment(cardTargetUser)}
+                  >
+                    <RiRfidLine className="mr-1.5 size-4" />
+                    Start Live Card Enrollment
+                  </Button>
+                  {!boardOnline && (
+                    <p className="text-[11px] text-muted-foreground">
+                      Board must be online for live tap enrollment.
+                    </p>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <div className="text-xs font-medium text-foreground">
+                    Option 2: Enter RFID Card UID Manually
+                  </div>
+                  <Input
+                    value={manualCardUid}
+                    onChange={(e) => setManualCardUid(e.target.value)}
+                    placeholder="e.g. A1B2C3D4"
+                  />
+                  <Input
+                    value={cardLabel}
+                    onChange={(e) => setCardLabel(e.target.value)}
+                    placeholder="Card label (optional)"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-full"
+                    disabled={enrollingCard || !manualCardUid.trim()}
+                    onClick={() => void handleRegisterManualCard()}
+                  >
+                    {enrollingCard ? "Registering..." : "Save Card UID Manually"}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setCardTargetUser(null)}>
-              Cancel
-            </Button>
             <Button
-              disabled={enrollingCard || !manualCardUid.trim()}
-              onClick={() => void handleRegisterManualCard()}
+              variant="outline"
+              onClick={() => {
+                if (isPollingPhase(enrollment.phase)) {
+                  void handleCancelEnrollment();
+                }
+                setEnrollment(INITIAL_ENROLLMENT_STATE);
+                setCardTargetUser(null);
+              }}
             >
-              {enrollingCard ? "Registering..." : "Save RFID Card"}
+              Close
             </Button>
           </DialogFooter>
         </DialogContent>

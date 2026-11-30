@@ -1,10 +1,13 @@
 import {
+  computeAttendancePolicyFingerprint,
   evaluateAttendanceScan,
   normalizeRfidUid,
   sanitizeAttendlyPolicy,
+  type AttendanceScanEvaluation,
   type AttendlyBuzzerTone,
   type AttendlyCardTech,
   type AttendlyDailyStatus,
+  type AttendlyPolicySettings,
   type AttendlyScanEventType,
 } from "@homecoreos/shared";
 import { z } from "zod";
@@ -13,13 +16,72 @@ import type { CustomFetch, DbClient } from "./db";
 import { EmqxClient, buildControllerTopicPrefix, isEmqxConfigured } from "./emqx";
 import { makeRealtimeEvent, publishRealtimeEvents } from "./realtime";
 
+/**
+ * ============================================================================
+ * Attendly device scan pipeline
+ * ============================================================================
+ *
+ * A single RFID tap produces exactly ONE of:
+ *
+ *   - a card-management action (enrolment / replacement), or
+ *   - an attendance decision.
+ *
+ * The tap is routed by *session*, never by card state: if the board has an
+ * active enrolment session for this project, the tap belongs to that session
+ * and can never also create an attendance record. That is the structural fix
+ * for "enrolment scans showed up as attendance".
+ *
+ * Offline events replay through the same entry point
+ * (`processDeviceProjectScan`) with `offline: true` and their original
+ * `clientRecordedAt`; idempotency is guaranteed by
+ * `project_attendance_events(project_id, event_id)` and by the response cache
+ * stored in `response_payload`, so a retried batch cannot create duplicates.
+ */
+
+export const ATTENDLY_ENROLLMENT_TTL_MS = 90_000;
+
+/** Card-management event types. These NEVER mutate attendance records. */
+export const ATTENDLY_MANAGEMENT_EVENT_TYPES = [
+  "enrolled",
+  "card_replaced",
+  "card_activated",
+  "card_deactivated",
+] as const satisfies readonly AttendlyScanEventType[];
+
+export function isAttendlyManagementEvent(eventType: string): boolean {
+  return (ATTENDLY_MANAGEMENT_EVENT_TYPES as readonly string[]).includes(eventType);
+}
+
 export const deviceProjectScanSchema = z.object({
   eventId: z.string().trim().min(1).max(96),
   cardUid: z.string().trim().min(4).max(64),
   cardTech: z
     .enum(["iso14443a_uid", "mifare_classic_uid", "ntag_uid", "desfire_aes_future"])
     .optional(),
+  /** Present only while the dashboard has an active enrolment session. */
   enrollmentSessionId: z.string().uuid().optional(),
+  firmwareFamily: z.string().trim().max(48).optional(),
+  firmwareVersion: z.string().trim().max(48).optional(),
+  /** True when the board recorded the tap locally before it had a link. */
+  offline: z.boolean().optional(),
+  /** ISO-8601 instant the *board* saw the tap. Required for offline events. */
+  clientRecordedAt: z.string().datetime({ offset: true }).optional(),
+  /** Monotonic per-boot sequence number, for ordering a replayed batch. */
+  deviceSequence: z.number().int().min(0).max(2 ** 53 - 1).optional(),
+  /** Board id of the reader that captured the tap (multi-reader workspaces). */
+  readerId: z.string().trim().max(64).optional(),
+  /** Policy version the board applied when it decided locally. */
+  policyVersion: z.number().int().min(0).max(2 ** 31 - 1).optional(),
+  policyFingerprint: z.string().trim().max(40).optional(),
+  /** False when the board had no trustworthy clock when the tap happened. */
+  clockTrusted: z.boolean().optional(),
+});
+
+export type DeviceProjectScanInput = z.infer<typeof deviceProjectScanSchema>;
+
+export const deviceOfflineBatchSchema = z.object({
+  batchId: z.string().uuid(),
+  events: z.array(deviceProjectScanSchema).min(1).max(64),
   firmwareFamily: z.string().trim().max(48).optional(),
   firmwareVersion: z.string().trim().max(48).optional(),
 });
@@ -50,11 +112,38 @@ export interface ProjectScanResponsePayload {
   employeeName?: string | null;
   cardId?: string | null;
   rejectionReason?: string | null;
+  reasonCode?: string;
   buzzerTone: AttendlyBuzzerTone;
   displayLine1: string;
   displayLine2: string;
   serverTimestamp: string;
+  /** Echoed for the board's own bookkeeping. */
+  offline?: boolean;
+  clientRecordedAt?: string | null;
+  policyVersion?: number;
+  needsReview?: boolean;
 }
+
+interface ProjectRow {
+  id: string;
+  name: string;
+  status: string;
+  timezone: string;
+  settings: Record<string, unknown> | null;
+  board_instance_id: string | null;
+}
+
+interface BoardRow {
+  id: string;
+  name: string;
+  pairing_status: string;
+  status: string;
+  board_purpose?: string | null;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Small helpers                                                             */
+/* ------------------------------------------------------------------------- */
 
 async function publishProjectBoardScanResult(
   env: WorkerBindings,
@@ -84,9 +173,102 @@ async function publishProjectBoardScanResult(
       retain: false,
     });
   } catch {
-    // Best-effort MQTT echo; device also receives direct HTTPS JSON response
+    // Best-effort MQTT echo; device also receives the direct HTTPS JSON response
   }
 }
+
+/**
+ * Idempotency: a replayed `eventId` returns the *stored* response verbatim so a
+ * board's retry sees exactly what the first delivery decided.
+ */
+async function findExistingScanEvent(
+  db: DbClient,
+  projectId: string,
+  eventId: string
+): Promise<Record<string, unknown> | null> {
+  const { data } = await db
+    .from("project_attendance_events")
+    .select("response_payload")
+    .eq("project_id", projectId)
+    .eq("event_id", eventId)
+    .maybeSingle();
+  const cached = (data as { response_payload?: Record<string, unknown> } | null)
+    ?.response_payload;
+  return cached && typeof cached === "object" ? cached : null;
+}
+
+/** Records a card-management audit event. Never touches attendance records. */
+async function recordManagementEvent(params: {
+  db: DbClient;
+  accountId: string;
+  projectId: string;
+  boardInstanceId: string;
+  eventId: string;
+  cardUid: string;
+  cardTech: AttendlyCardTech;
+  /**
+   * A failed card-management attempt is stored as `rejected_policy` with the
+   * reason in `rejection_reason`. Storing it as `enrolled` (as an earlier
+   * revision did) would make the Attendance Log claim a badge was registered
+   * when nothing was written.
+   */
+  eventType: string;
+  employeeId: string | null;
+  cardId: string | null;
+  response: ProjectScanResponsePayload;
+  receivedAt: string;
+  clientRecordedAt?: string | null;
+}): Promise<void> {
+  await params.db.from("project_attendance_events").insert({
+    account_id: params.accountId,
+    project_id: params.projectId,
+    board_instance_id: params.boardInstanceId,
+    employee_id: params.employeeId,
+    card_id: params.cardId,
+    event_id: params.eventId,
+    card_uid: params.cardUid,
+    card_tech: params.cardTech,
+    event_type: params.eventType,
+    accepted: true,
+    response_payload: params.response,
+    server_received_at: params.receivedAt,
+    client_recorded_at: params.clientRecordedAt ?? null,
+  });
+}
+
+/** Marks an enrolment session with a terminal state; safe to call twice. */
+async function finishEnrollment(
+  db: DbClient,
+  sessionId: string,
+  patch: Record<string, unknown>
+): Promise<void> {
+  await db.from("project_rfid_enrollments").update(patch).eq("id", sessionId);
+}
+
+async function publishEnrollmentUpdate(
+  env: WorkerBindings,
+  deps: { emqxFetch?: CustomFetch },
+  accountId: string,
+  projectId: string,
+  sessionId: string,
+  status: string,
+  extra: Record<string, unknown> = {}
+): Promise<void> {
+  await publishRealtimeEvents(env, deps, accountId, [
+    makeRealtimeEvent(
+      "project",
+      "updated",
+      projectId,
+      { enrollmentSessionId: sessionId, enrollmentStatus: status, ...extra },
+      "confirmed",
+      new Date().toISOString()
+    ),
+  ]);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Main entry point                                                          */
+/* ------------------------------------------------------------------------- */
 
 export async function processDeviceProjectScan(params: {
   db: DbClient;
@@ -94,11 +276,11 @@ export async function processDeviceProjectScan(params: {
   deps: { emqxFetch?: CustomFetch };
   accountId: string;
   boardInstanceId: string;
-  input: z.infer<typeof deviceProjectScanSchema>;
+  input: DeviceProjectScanInput;
 }): Promise<{ status: number; body: Record<string, unknown> }> {
   const { db, env, deps, accountId, boardInstanceId, input } = params;
 
-  // 1. Reject non-HomecoreOS-Access firmware immediately
+  // 1. Reject non-HomecoreOS-Access firmware immediately.
   if (
     input.firmwareFamily &&
     input.firmwareFamily.trim().toLowerCase() !== "homecoreos-access"
@@ -112,7 +294,7 @@ export async function processDeviceProjectScan(params: {
     };
   }
 
-  // 2. Verify active MQTT credentials & authorized project assignment for this board
+  // 2. Verify active MQTT credentials & authorized project assignment.
   const [boardRes, credRes, projRes] = await Promise.all([
     db
       .from("board_instances")
@@ -137,22 +319,9 @@ export async function processDeviceProjectScan(params: {
       .maybeSingle(),
   ]);
 
-  const board = boardRes.data as {
-    id: string;
-    name: string;
-    pairing_status: string;
-    status: string;
-    board_purpose?: string | null;
-  } | null;
+  const board = boardRes.data as BoardRow | null;
   const cred = credRes.data as { topic_prefix: string; status: string } | null;
-  const project = projRes.data as {
-    id: string;
-    name: string;
-    status: string;
-    timezone: string;
-    settings: Record<string, unknown> | null;
-    board_instance_id: string | null;
-  } | null;
+  const project = projRes.data as ProjectRow | null;
 
   if (!board || board.pairing_status !== "paired" || !cred || cred.status !== "active") {
     return {
@@ -171,9 +340,7 @@ export async function processDeviceProjectScan(params: {
     };
   }
 
-  // The projects table only allows setup_in_progress / active / paused.
-  // Paused projects must reject scans (with a valid ledger event type);
-  // setup_in_progress still allows live enrollment capture during install.
+  // 3. Paused / archived projects reject without touching attendance state.
   if (
     project.status === "paused" ||
     project.status === "archived" ||
@@ -208,28 +375,17 @@ export async function processDeviceProjectScan(params: {
 
   const cardTech: AttendlyCardTech = input.cardTech ?? "iso14443a_uid";
 
-  // 3. Database-backed idempotency check by (project_id, event_id)
-  const { data: existingEvent } = await db
-    .from("project_attendance_events")
-    .select("response_payload")
-    .eq("project_id", project.id)
-    .eq("event_id", input.eventId)
-    .maybeSingle();
-
-  if (existingEvent) {
-    const cached = (existingEvent as { response_payload?: Record<string, unknown> })
-      .response_payload;
-    if (cached && typeof cached === "object") {
-      return {
-        status: 200,
-        body: { ...cached, idempotentReplay: true },
-      };
-    }
+  // 4. Idempotency check by (project_id, event_id).
+  const cachedResponse = await findExistingScanEvent(db, project.id, input.eventId);
+  if (cachedResponse) {
+    return { status: 200, body: { ...cachedResponse, idempotentReplay: true } };
   }
 
   const serverNow = new Date();
   const nowIso = serverNow.toISOString();
-  // Refresh board live communication timestamp
+  const receivedAt = nowIso;
+
+  // Refresh board live communication timestamp.
   await db
     .from("board_instances")
     .update({
@@ -243,297 +399,295 @@ export async function processDeviceProjectScan(params: {
     .eq("id", boardInstanceId)
     .eq("account_id", accountId);
 
-  // 4. Check for active live RFID enrollment session on this project & board
-  let activeEnrollmentQuery = db
+  /* --------------------------------------------------------------------- */
+  /* 5. Enrolment routing (BEFORE any attendance decision)                   */
+  /* --------------------------------------------------------------------- */
+  const enrollmentRouting = await routeEnrollmentScan({
+    db,
+    env,
+    deps,
+    accountId,
+    projectId: project.id,
+    boardInstanceId,
+    board,
+    cred,
+    input,
+    normalizedUid,
+    cardTech,
+    nowIso,
+    receivedAt,
+  });
+  if (enrollmentRouting) return enrollmentRouting;
+
+  /* --------------------------------------------------------------------- */
+  /* 6. Normal attendance decision                                          */
+  /* --------------------------------------------------------------------- */
+  return processAttendanceScan({
+    db,
+    env,
+    deps,
+    accountId,
+    project,
+    boardInstanceId,
+    cred,
+    input,
+    normalizedUid,
+    cardTech,
+    serverNow,
+    receivedAt,
+  });
+}
+
+/* ------------------------------------------------------------------------- */
+/* Enrolment / replacement                                                   */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Routes a tap to an active enrolment session.
+ *
+ * Returns `null` when there is no live session — the caller then evaluates the
+ * tap as attendance. Returning a response means the tap was consumed as card
+ * management and **must not** create an attendance record.
+ */
+async function routeEnrollmentScan(params: {
+  db: DbClient;
+  env: WorkerBindings;
+  deps: { emqxFetch?: CustomFetch };
+  accountId: string;
+  projectId: string;
+  boardInstanceId: string;
+  board: BoardRow;
+  cred: { topic_prefix: string; status: string };
+  input: DeviceProjectScanInput;
+  normalizedUid: string;
+  cardTech: AttendlyCardTech;
+  nowIso: string;
+  receivedAt: string;
+}): Promise<{ status: number; body: Record<string, unknown> } | null> {
+  const {
+    db,
+    env,
+    deps,
+    accountId,
+    projectId,
+    boardInstanceId,
+    cred,
+    input,
+    normalizedUid,
+    cardTech,
+    nowIso,
+  } = params;
+
+  // An explicit session id wins; otherwise the live session for this board.
+  // Only sessions that are still waiting for a tap (or already matched this
+  // exact event's card) are eligible.
+  let sessionQuery = db
     .from("project_rfid_enrollments")
     .select("*")
     .eq("account_id", accountId)
-    .eq("project_id", project.id)
+    .eq("project_id", projectId)
     .eq("board_instance_id", boardInstanceId)
-    .eq("status", "awaiting_scan")
+    .in("status", ["awaiting_scan", "detected"])
     .gt("expires_at", nowIso)
     .order("created_at", { ascending: false })
     .limit(1);
 
   if (input.enrollmentSessionId) {
-    activeEnrollmentQuery = db
+    sessionQuery = db
       .from("project_rfid_enrollments")
       .select("*")
       .eq("id", input.enrollmentSessionId)
       .eq("account_id", accountId)
-      .eq("project_id", project.id)
+      .eq("project_id", projectId)
       .eq("board_instance_id", boardInstanceId)
-      .eq("status", "awaiting_scan")
-      .gt("expires_at", nowIso)
+      .in("status", ["awaiting_scan", "detected"])
       .limit(1);
   }
 
-  const { data: enrollRows } = await activeEnrollmentQuery;
-  const activeEnroll = ((enrollRows ?? []) as Array<{
-    id: string;
-    employee_id: string;
-    replace_card_id: string | null;
-    card_label: string | null;
-    requested_by: string | null;
-  }>)[0];
+  const { data: enrollRows } = await sessionQuery;
+  const session = ((enrollRows ?? []) as Array<Record<string, unknown>>)[0] as
+    | EnrolmentSessionRow
+    | undefined;
 
-  if (activeEnroll) {
-    const [{ data: empRow }, { data: existingUidCard }] = await Promise.all([
+  if (!session) {
+    // A stale explicit session id (expired / cancelled while the card was in
+    // flight) must be reported honestly rather than silently becoming
+    // attendance. The board retries the tap after the operator re-opens the
+    // session; nothing is recorded as attendance from an enrolment attempt.
+    if (input.enrollmentSessionId) {
+      const { data: explicitRow } = await db
+        .from("project_rfid_enrollments")
+        .select("id,status,expires_at,failure_reason")
+        .eq("id", input.enrollmentSessionId)
+        .eq("project_id", projectId)
+        .eq("account_id", accountId)
+        .maybeSingle();
+      if (explicitRow) {
+        const status = String((explicitRow as { status: string }).status);
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            projectId,
+            eventId: input.eventId,
+            cardUid: normalizedUid,
+            accepted: false,
+            eventType: "rejected_policy",
+            rejectionReason:
+              status === "expired"
+                ? "Enrolment session expired before the tap was processed. Start a new one."
+                : `Enrolment session is ${status}; the card was not assigned.`,
+            buzzerTone: "error_rejected",
+            displayLine1: "Enroll Expired",
+            displayLine2: "Start Again",
+            serverTimestamp: nowIso,
+          } as ProjectScanResponsePayload as unknown as Record<string, unknown>,
+        };
+      }
+    }
+    return null;
+  }
+
+  // --- Session is live: this tap is card management, never attendance. ---
+  const employeeId = String(session.employee_id);
+  const sessionId = String(session.id);
+  const replaceCardId = session.replace_card_id ? String(session.replace_card_id) : null;
+  const cardLabel = (session.card_label as string | null) ?? null;
+
+  // Mark "detected" immediately so the modal can show "Card Detected" even if
+  // the later steps are slow. This is a compare-and-set on status so a retried
+  // delivery cannot re-open a completed session.
+  const { data: claimedRows } = await db
+    .from("project_rfid_enrollments")
+    .update({
+      status: "detected",
+      detected_card_uid: normalizedUid,
+      detected_at: nowIso,
+    })
+    .eq("id", sessionId)
+    .in("status", ["awaiting_scan", "detected"])
+    .select("id");
+
+  if (!claimedRows || (claimedRows as unknown[]).length === 0) {
+    // Another delivery already finished (or cancelled) this session between our
+    // read and write. Answer with the session's *current* outcome so the board
+    // and the modal both converge on one truth.
+    const { data: finalRow } = await db
+      .from("project_rfid_enrollments")
+      .select("*")
+      .eq("id", sessionId)
+      .maybeSingle();
+    const final = finalRow as EnrolmentSessionRow | null;
+    return enrollmentAlreadyResolved(final, normalizedUid, input, projectId, nowIso);
+  }
+
+  await publishEnrollmentUpdate(env, deps, accountId, projectId, sessionId, "detected", {
+    scannedCardUid: normalizedUid,
+  });
+
+  const [{ data: empRow }, { data: uidCardRows }, { data: replaceCardRow }] =
+    await Promise.all([
       db
         .from("project_employees")
         .select("id,full_name,employee_code,status,deleted_at")
-        .eq("id", activeEnroll.employee_id)
-        .eq("project_id", project.id)
+        .eq("id", employeeId)
+        .eq("project_id", projectId)
         .maybeSingle(),
       db
         .from("project_rfid_cards")
-        .select("id,employee_id,status")
-        .eq("project_id", project.id)
+        .select("id,employee_id,status,card_uid")
+        .eq("project_id", projectId)
         .eq("card_uid", normalizedUid)
-        .eq("status", "active")
         .is("deleted_at", null)
-        .maybeSingle(),
+        .order("updated_at", { ascending: false }),
+      replaceCardId
+        ? db
+            .from("project_rfid_cards")
+            .select("id,employee_id,card_uid,status")
+            .eq("id", replaceCardId)
+            .eq("project_id", projectId)
+            .is("deleted_at", null)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
     ]);
 
-    const emp = empRow as {
-      id: string;
-      full_name: string;
-      employee_code: string;
-      status: string;
-      deleted_at: string | null;
-    } | null;
+  const emp = empRow as {
+    id: string;
+    full_name: string;
+    employee_code: string;
+    status: string;
+    deleted_at: string | null;
+  } | null;
 
-    if (!emp || emp.deleted_at !== null) {
-      await db
-        .from("project_rfid_enrollments")
-        .update({
-          status: "cancelled",
-          error_message: "Target employee record is no longer active.",
-          completed_at: nowIso,
-        })
-        .eq("id", activeEnroll.id);
-      return { status: 409, body: { error: "Target employee is no longer available." } };
-    }
-
-    const dupCard = existingUidCard as { id: string; employee_id: string | null } | null;
-    if (dupCard && dupCard.employee_id !== emp.id) {
-      let conflictOwner = "another employee";
-      if (dupCard.employee_id) {
-        const { data: otherEmp } = await db
-          .from("project_employees")
-          .select("full_name")
-          .eq("id", dupCard.employee_id)
-          .maybeSingle();
-        if (otherEmp) {
-          conflictOwner = (otherEmp as { full_name: string }).full_name;
-        }
-      }
-
-      const conflictMsg = `Card ${normalizedUid} is already assigned to ${conflictOwner}.`;
-      await db
-        .from("project_rfid_enrollments")
-        .update({
-          status: "conflict",
-          scanned_card_uid: normalizedUid,
-          error_message: conflictMsg,
-          completed_at: nowIso,
-        })
-        .eq("id", activeEnroll.id);
-
-      const conflictResp: ProjectScanResponsePayload = {
-        ok: true,
-        projectId: project.id,
+  const respondWithFailure = async (
+    status:
+      | "conflict"
+      | "rejected"
+      | "failed",
+    eventType: AttendlyScanEventType,
+    reason: string,
+    line1: string,
+    line2: string,
+    options: { httpStatus?: number; cardId?: string | null } = {}
+  ): Promise<{ status: number; body: Record<string, unknown> }> => {
+    await Promise.all([
+      finishEnrollment(db, sessionId, {
+        status,
+        scanned_card_uid: normalizedUid,
+        error_message: reason,
+        failure_reason: reason,
+        completed_at: nowIso,
+      }),
+      recordManagementEvent({
+        db,
+        accountId,
+        projectId,
+        boardInstanceId,
         eventId: input.eventId,
         cardUid: normalizedUid,
-        accepted: false,
-        eventType: "rejected_policy",
-        employeeId: emp.id,
-        employeeName: emp.full_name,
-        rejectionReason: conflictMsg,
-        buzzerTone: "error_rejected",
-        displayLine1: "Duplicate Card",
-        displayLine2: "Already In Use",
-        serverTimestamp: nowIso,
-      };
-
-      await db.from("project_attendance_events").insert({
-        account_id: accountId,
-        project_id: project.id,
-        board_instance_id: boardInstanceId,
-        employee_id: emp.id,
-        event_id: input.eventId,
-        card_uid: normalizedUid,
-        card_tech: cardTech,
-        event_type: "rejected_policy",
-        accepted: false,
-        rejection_reason: conflictMsg,
-        response_payload: conflictResp,
-        server_received_at: nowIso,
-      });
-
-      await publishProjectBoardScanResult(
-        env,
-        deps,
-        accountId,
-        boardInstanceId,
-        cred.topic_prefix,
-        conflictResp
-      );
-      await publishRealtimeEvents(env, deps, accountId, [
-        makeRealtimeEvent(
-          "project",
-          "updated",
-          project.id,
-          {
-            enrollmentSessionId: activeEnroll.id,
-            enrollmentStatus: "conflict",
-            scannedCardUid: normalizedUid,
-            errorMessage: conflictMsg,
-          },
-          "confirmed",
-          nowIso
-        ),
-      ]);
-
-      return { status: 200, body: conflictResp as unknown as Record<string, unknown> };
-    }
-
-    // Deactivate/replace any prior active card on this employee so 1-active-card invariant holds cleanly
-    const { data: priorActiveCards } = await db
-      .from("project_rfid_cards")
-      .select("id")
-      .eq("project_id", project.id)
-      .eq("employee_id", emp.id)
-      .eq("status", "active")
-      .is("deleted_at", null);
-
-    const priorIds = ((priorActiveCards ?? []) as Array<{ id: string }>)
-      .map((c) => c.id)
-      .filter((id) => id !== dupCard?.id);
-
-    if (priorIds.length > 0) {
-      await db
-        .from("project_rfid_cards")
-        .update({
-          status: activeEnroll.replace_card_id ? "replaced" : "deactivated",
-          deactivated_at: nowIso,
-        })
-        .in("id", priorIds);
-    }
-
-    let registeredCardId: string;
-    if (dupCard && dupCard.employee_id === emp.id) {
-      registeredCardId = dupCard.id;
-      await db
-        .from("project_rfid_cards")
-        .update({
-          card_label: activeEnroll.card_label ?? `${emp.full_name} Badge`,
-          last_scanned_at: nowIso,
-          registered_via_board_id: boardInstanceId,
-        })
-        .eq("id", dupCard.id);
-    } else {
-      const { data: newCard, error: cardErr } = await db
-        .from("project_rfid_cards")
-        .insert({
-          account_id: accountId,
-          project_id: project.id,
-          employee_id: emp.id,
-          card_uid: normalizedUid,
-          card_label: activeEnroll.card_label ?? `${emp.full_name} Badge`,
-          card_tech: cardTech,
-          status: "active",
-          registered_via_board_id: boardInstanceId,
-          last_scanned_at: nowIso,
-          created_by: activeEnroll.requested_by,
-        })
-        .select("id")
-        .single();
-
-      if (cardErr || !newCard) {
-        return {
-          status: 409,
-          body: { error: cardErr?.message ?? "Failed to save RFID card assignment." },
-        };
-      }
-      registeredCardId = (newCard as { id: string }).id;
-    }
-
-    if (activeEnroll.replace_card_id && activeEnroll.replace_card_id !== registeredCardId) {
-      await db
-        .from("project_rfid_cards")
-        .update({
-          status: "replaced",
-          replaced_by_card_id: registeredCardId,
-          deactivated_at: nowIso,
-        })
-        .eq("id", activeEnroll.replace_card_id)
-        .eq("project_id", project.id);
-    }
-
-    await Promise.all([
-      db
-        .from("project_rfid_enrollments")
-        .update({
-          status: "completed",
-          scanned_card_uid: normalizedUid,
-          registered_card_id: registeredCardId,
-          completed_at: nowIso,
-        })
-        .eq("id", activeEnroll.id),
-      db
-        .from("projects")
-        .update({ last_activity_at: nowIso })
-        .eq("id", project.id),
-      db.from("project_events").insert({
-        account_id: accountId,
-        project_id: project.id,
-        board_instance_id: boardInstanceId,
-        actor_user_id: activeEnroll.requested_by,
-        category: "rfid",
-        action: "rfid.card_enrolled",
-        severity: "info",
-        summary: `Registered RFID card ${normalizedUid} to ${emp.full_name} (${emp.employee_code}).`,
-        metadata: {
-          employeeId: emp.id,
-          cardId: registeredCardId,
+        cardTech,
+        eventType:
+          eventType === "rejected_policy" && status === "conflict"
+            ? "rejected_conflict"
+            : eventType,
+        employeeId: emp?.id ?? employeeId,
+        cardId: options.cardId ?? null,
+        receivedAt: params.receivedAt,
+        clientRecordedAt: input.clientRecordedAt ?? null,
+        response: {
+          ok: true,
+          projectId,
+          eventId: input.eventId,
           cardUid: normalizedUid,
-          replacedCardId: activeEnroll.replace_card_id,
+          accepted: false,
+          eventType,
+          employeeId: emp?.id ?? employeeId,
+          employeeName: emp?.full_name ?? null,
+          rejectionReason: reason,
+          buzzerTone: "error_rejected",
+          displayLine1: line1,
+          displayLine2: line2,
+          serverTimestamp: nowIso,
         },
       }),
     ]);
 
-    const enrollResp: ProjectScanResponsePayload = {
+    const resp: ProjectScanResponsePayload = {
       ok: true,
-      projectId: project.id,
+      projectId,
       eventId: input.eventId,
       cardUid: normalizedUid,
-      accepted: true,
-      eventType: "enrolled",
-      employeeId: emp.id,
-      employeeName: emp.full_name,
-      cardId: registeredCardId,
-      rejectionReason: null,
-      buzzerTone: "enrolled",
-      displayLine1: "Card Registered",
-      displayLine2: emp.full_name.slice(0, 16),
+      accepted: false,
+      eventType,
+      employeeId: emp?.id ?? employeeId,
+      employeeName: emp?.full_name ?? null,
+      cardId: options.cardId ?? null,
+      rejectionReason: reason,
+      buzzerTone: "error_rejected",
+      displayLine1: line1,
+      displayLine2: line2,
       serverTimestamp: nowIso,
     };
-
-    await db.from("project_attendance_events").insert({
-      account_id: accountId,
-      project_id: project.id,
-      board_instance_id: boardInstanceId,
-      employee_id: emp.id,
-      card_id: registeredCardId,
-      event_id: input.eventId,
-      card_uid: normalizedUid,
-      card_tech: cardTech,
-      event_type: "enrolled",
-      accepted: true,
-      response_payload: enrollResp,
-      server_received_at: nowIso,
-    });
 
     await publishProjectBoardScanResult(
       env,
@@ -541,29 +695,403 @@ export async function processDeviceProjectScan(params: {
       accountId,
       boardInstanceId,
       cred.topic_prefix,
-      enrollResp
+      resp
     );
-    await publishRealtimeEvents(env, deps, accountId, [
-      makeRealtimeEvent(
-        "project",
-        "updated",
-        project.id,
-        {
-          enrollmentSessionId: activeEnroll.id,
-          enrollmentStatus: "completed",
-          scannedCardUid: normalizedUid,
-          registeredCardId,
-          employeeId: emp.id,
-        },
-        "confirmed",
-        nowIso
-      ),
-    ]);
+    await publishEnrollmentUpdate(env, deps, accountId, projectId, sessionId, status, {
+      scannedCardUid: normalizedUid,
+      errorMessage: reason,
+    });
 
-    return { status: 200, body: enrollResp as unknown as Record<string, unknown> };
+    return { status: options.httpStatus ?? 200, body: resp as unknown as Record<string, unknown> };
+  };
+
+  if (!emp || emp.deleted_at !== null) {
+    return respondWithFailure(
+      "rejected",
+      "rejected_inactive_employee",
+      "Target employee record is no longer active.",
+      "Employee Gone",
+      "Enroll Failed"
+    );
   }
 
-  // 5. Normal Attendance Scan Flow
+  const uidCards = ((uidCardRows ?? []) as Array<{
+    id: string;
+    employee_id: string | null;
+    status: string;
+    card_uid: string;
+  }>);
+
+  // Replacement: the card being replaced must belong to this employee and must
+  // not itself be the card just tapped (replacing a card with itself is a no-op
+  // and would otherwise deactivate the only card the employee has).
+  const replaceCard = replaceCardRow as {
+    id: string;
+    employee_id: string | null;
+    card_uid: string;
+    status: string;
+  } | null;
+  if (replaceCardId) {
+    if (!replaceCard || replaceCard.employee_id !== emp.id) {
+      return respondWithFailure(
+        "rejected",
+        "rejected_policy",
+        "The card being replaced does not belong to this user.",
+        "Invalid Replace",
+        "Enroll Failed"
+      );
+    }
+    if (replaceCard.card_uid === normalizedUid) {
+      return respondWithFailure(
+        "rejected",
+        "rejected_policy",
+        "The new card UID matches the card being replaced.",
+        "Same Card",
+        "Use New Card"
+      );
+    }
+  }
+
+  // Duplicate protection: the UID may belong to a *different* employee.
+  const conflictCard = uidCards.find(
+    (c) => c.status === "active" && c.employee_id !== null && c.employee_id !== emp.id
+  );
+  if (conflictCard) {
+    let conflictOwner = "another employee";
+    if (conflictCard.employee_id) {
+      const { data: otherEmp } = await db
+        .from("project_employees")
+        .select("full_name")
+        .eq("id", conflictCard.employee_id)
+        .maybeSingle();
+      if (otherEmp) conflictOwner = (otherEmp as { full_name: string }).full_name;
+    }
+    const msg = `Card ${normalizedUid} is already assigned to ${conflictOwner}.`;
+    return respondWithFailure(
+      "conflict",
+      "rejected_conflict",
+      msg,
+      "Duplicate Card",
+      "Already In Use",
+      { cardId: conflictCard.id }
+    );
+  }
+
+  // The same UID already active for THIS employee: re-tapping the badge that is
+  // already assigned is not a conflict, it is a confirmation. Return the
+  // existing card rather than creating a duplicate or deactivating it.
+  const sameOwnerActive = uidCards.find(
+    (c) => c.status === "active" && c.employee_id === emp.id
+  );
+
+  // --- Persist the card ------------------------------------------------
+  //
+  // Replacement keeps the OLD card active until this point: every failure path
+  // above returns before any card row is modified. Only now, with the new card
+  // validated, is anything written.
+  const label = cardLabel ?? `${emp.full_name} Badge`;
+  let registeredCardId: string;
+  let managementEventType: "enrolled" | "card_replaced" = replaceCardId
+    ? "card_replaced"
+    : "enrolled";
+
+  if (replaceCardId && replaceCard && !sameOwnerActive) {
+    // --- Replacement ---
+    //
+    // The database enforces one active card per employee, so the new row cannot
+    // simply be inserted next to the old one: the insert would violate the
+    // index, and deactivating the old card first would leave the employee with
+    // no working badge if the insert then failed. `replace_project_rfid_card`
+    // does both writes in one transaction - park the old card, insert the new
+    // one, link them - so a partial replacement is impossible.
+    const { data: replacedRow, error: replaceError } = await db.rpc(
+      "replace_project_rfid_card",
+      {
+        p_account_id: accountId,
+        p_project_id: projectId,
+        p_employee_id: emp.id,
+        p_old_card_id: replaceCard.id,
+        p_new_card_uid: normalizedUid,
+        p_card_label: label,
+        p_card_tech: cardTech,
+        p_board_instance_id: boardInstanceId,
+        p_created_by: session.requested_by ?? null,
+      }
+    );
+
+    // PostgREST returns a table-returning function as an array; the PGlite
+    // harness does the same.
+    const replacedCard = Array.isArray(replacedRow)
+      ? (replacedRow[0] as { id: string } | undefined)
+      : ((replacedRow as { id: string } | null) ?? undefined);
+
+    if (replaceError || !replacedCard) {
+      return respondWithFailure(
+        "failed",
+        "rejected_policy",
+        replaceError?.message ?? "Failed to replace the RFID card. The old card is unchanged.",
+        "Save Failed",
+        "Try Again"
+      );
+    }
+    registeredCardId = replacedCard.id;
+    managementEventType = "card_replaced";
+  } else if (sameOwnerActive) {
+    // The tapped badge is already this employee's active card: a confirmation,
+    // not a new assignment.
+    registeredCardId = sameOwnerActive.id;
+    const { error: touchError } = await db
+      .from("project_rfid_cards")
+      .update({
+        card_label: label,
+        last_scanned_at: nowIso,
+        registered_via_board_id: boardInstanceId,
+      })
+      .eq("id", sameOwnerActive.id);
+    if (touchError) {
+      return respondWithFailure(
+        "failed",
+        "rejected_policy",
+        "Could not update the card record. The existing card is unchanged.",
+        "Save Failed",
+        "Try Again"
+      );
+    }
+  } else {
+    const { data: newCard, error: cardErr } = await db
+      .from("project_rfid_cards")
+      .insert({
+        account_id: accountId,
+        project_id: projectId,
+        employee_id: emp.id,
+        card_uid: normalizedUid,
+        card_label: label,
+        card_tech: cardTech,
+        status: "active",
+        registered_via_board_id: boardInstanceId,
+        last_scanned_at: nowIso,
+        created_by: session.requested_by ?? null,
+      })
+      .select("id")
+      .single();
+
+    if (cardErr || !newCard) {
+      // Nothing was deactivated: the previous card (if any) is still active.
+      return respondWithFailure(
+        "failed",
+        "rejected_policy",
+        cardErr?.message ?? "Failed to save the RFID card assignment.",
+        "Save Failed",
+        "Try Again"
+      );
+    }
+    registeredCardId = (newCard as { id: string }).id;
+
+    // A fresh enrolment also enforces the 1-active-card invariant for any stray
+    // active card the employee still had. This runs only after the insert
+    // succeeded, so a failure above never leaves the employee cardless.
+    const priorActiveIds = uidCards
+      .filter(
+        (c) =>
+          c.status === "active" && c.employee_id === emp.id && c.id !== registeredCardId
+      )
+      .map((c) => c.id);
+    if (priorActiveIds.length > 0) {
+      await db
+        .from("project_rfid_cards")
+        .update({ status: "deactivated", deactivated_at: nowIso })
+        .in("id", priorActiveIds);
+    }
+  }
+
+  await Promise.all([
+    finishEnrollment(db, sessionId, {
+      status: "completed",
+      scanned_card_uid: normalizedUid,
+      registered_card_id: registeredCardId,
+      completed_at: nowIso,
+    }),
+    db.from("projects").update({ last_activity_at: nowIso }).eq("id", projectId),
+    db.from("project_events").insert({
+      account_id: accountId,
+      project_id: projectId,
+      board_instance_id: boardInstanceId,
+      actor_user_id: session.requested_by ?? null,
+      category: "rfid",
+      action: replaceCardId ? "rfid.card_replaced" : "rfid.card_enrolled",
+      severity: "info",
+      summary: replaceCardId
+        ? `Replaced card ${replaceCard?.card_uid ?? ""} with ${normalizedUid} for ${emp.full_name} (${emp.employee_code}).`
+        : `Registered RFID card ${normalizedUid} to ${emp.full_name} (${emp.employee_code}).`,
+      metadata: {
+        employeeId: emp.id,
+        cardId: registeredCardId,
+        cardUid: normalizedUid,
+        replacedCardId: replaceCardId,
+        enrollmentSessionId: sessionId,
+      },
+    }),
+  ]);
+
+  const successResp: ProjectScanResponsePayload = {
+    ok: true,
+    projectId,
+    eventId: input.eventId,
+    cardUid: normalizedUid,
+    accepted: true,
+    eventType: managementEventType,
+    employeeId: emp.id,
+    employeeName: emp.full_name,
+    cardId: registeredCardId,
+    rejectionReason: null,
+    buzzerTone: "enrolled",
+    displayLine1: replaceCardId ? "Card Replaced" : "Card Registered",
+    displayLine2: emp.full_name.slice(0, 16),
+    serverTimestamp: nowIso,
+  };
+
+  await recordManagementEvent({
+    db,
+    accountId,
+    projectId,
+    boardInstanceId,
+    eventId: input.eventId,
+    cardUid: normalizedUid,
+    cardTech,
+    eventType: managementEventType,
+    employeeId: emp.id,
+    cardId: registeredCardId,
+    response: successResp,
+    receivedAt: params.receivedAt,
+    clientRecordedAt: input.clientRecordedAt ?? null,
+  });
+
+  await publishProjectBoardScanResult(
+    env,
+    deps,
+    accountId,
+    boardInstanceId,
+    cred.topic_prefix,
+    successResp
+  );
+  await publishEnrollmentUpdate(env, deps, accountId, projectId, sessionId, "completed", {
+    scannedCardUid: normalizedUid,
+    registeredCardId,
+    employeeId: emp.id,
+  });
+
+  return { status: 200, body: successResp as unknown as Record<string, unknown> };
+}
+
+interface EnrolmentSessionRow extends Record<string, unknown> {
+  id: string;
+  employee_id: string;
+  replace_card_id: string | null;
+  card_label: string | null;
+  requested_by: string | null;
+  status: string;
+  scanned_card_uid: string | null;
+  registered_card_id: string | null;
+  error_message: string | null;
+}
+
+/**
+ * The session moved on between the board's read and our write. Answer with its
+ * recorded outcome so duplicate MQTT/HTTPS deliveries converge instead of
+ * flipping a completed enrolment back to "waiting".
+ */
+async function enrollmentAlreadyResolved(
+  session: EnrolmentSessionRow | null,
+  normalizedUid: string,
+  input: DeviceProjectScanInput,
+  projectId: string,
+  nowIso: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  if (!session) {
+    return { status: 404, body: { error: "Enrolment session not found." } };
+  }
+  const completed = session.status === "completed";
+  const reason =
+    session.error_message ??
+    (completed ? null : `Enrolment session is ${session.status}.`);
+  // Report the honest outcome so a replay after a conflict does not tell the
+  // operator the card was registered.
+  const replayEventType: AttendlyScanEventType = completed
+    ? session.replace_card_id
+      ? "card_replaced"
+      : "enrolled"
+    : session.status === "conflict"
+      ? "rejected_conflict"
+      : "rejected_policy";
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      projectId,
+      eventId: input.eventId,
+      cardUid: normalizedUid,
+      accepted: completed,
+      eventType: replayEventType,
+      employeeId: session.employee_id,
+      cardId: session.registered_card_id,
+      rejectionReason: reason,
+      buzzerTone: completed ? "enrolled" : "error_rejected",
+      displayLine1: completed ? "Card Registered" : "Enroll Closed",
+      displayLine2: completed ? "Already Saved" : "Start Again",
+      serverTimestamp: nowIso,
+      idempotentReplay: true,
+    },
+  };
+}
+
+/* ------------------------------------------------------------------------- */
+/* Attendance                                                               */
+/* ------------------------------------------------------------------------- */
+
+async function processAttendanceScan(params: {
+  db: DbClient;
+  env: WorkerBindings;
+  deps: { emqxFetch?: CustomFetch };
+  accountId: string;
+  project: ProjectRow;
+  boardInstanceId: string;
+  cred: { topic_prefix: string; status: string };
+  input: DeviceProjectScanInput;
+  normalizedUid: string;
+  cardTech: AttendlyCardTech;
+  serverNow: Date;
+  receivedAt: string;
+}): Promise<{ status: number; body: Record<string, unknown> }> {
+  const {
+    db,
+    env,
+    deps,
+    accountId,
+    project,
+    boardInstanceId,
+    cred,
+    input,
+    normalizedUid,
+    cardTech,
+    serverNow,
+    receivedAt,
+  } = params;
+
+  const policy = sanitizeAttendlyPolicy(project.settings);
+  const policyVersion = readPolicyVersionFromSettings(project.settings);
+  const policyFingerprint = computeAttendancePolicyFingerprint(policy);
+  const timeZone = project.timezone || policy.timezone || "UTC";
+
+  // Offline events carry their original capture time. The policy is evaluated
+  // at that instant — not at upload time — so a queue flushed hours later still
+  // lands on the correct local date and produces the correct decision.
+  const offline = input.offline === true;
+  const clientRecordedAt = input.clientRecordedAt ?? null;
+  const clientDate = clientRecordedAt ? new Date(clientRecordedAt) : null;
+  const evaluationInstant =
+    offline && clientDate && Number.isFinite(clientDate.getTime()) ? clientDate : serverNow;
+  const clockTrusted = input.clockTrusted !== false;
+
   const { data: matchingCards } = await db
     .from("project_rfid_cards")
     .select("id,employee_id,card_uid,status")
@@ -587,7 +1115,8 @@ export async function processDeviceProjectScan(params: {
     line2: string,
     cardId?: string | null,
     employeeId?: string | null,
-    employeeName?: string | null
+    employeeName?: string | null,
+    reasonCode?: string
   ): Promise<{ status: number; body: Record<string, unknown> }> => {
     const rejResp: ProjectScanResponsePayload = {
       ok: true,
@@ -600,14 +1129,22 @@ export async function processDeviceProjectScan(params: {
       employeeName: employeeName ?? null,
       cardId: cardId ?? null,
       rejectionReason: reason,
+      reasonCode,
       buzzerTone: "error_rejected",
       displayLine1: line1,
       displayLine2: line2,
-      serverTimestamp: nowIso,
+      serverTimestamp: serverNow.toISOString(),
+      offline,
+      clientRecordedAt,
+      policyVersion,
     };
 
-    await Promise.all([
-      db.from("project_attendance_events").insert({
+    // The event row *is* the durable record of this decision. If it cannot be
+    // written the board must keep the tap queued, so a failure here is a 503 and
+    // not a rejection the board would retire.
+    const { error: rejectionInsertError } = await db
+      .from("project_attendance_events")
+      .insert({
         account_id: accountId,
         project_id: project.id,
         board_instance_id: boardInstanceId,
@@ -620,13 +1157,23 @@ export async function processDeviceProjectScan(params: {
         accepted: false,
         rejection_reason: reason,
         response_payload: rejResp,
-        server_received_at: nowIso,
-      }),
-      db
-        .from("projects")
-        .update({ last_activity_at: nowIso })
-        .eq("id", project.id),
-    ]);
+        server_received_at: receivedAt,
+        client_recorded_at: clientRecordedAt,
+        policy_version: policyVersion,
+        policy_fingerprint: policyFingerprint,
+        offline,
+        clock_trusted: clockTrusted,
+        device_sequence: input.deviceSequence ?? null,
+        needs_review: offline && !clockTrusted,
+      });
+    if (rejectionInsertError) {
+      return attendanceSaveFailure(db, project.id, input.eventId, normalizedUid);
+    }
+
+    await db
+      .from("projects")
+      .update({ last_activity_at: serverNow.toISOString() })
+      .eq("id", project.id);
 
     await publishProjectBoardScanResult(
       env,
@@ -648,7 +1195,7 @@ export async function processDeviceProjectScan(params: {
           lastScanType: eventType,
         },
         "confirmed",
-        nowIso
+        serverNow.toISOString()
       ),
     ]);
 
@@ -660,7 +1207,11 @@ export async function processDeviceProjectScan(params: {
       "rejected_unregistered",
       `Unregistered RFID card ${normalizedUid}.`,
       "Unregistered",
-      normalizedUid.slice(0, 16)
+      normalizedUid.slice(0, 16),
+      null,
+      null,
+      null,
+      "not_checked_in"
     );
   }
 
@@ -668,10 +1219,12 @@ export async function processDeviceProjectScan(params: {
     return recordRejection(
       "rejected_inactive_card",
       `RFID card ${normalizedUid} is marked ${activeCard.status}.`,
-      "Card Disabled",
-      activeCard.status.toUpperCase(),
+      "Card Inactive",
+      activeCard.status.toUpperCase().slice(0, 16),
       activeCard.id,
-      activeCard.employee_id
+      activeCard.employee_id,
+      null,
+      "not_checked_in"
     );
   }
 
@@ -712,26 +1265,35 @@ export async function processDeviceProjectScan(params: {
     );
   }
 
-  const policy = sanitizeAttendlyPolicy(project.settings);
-
-  // Fetch last accepted scan for debounce + any existing daily record
+  // Last accepted *attendance* event of this card, used for the debounce
+  // window. Card-management rows share this table (so the Attendance Log can
+  // show them), but a card activation must never start, extend, or block the
+  // debounce window of an attendance tap: a badge deactivated and reactivated a
+  // second before a tap would otherwise be swallowed as a duplicate.
   const { data: recentAcceptedRows } = await db
     .from("project_attendance_events")
-    .select("server_received_at")
+    .select("server_received_at,client_recorded_at,event_type")
     .eq("project_id", project.id)
     .eq("card_uid", normalizedUid)
     .eq("accepted", true)
+    .in("event_type", ["check_in", "late_check_in", "check_out"])
     .order("server_received_at", { ascending: false })
     .limit(1);
 
+  const lastAcceptedRow =
+    ((recentAcceptedRows ?? []) as Array<{
+      server_received_at: string;
+      client_recorded_at: string | null;
+    }>)[0] ?? null;
   const lastCardEventAtIso =
-    ((recentAcceptedRows ?? []) as Array<{ server_received_at: string }>)[0]
-      ?.server_received_at ?? null;
+    offline && lastAcceptedRow?.client_recorded_at
+      ? lastAcceptedRow.client_recorded_at
+      : (lastAcceptedRow?.server_received_at ?? null);
 
-  // Determine local date key first via preliminary evaluation
+  // Local date of the decision instant (client time when replaying offline).
   const prelim = evaluateAttendanceScan({
-    serverNow,
-    timeZone: project.timezone || "UTC",
+    serverNow: evaluationInstant,
+    timeZone,
     policy,
     employeeName: employee.full_name,
     existingRecord: null,
@@ -769,9 +1331,9 @@ export async function processDeviceProjectScan(params: {
       })()
     : null;
 
-  const evalResult = evaluateAttendanceScan({
-    serverNow,
-    timeZone: project.timezone || "UTC",
+  const evalResult: AttendanceScanEvaluation = evaluateAttendanceScan({
+    serverNow: evaluationInstant,
+    timeZone,
     policy,
     employeeName: employee.full_name,
     existingRecord: existingDaily,
@@ -779,49 +1341,83 @@ export async function processDeviceProjectScan(params: {
   });
 
   let attendanceRecordId: string | null = existingDaily?.id ?? null;
+  const eventIso = evaluationInstant.toISOString();
 
   if (evalResult.accepted) {
-    if (
-      (evalResult.eventType === "check_in" || evalResult.eventType === "late_check_in") &&
-      !existingDaily
-    ) {
-      const { data: createdRec, error: createError } = await db
-        .from("project_attendance_records")
-        .insert({
-          account_id: accountId,
-          project_id: project.id,
-          employee_id: employee.id,
-          attendance_date: evalResult.attendanceDate,
-          status: evalResult.dailyStatus ?? "present",
-          first_check_in_at: nowIso,
-          check_in_card_uid: normalizedUid,
-          check_in_board_id: boardInstanceId,
-          late_minutes: evalResult.lateMinutes,
-          early_departure: false,
-          worked_minutes: 0,
-          scan_count: 1,
-        })
-        .select("id")
-        .single();
-      attendanceRecordId = (createdRec as { id?: string } | null)?.id ?? null;
-      if (createError || !attendanceRecordId) {
-        return { status: 503, body: { error: "Attendance could not be saved. Please try again." } };
+    const isCheckIn =
+      evalResult.eventType === "check_in" || evalResult.eventType === "late_check_in";
+
+    if (isCheckIn) {
+      if (!existingDaily || existingDaily.lastCheckOutAt) {
+        // A repeat check-in after checkout starts a fresh daily record; the
+        // unique (project, employee, date) row is reused, not duplicated.
+        if (existingDaily) {
+          const { error: updateError } = await db
+            .from("project_attendance_records")
+            .update({
+              status: evalResult.dailyStatus ?? "present",
+              first_check_in_at: eventIso,
+              last_check_out_at: null,
+              check_in_card_uid: normalizedUid,
+              check_in_board_id: boardInstanceId,
+              check_out_card_uid: null,
+              check_out_board_id: null,
+              late_minutes: evalResult.lateMinutes,
+              early_departure: false,
+              worked_minutes: 0,
+              scan_count: existingDaily.scanCount + 1,
+              policy_version: policyVersion,
+              first_check_in_offline: offline,
+              last_check_out_offline: false,
+            })
+            .eq("id", existingDaily.id);
+          if (updateError) {
+            return attendanceSaveFailure(db, project.id, input.eventId, normalizedUid);
+          }
+        } else {
+          const { data: createdRec, error: createError } = await db
+            .from("project_attendance_records")
+            .insert({
+              account_id: accountId,
+              project_id: project.id,
+              employee_id: employee.id,
+              attendance_date: evalResult.attendanceDate,
+              status: evalResult.dailyStatus ?? "present",
+              first_check_in_at: eventIso,
+              check_in_card_uid: normalizedUid,
+              check_in_board_id: boardInstanceId,
+              late_minutes: evalResult.lateMinutes,
+              early_departure: false,
+              worked_minutes: 0,
+              scan_count: 1,
+              policy_version: policyVersion,
+              first_check_in_offline: offline,
+            })
+            .select("id")
+            .single();
+          attendanceRecordId = (createdRec as { id?: string } | null)?.id ?? null;
+          if (createError || !attendanceRecordId) {
+            return attendanceSaveFailure(db, project.id, input.eventId, normalizedUid);
+          }
+        }
       }
     } else if (evalResult.eventType === "check_out" && existingDaily) {
       const { error: updateError } = await db
         .from("project_attendance_records")
         .update({
           status: "checked_out",
-          last_check_out_at: nowIso,
+          last_check_out_at: eventIso,
           check_out_card_uid: normalizedUid,
           check_out_board_id: boardInstanceId,
           early_departure: evalResult.earlyDeparture,
           worked_minutes: evalResult.workedMinutes,
           scan_count: existingDaily.scanCount + 1,
+          policy_version: policyVersion,
+          last_check_out_offline: offline,
         })
         .eq("id", existingDaily.id);
       if (updateError) {
-        return { status: 503, body: { error: "Attendance could not be saved. Please try again." } };
+        return attendanceSaveFailure(db, project.id, input.eventId, normalizedUid);
       }
     }
   }
@@ -839,14 +1435,20 @@ export async function processDeviceProjectScan(params: {
     employeeName: employee.full_name,
     cardId: activeCard.id,
     rejectionReason: evalResult.rejectionReason,
+    reasonCode: evalResult.reasonCode,
     buzzerTone: evalResult.buzzerTone,
     displayLine1: evalResult.displayLine1,
     displayLine2: evalResult.displayLine2,
-    serverTimestamp: nowIso,
+    serverTimestamp: serverNow.toISOString(),
+    offline,
+    clientRecordedAt,
+    policyVersion,
+    needsReview: offline && !clockTrusted,
   };
 
-  await Promise.all([
-    db.from("project_attendance_events").insert({
+  const { error: eventInsertError } = await db
+    .from("project_attendance_events")
+    .insert({
       account_id: accountId,
       project_id: project.id,
       board_instance_id: boardInstanceId,
@@ -860,15 +1462,34 @@ export async function processDeviceProjectScan(params: {
       accepted: evalResult.accepted,
       rejection_reason: evalResult.rejectionReason,
       response_payload: scanResp,
-      server_received_at: nowIso,
-    }),
+      server_received_at: receivedAt,
+      client_recorded_at: clientRecordedAt,
+      policy_version: policyVersion,
+      policy_fingerprint: policyFingerprint,
+      offline,
+      clock_trusted: clockTrusted,
+      device_sequence: input.deviceSequence ?? null,
+      needs_review: (offline && !clockTrusted) || evalResult.reasonCode !== "ok",
+      review_note: offline && !clockTrusted ? "Device clock was not trusted at capture." : null,
+    });
+
+  if (eventInsertError) {
+    // The decision was already applied to the daily record above, so this is the
+    // narrow case where the record moved but its audit row did not. Answering
+    // 200 would let the board delete a tap that has no event row; answering 503
+    // makes it retry, and the retry is recognised by the (project, event_id)
+    // lookup at the top of this function.
+    return attendanceSaveFailure(db, project.id, input.eventId, normalizedUid);
+  }
+
+  await Promise.all([
     db
       .from("project_rfid_cards")
-      .update({ last_scanned_at: nowIso })
+      .update({ last_scanned_at: serverNow.toISOString() })
       .eq("id", activeCard.id),
     db
       .from("projects")
-      .update({ last_activity_at: nowIso })
+      .update({ last_activity_at: serverNow.toISOString() })
       .eq("id", project.id),
   ]);
 
@@ -893,14 +1514,174 @@ export async function processDeviceProjectScan(params: {
         employeeId: employee.id,
         employeeName: employee.full_name,
         attendanceDate: evalResult.attendanceDate,
+        offline,
       },
       "confirmed",
-      nowIso
+      serverNow.toISOString()
     ),
   ]);
 
   return { status: 200, body: scanResp as unknown as Record<string, unknown> };
 }
+
+/** A failed save must never look like a success to the reader. */
+async function attendanceSaveFailure(
+  _db: DbClient,
+  _projectId: string,
+  _eventId: string,
+  _uid: string
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  return {
+    status: 503,
+    body: {
+      error: "Attendance could not be saved. The event was not recorded; retry it.",
+      retryable: true,
+    },
+  };
+}
+
+export function readPolicyVersionFromSettings(
+  settings: Record<string, unknown> | null | undefined
+): number {
+  const raw = settings?.policyVersion;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.round(n) : 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Offline queue batch upload                                               */
+/* ------------------------------------------------------------------------- */
+
+export interface OfflineBatchResultEntry {
+  eventId: string;
+  accepted: boolean;
+  eventType: AttendlyScanEventType;
+  idempotentReplay: boolean;
+  rejectionReason?: string | null;
+  /** Machine-readable reason, so the board can show the same wording as online. */
+  reasonCode?: string;
+  /** The accepted tap was captured with an untrusted clock and needs review. */
+  needsReview?: boolean;
+  serverTimestamp: string;
+}
+
+/**
+ * Processes a batch of queued offline events.
+ *
+ * Each event is handled by the same authoritative pipeline, so a batch that
+ * overlaps events already uploaded (partial retry) returns `idempotentReplay`
+ * for those and only stores the genuinely new ones. The board deletes an event
+ * from its queue only when its entry says `accepted` or `idempotentReplay`.
+ */
+export async function processDeviceOfflineBatch(params: {
+  db: DbClient;
+  env: WorkerBindings;
+  deps: { emqxFetch?: CustomFetch };
+  accountId: string;
+  boardInstanceId: string;
+  input: z.infer<typeof deviceOfflineBatchSchema>;
+}): Promise<{ status: number; body: Record<string, unknown> }> {
+  const { db, env, deps, accountId, boardInstanceId, input } = params;
+  const results: OfflineBatchResultEntry[] = [];
+  let stored = 0;
+  let rejected = 0;
+
+  for (const raw of input.events) {
+    const event = { ...raw, offline: raw.offline ?? true };
+    const result = await processDeviceProjectScan({
+      db,
+      env,
+      deps,
+      accountId,
+      boardInstanceId,
+      input: event,
+    });
+
+    const body = result.body as Partial<ProjectScanResponsePayload> & {
+      error?: string;
+      retryable?: boolean;
+    };
+
+    if (result.status >= 500) {
+      // Abort the batch: the caller must keep the remaining events queued.
+      return {
+        status: result.status,
+        body: {
+          ...body,
+          batchId: input.batchId,
+          results,
+          stored,
+          rejected,
+          batchAborted: true,
+        },
+      };
+    }
+
+    if (typeof body.accepted === "boolean") {
+      if (body.accepted) stored++;
+      else rejected++;
+      results.push({
+        eventId: event.eventId,
+        accepted: body.accepted,
+        eventType: (body.eventType ?? "rejected_policy") as AttendlyScanEventType,
+        idempotentReplay: body.idempotentReplay === true,
+        rejectionReason: body.rejectionReason ?? null,
+        reasonCode: body.reasonCode,
+        needsReview: body.needsReview === true,
+        serverTimestamp: body.serverTimestamp ?? new Date().toISOString(),
+      });
+    } else {
+      rejected++;
+      results.push({
+        eventId: event.eventId,
+        accepted: false,
+        eventType: "rejected_policy",
+        idempotentReplay: false,
+        rejectionReason: body.error ?? "Event was not accepted.",
+        serverTimestamp: new Date().toISOString(),
+      });
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  await Promise.all([
+    db
+      .from("project_attendance_events")
+      .update({ sync_batch_id: input.batchId })
+      .eq("account_id", accountId)
+      .eq("board_instance_id", boardInstanceId)
+      .in(
+        "event_id",
+        input.events.map((e) => e.eventId)
+      )
+      .is("sync_batch_id", null),
+    db
+      .from("board_instances")
+      .update({
+        status: "online",
+        last_communication_at: nowIso,
+        ...(input.firmwareVersion ? { firmware_version: input.firmwareVersion } : {}),
+      })
+      .eq("id", boardInstanceId)
+      .eq("account_id", accountId),
+  ]);
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      batchId: input.batchId,
+      serverTimestamp: nowIso,
+      stored,
+      rejected,
+      results,
+    },
+  };
+}
+
+/* ------------------------------------------------------------------------- */
+/* Hardware self-test ack                                                   */
+/* ------------------------------------------------------------------------- */
 
 export async function processDeviceHardwareTestAck(params: {
   db: DbClient;
@@ -982,3 +1763,5 @@ export async function processDeviceHardwareTestAck(params: {
     },
   };
 }
+
+export type { AttendlyPolicySettings };

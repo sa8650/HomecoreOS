@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import os
+import importlib
 import pathlib
 import re
 import sys
@@ -154,6 +155,14 @@ def resolve_compatible_access_boards() -> list[dict]:
 
 def verify_access_tree() -> list[str]:
     errors: list[str] = []
+
+    # Lock discipline is checked here, not in CI only, so `verify_access_firmware`
+    # remains the single command that certifies the Access firmware. A
+    # self-deadlock freezes a reader silently, so it must never depend on a
+    # separate job someone has to remember to add.
+    locking = importlib.import_module("verify_access_locking")
+    for finding in locking.collect_findings():
+        errors.append(f"access lock discipline: {finding.render()}")
 
     cmake_file = ACCESS_DIR / "CMakeLists.txt"
     if not cmake_file.exists():

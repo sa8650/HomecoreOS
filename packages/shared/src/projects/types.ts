@@ -209,16 +209,88 @@ export interface ProjectBoardWiringPlan {
 
 export type AttendlyAttendanceMode = "check_in_out" | "check_in_only";
 
+/**
+ * Behaviour when a card is tapped outside the configured check-in window,
+ * or on a day the workspace does not work.
+ */
+export type AttendlyRejectedScanBehavior = "reject" | "record_and_flag";
+
+/**
+ * Workspace attendance policy.
+ *
+ * This is the single source of truth for every attendance decision. The Worker
+ * evaluates it online; the board caches the *same* object (with `policyVersion`)
+ * and re-evaluates it with a byte-compatible C implementation
+ * (`firmware/access/main/attendance_policy.c`) while offline. Any change here
+ * must be mirrored there and in the shared/desk test vectors
+ * (`packages/shared/test/attendance-policy-vectors.json`).
+ */
 export interface AttendlyPolicySettings {
   attendanceMode: AttendlyAttendanceMode;
+
+  /** Check-in window opening (the "opening time"). */
+  checkInOpenTime: string; // "HH:MM" 24h
+  /** Check-in window closing; scans after this are "after hours". */
+  checkInCloseTime: string; // "HH:MM" 24h
+  /** Scheduled shift start; a check-in after start + grace is late. */
   workStartTime: string; // "HH:MM" 24h
+  /** Scheduled shift end; used for early-departure detection. */
   workEndTime: string; // "HH:MM" 24h
+  /** Grace period after `workStartTime` before a check-in counts as late. */
   lateGraceMinutes: number; // 0..240
+  /** Allow a late check-in (inside the window) to be recorded as `late`. */
+  allowLateCheckIn: boolean;
+  /** Allow a check-in after `checkInCloseTime` (recorded and flagged). */
+  allowAfterHoursCheckIn: boolean;
+
+  /** Check-out window opening. */
+  checkOutOpenTime: string; // "HH:MM" 24h
+  /** Check-out window closing; scans after this are "after hours". */
+  checkOutCloseTime: string; // "HH:MM" 24h
+  /** Grace before `workEndTime` in which a check-out is still on time. */
   earlyDepartureGraceMinutes: number; // 0..240
+  /** Allow a check-out earlier than `workEndTime` - grace. */
+  allowEarlyCheckout: boolean;
+  /** Allow a check-out after `checkOutCloseTime`. */
+  allowLateCheckout: boolean;
+  /** Minimum minutes between check-in and check-out. */
   minCheckoutIntervalMinutes: number; // 0..480
+
+  /** Ignore repeated scans of the same card inside this window. */
   scanDebounceSeconds: number; // 2..300
+  /** Behaviour for an already-checked-in employee scanning again. */
+  repeatCheckInPolicy: AttendlyRepeatCheckInPolicy;
+  /** Allow a fresh check-in after the employee already checked out. */
   allowRepeatCheckInAfterCheckout: boolean;
+
+  /** ISO weekday numbers (0 = Sunday … 6 = Saturday). */
+  workingDays: number[]; // 1..7 entries, unique, 0..6
+  /** A scan on a non-working day is rejected (or flagged, see below). */
+  enforceWorkingDays: boolean;
+
+  /** What happens to a scan the policy rejects. */
+  rejectedScanBehavior: AttendlyRejectedScanBehavior;
+
+  /** Workspace IANA timezone used to resolve the local date/time of a scan. */
+  timezone: string;
 }
+
+export type AttendlyRepeatCheckInPolicy = "ignore" | "flag_duplicate" | "reject";
+
+/** Reason codes returned by the shared policy evaluator (and the C mirror). */
+export type AttendlyPolicyReasonCode =
+  | "ok"
+  | "duplicate_debounced"
+  | "already_checked_in"
+  | "shift_already_completed"
+  | "check_in_not_open_yet"
+  | "check_in_window_closed"
+  | "checkout_too_soon"
+  | "checkout_not_yet_open"
+  | "checkout_window_closed"
+  | "early_checkout_not_allowed"
+  | "not_checked_in"
+  | "non_working_day";
 
 export type AttendlyEmployeeStatus = "active" | "inactive";
 
@@ -232,13 +304,30 @@ export type AttendlyCardTech =
 
 export type AttendlyDailyStatus = "present" | "late" | "checked_out" | "absent";
 
+/**
+ * Every row the Attendance Log can contain.
+ *
+ * Card-management events (`enrolled`, `card_replaced`, `card_activated`,
+ * `card_deactivated`) are audit entries only: they are never produced by an
+ * attendance decision and never mutate an attendance record.
+ */
 export type AttendlyScanEventType =
   | "check_in"
   | "late_check_in"
   | "check_out"
   | "enrolled"
+  | "card_replaced"
+  | "card_activated"
+  | "card_deactivated"
   | "duplicate_debounced"
   | "rejected_unregistered"
   | "rejected_inactive_card"
   | "rejected_inactive_employee"
-  | "rejected_policy";
+  | "rejected_conflict"
+  | "rejected_policy"
+  | "rejected_non_working_day"
+  | "rejected_after_hours"
+  | "rejected_stale_offline_cache";
+
+/** How a pending offline event was reported by the device. */
+export type AttendlyEventSource = "online" | "offline_queue";

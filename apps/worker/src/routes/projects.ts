@@ -5,6 +5,7 @@ import {
   evaluateBoardForProjectTemplate,
   getProjectTemplateBySlug,
   normalizeProjectPinConfig,
+  computeAttendancePolicyFingerprint,
   normalizeRfidUid,
   resolveDefaultProjectPinMap,
   resolveLocalWallTime,
@@ -152,6 +153,15 @@ function extractHolidays(
   return [];
 }
 
+/**
+ * Merges a settings patch into the stored settings and re-sanitises the policy.
+ *
+ * `policyVersion` is bumped by exactly one whenever the *behavioural* policy
+ * changes, so every attendance decision can be stamped with the rules that
+ * produced it, and so a board that has been offline knows whether the policy it
+ * cached is still current. A patch that only touches e.g. a description does
+ * not bump the version — the fingerprint comparison handles that.
+ */
 function mergeProjectSettings(
   prev: Record<string, unknown> | null,
   patch?: Record<string, unknown>
@@ -161,13 +171,69 @@ function mergeProjectSettings(
     ...(patch ?? {}),
   };
   const policy = sanitizeAttendlyPolicy(mergedRaw);
+  const nextFingerprint = computeAttendancePolicyFingerprint(policy);
+  const prevFingerprint = computeAttendancePolicyFingerprint(
+    sanitizeAttendlyPolicy(prev ?? {})
+  );
+  const prevVersion =
+    typeof (prev ?? {}).policyVersion === "number" ? Number((prev ?? {}).policyVersion) : 0;
+  const policyVersion =
+    prevVersion === 0
+      ? 1
+      : nextFingerprint === prevFingerprint
+        ? prevVersion
+        : prevVersion + 1;
+
   return {
     ...mergedRaw,
     ...policy,
+    policyVersion,
+    policyFingerprint: nextFingerprint,
     workingDays: extractWorkingDays(mergedRaw),
     shifts: extractShifts(mergedRaw),
     holidays: extractHolidays(mergedRaw),
   };
+}
+
+/** The workspace's current policy version (defaults to 1 for legacy rows). */
+function currentPolicyVersion(settings: Record<string, unknown> | null | undefined): number {
+  const raw = settings?.policyVersion;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.round(n) : 1;
+}
+
+/**
+ * Records the policy a project is now governed by.
+ *
+ * Called on every settings merge. A no-op when the version did not move, so the
+ * history table only ever contains real policy changes. This is what makes a
+ * historical attendance row auditable after the workspace changes its rules.
+ */
+async function recordPolicyVersion(
+  db: DbClient,
+  params: {
+    accountId: string;
+    projectId: string;
+    settings: Record<string, unknown>;
+    changedBy: string | null;
+  }
+): Promise<void> {
+  const version = currentPolicyVersion(params.settings);
+  const policy = sanitizeAttendlyPolicy(params.settings);
+  const fingerprint = computeAttendancePolicyFingerprint(policy);
+  await db
+    .from("project_attendance_policy_versions")
+    .upsert(
+      {
+        account_id: params.accountId,
+        project_id: params.projectId,
+        version,
+        fingerprint,
+        policy,
+        changed_by: params.changedBy,
+      },
+      { onConflict: "project_id,version", ignoreDuplicates: true }
+    );
 }
 
 function hydrateBoardSpec(
@@ -385,11 +451,61 @@ const manualCardSchema = z.object({
   replaceCardId: z.string().uuid().optional(),
 });
 
-const cardPatchSchema = z.object({
-  employeeId: z.string().uuid().nullable().optional(),
-  cardLabel: z.string().trim().max(80).optional(),
-  status: z.enum(["active", "deactivated", "lost"]).optional(),
-});
+const cardPatchSchema = z
+  .object({
+    employeeId: z.string().uuid().nullable().optional(),
+    cardLabel: z.string().trim().max(80).optional(),
+    /**
+     * `inactive` is the dashboard's word for `deactivated` and is accepted as
+     * an alias. Every other value is rejected, exactly as before.
+     */
+    status: z.enum(["active", "deactivated", "inactive", "lost"]).optional(),
+    /**
+     * The card's stable database id. Optional because the id is also the path
+     * parameter; when both are present they must agree, which catches a client
+     * that mixed up `card.id` and `card.card_uid`.
+     */
+    cardId: z.string().uuid().optional(),
+    action: z.enum(["activate", "deactivate"]).optional(),
+  })
+  .transform((value) => {
+    const status =
+      value.action === "deactivate"
+        ? ("deactivated" as const)
+        : value.action === "activate"
+          ? ("active" as const)
+          : value.status === "inactive"
+            ? ("deactivated" as const)
+            : value.status;
+    return { ...value, status };
+  });
+
+/** Fields a workspace owner may set on the attendance policy. */
+const attendlyPolicyPatchSchema = z
+  .object({
+    attendanceMode: z.enum(["check_in_out", "check_in_only"]).optional(),
+    checkInOpenTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    checkInCloseTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    workStartTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    workEndTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    lateGraceMinutes: z.number().int().min(0).max(240).optional(),
+    allowLateCheckIn: z.boolean().optional(),
+    allowAfterHoursCheckIn: z.boolean().optional(),
+    checkOutOpenTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    checkOutCloseTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+    earlyDepartureGraceMinutes: z.number().int().min(0).max(240).optional(),
+    allowEarlyCheckout: z.boolean().optional(),
+    allowLateCheckout: z.boolean().optional(),
+    minCheckoutIntervalMinutes: z.number().int().min(0).max(480).optional(),
+    scanDebounceSeconds: z.number().int().min(2).max(300).optional(),
+    repeatCheckInPolicy: z.enum(["ignore", "flag_duplicate", "reject"]).optional(),
+    allowRepeatCheckInAfterCheckout: z.boolean().optional(),
+    workingDays: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
+    enforceWorkingDays: z.boolean().optional(),
+    rejectedScanBehavior: z.enum(["reject", "record_and_flag"]).optional(),
+    timezone: z.string().trim().min(1).max(80).optional(),
+  })
+  .strict();
 
 const manualAdjustSchema = z.object({
   employeeId: z.string().uuid(),
@@ -1934,6 +2050,15 @@ export function createProjectRoutes(): Hono<AppEnv> {
         );
       }
 
+      if (updates.settings) {
+        await recordPolicyVersion(db, {
+          accountId: auth.accountId,
+          projectId,
+          settings: updates.settings as Record<string, unknown>,
+          changedBy: auth.userId,
+        });
+      }
+
       if (needsDeviceConfigSync && existing.board_instance_id) {
         await syncControllerConfigSnapshot(db, c.env ?? {}, deps, {
           accountId: auth.accountId,
@@ -2822,12 +2947,22 @@ export function createProjectRoutes(): Hono<AppEnv> {
 
     const employees = ((empsRes.data ?? []) as Array<Record<string, unknown>>).map((e) => {
       const empId = String(e.id);
-      const activeCard =
-        cards.find((card) => card.employee_id === empId && card.status === "active") ?? null;
+      const employeeCards = cards.filter((card) => card.employee_id === empId);
+      const activeCard = employeeCards.find((card) => card.status === "active") ?? null;
+      /* The most recent card of any status, so the dashboard can offer
+       * "Reactivate" after a mistaken deactivation without needing a second
+       * request. `activeCard` keeps its existing meaning. */
+      const latestCard =
+        employeeCards.slice().sort((a, b) => {
+          const aTime = Date.parse(String(a.last_scanned_at ?? "")) || 0;
+          const bTime = Date.parse(String(b.last_scanned_at ?? "")) || 0;
+          return bTime - aTime;
+        })[0] ?? null;
       return {
         ...e,
         role_title: e.designation ?? "",
         activeCard,
+        card: activeCard ?? latestCard,
       };
     });
 
@@ -3212,15 +3347,50 @@ export function createProjectRoutes(): Hono<AppEnv> {
       if (!empRow) return c.json({ error: "Employee not found." }, 404);
       const emp = empRow as { id: string; full_name: string; employee_code: string };
 
+      // A replacement must name a card that really is this employee's current
+      // active card. Anything else would silently deactivate a different badge.
+      if (input.replaceCardId) {
+        const { data: replaceRow } = await db
+          .from("project_rfid_cards")
+          .select("id,employee_id,status,card_uid")
+          .eq("id", input.replaceCardId)
+          .eq("project_id", projectId)
+          .eq("account_id", auth.accountId)
+          .is("deleted_at", null)
+          .maybeSingle();
+        const replaceCard = replaceRow as {
+          id: string;
+          employee_id: string | null;
+          status: string;
+          card_uid: string;
+        } | null;
+        if (!replaceCard) return c.json({ error: "Card to replace not found." }, 404);
+        if (replaceCard.employee_id !== emp.id) {
+          return c.json(
+            { error: "The card being replaced does not belong to this user." },
+            409
+          );
+        }
+        if (replaceCard.status !== "active") {
+          return c.json(
+            { error: `The card being replaced is ${replaceCard.status}, not active.` },
+            409
+          );
+        }
+      }
+
       const now = Date.now();
       const nowIso = new Date(now).toISOString();
       const expiresAt = new Date(now + 90 * 1000).toISOString();
 
+      // Supersede any earlier live session for this project. The partial unique
+      // index allows only one live session per board, so this also keeps two
+      // dashboards from consuming the same physical tap.
       await db
         .from("project_rfid_enrollments")
         .update({ status: "cancelled", completed_at: nowIso })
         .eq("project_id", projectId)
-        .eq("status", "awaiting_scan");
+        .in("status", ["awaiting_scan", "detected"]);
 
       const { data: session, error } = await db
         .from("project_rfid_enrollments")
@@ -3258,12 +3428,17 @@ export function createProjectRoutes(): Hono<AppEnv> {
           await emqx
             .publish({
               topic: `${prefix}/cmd/project`,
+              // The firmware handler is `handle_project_command()`; the
+              // actions it understands are enroll_card / cancel_enroll /
+              // scan_result / hardware_test. Sending "enroll_start" here (as
+              // this endpoint used to) meant the board never opened its
+              // enrollment window at all.
               payload: {
-                action: "enroll_start",
+                action: "enroll_card",
                 sessionId,
-                employeeId: emp.id,
                 employeeName: emp.full_name,
-                expiresInSec: 90,
+                employeeLabel: emp.full_name.slice(0, 16),
+                ttlMs: 90_000,
               },
               qos: 1,
               retain: false,
@@ -3292,6 +3467,33 @@ export function createProjectRoutes(): Hono<AppEnv> {
   );
 
   /**
+   * GET /api/projects/:projectId/attendly/enrollments/active
+   *
+   * Registered *before* `/:sessionId` on purpose: Hono matches in registration
+   * order, so otherwise "active" is captured as a session id and the workspace's
+   * resume-on-load lookup 404s. Kept first among the enrollment GETs.
+   */
+  app.get("/:projectId/attendly/enrollments/active", async (c) => {
+    const auth = c.get("userAuth")!;
+    const db = c.get("db");
+    const projectId = c.req.param("projectId");
+    const nowIso = new Date().toISOString();
+
+    const { data: rows } = await db
+      .from("project_rfid_enrollments")
+      .select("*")
+      .eq("account_id", auth.accountId)
+      .eq("project_id", projectId)
+      .in("status", ["awaiting_scan", "detected"])
+      .gt("expires_at", nowIso)
+      .order("created_at", { ascending: false })
+      .limit(1);
+
+    const session = ((rows ?? []) as Array<Record<string, unknown>>)[0] ?? null;
+    return c.json({ enrollment: session });
+  });
+
+  /**
    * GET /api/projects/:projectId/attendly/enrollments/:sessionId
    */
   app.get("/:projectId/attendly/enrollments/:sessionId", async (c) => {
@@ -3312,15 +3514,59 @@ export function createProjectRoutes(): Hono<AppEnv> {
     const s = row as Record<string, unknown>;
     const nowIso = new Date().toISOString();
 
-    if (s.status === "awaiting_scan" && String(s.expires_at ?? "") <= nowIso) {
+    // Expiry is evaluated for both live states: a card that was *detected* but
+    // whose save never completed must not stay "live" forever.
+    if (
+      (s.status === "awaiting_scan" || s.status === "detected") &&
+      String(s.expires_at ?? "") <= nowIso
+    ) {
+      const detectedOnly = s.status === "detected";
       await db
         .from("project_rfid_enrollments")
-        .update({ status: "expired", completed_at: nowIso })
-        .eq("id", sessionId);
-      s.status = "expired";
+        .update({
+          status: detectedOnly ? "failed" : "expired",
+          completed_at: nowIso,
+          ...(detectedOnly
+            ? {
+                failure_reason:
+                  "The card was detected but the assignment was not saved before the session expired.",
+              }
+            : {}),
+        })
+        .eq("id", sessionId)
+        .in("status", ["awaiting_scan", "detected"]);
+      s.status = detectedOnly ? "failed" : "expired";
+      if (detectedOnly && !s.error_message) {
+        s.error_message =
+          "The card was detected but the assignment was not saved before the session expired.";
+      }
     }
 
-    return c.json({ enrollment: s });
+    // The modal needs the *actual* saved card, not just the id.
+    let card: Record<string, unknown> | null = null;
+    if (s.registered_card_id) {
+      const { data: cardRow } = await db
+        .from("project_rfid_cards")
+        .select("id,card_uid,card_label,status,employee_id,last_scanned_at,deactivated_at")
+        .eq("id", String(s.registered_card_id))
+        .maybeSingle();
+      card = (cardRow as Record<string, unknown> | null) ?? null;
+    }
+
+    const nowMs = Date.parse(nowIso);
+    const expiresMs = Date.parse(String(s.expires_at ?? ""));
+    const remainingSeconds = Number.isFinite(expiresMs)
+      ? Math.max(0, Math.round((expiresMs - nowMs) / 1000))
+      : 0;
+
+    return c.json({
+      enrollment: s,
+      card,
+      remainingSeconds,
+      terminal: ["completed", "conflict", "rejected", "failed", "cancelled", "expired"].includes(
+        String(s.status)
+      ),
+    });
   });
 
   /**
@@ -3355,7 +3601,7 @@ export function createProjectRoutes(): Hono<AppEnv> {
         await emqx
           .publish({
             topic: `${prefix}/cmd/project`,
-            payload: { action: "enroll_cancel", sessionId },
+            payload: { action: "cancel_enroll", sessionId },
             qos: 1,
             retain: false,
           })
@@ -3522,6 +3768,13 @@ export function createProjectRoutes(): Hono<AppEnv> {
   /**
    * PATCH /api/projects/:projectId/attendly/cards/:cardId
    * Reassigns, renames, reactivates, deactivates, or marks a card lost.
+   *
+   * Root cause of "Invalid RFID card update.": the dashboard sent
+   * `{ status: "inactive" }` while this schema only accepted
+   * `active | deactivated | lost`, so every deactivation was rejected at the
+   * validation step and never reached the database. The schema now accepts the
+   * dashboard's `inactive` token as an alias for `deactivated`, and the handler
+   * reports the *saved* row back so the UI can update only after confirmation.
    */
   app.patch(
     "/:projectId/attendly/cards/:cardId",
@@ -3531,7 +3784,11 @@ export function createProjectRoutes(): Hono<AppEnv> {
       const parsed = cardPatchSchema.safeParse(body);
       if (!parsed.success) {
         return c.json(
-          { error: "Invalid RFID card update.", details: parsed.error.flatten() },
+          {
+            error: "Invalid RFID card update.",
+            details: parsed.error.flatten(),
+            allowedStatuses: ["active", "deactivated", "inactive", "lost"],
+          },
           400
         );
       }
@@ -3543,6 +3800,28 @@ export function createProjectRoutes(): Hono<AppEnv> {
       const cardId = c.req.param("cardId");
       const input = parsed.data;
 
+      if (input.cardId && input.cardId !== cardId) {
+        return c.json(
+          {
+            error:
+              "The cardId in the request body does not match the card in the URL. Deactivate by database record id, not by RFID UID.",
+          },
+          400
+        );
+      }
+
+      const { data: projectRow } = await db
+        .from("projects")
+        .select("id,board_instance_id")
+        .eq("id", projectId)
+        .eq("account_id", auth.accountId)
+        .is("deleted_at", null)
+        .maybeSingle();
+      if (!projectRow) return c.json({ error: "Project not found." }, 404);
+      const projectBoardId = (projectRow as { board_instance_id: string | null })
+        .board_instance_id;
+
+      // Ownership: the card must belong to this account AND this project.
       const { data: existingCard } = await db
         .from("project_rfid_cards")
         .select("*")
@@ -3561,9 +3840,21 @@ export function createProjectRoutes(): Hono<AppEnv> {
       };
 
       const nowIso = new Date().toISOString();
-      const targetStatus = input.status ?? card.status;
+      const targetStatus: AttendlyCardStatus = input.status ?? card.status;
       const targetEmployeeId =
         input.employeeId !== undefined ? input.employeeId : card.employee_id;
+
+      if (targetEmployeeId) {
+        const { data: empRow } = await db
+          .from("project_employees")
+          .select("id")
+          .eq("id", targetEmployeeId)
+          .eq("project_id", projectId)
+          .eq("account_id", auth.accountId)
+          .is("deleted_at", null)
+          .maybeSingle();
+        if (!empRow) return c.json({ error: "Employee not found." }, 404);
+      }
 
       if (targetStatus === "active") {
         const { data: dupUid } = await db
@@ -3585,6 +3876,7 @@ export function createProjectRoutes(): Hono<AppEnv> {
           );
         }
 
+        // Reactivation keeps the 1-active-card-per-employee invariant.
         if (targetEmployeeId) {
           await db
             .from("project_rfid_cards")
@@ -3601,42 +3893,104 @@ export function createProjectRoutes(): Hono<AppEnv> {
       if (input.employeeId !== undefined) updates.employee_id = input.employeeId;
       if (input.cardLabel !== undefined) updates.card_label = input.cardLabel;
       if (input.status !== undefined) {
-        updates.status = input.status;
-        updates.deactivated_at = input.status === "active" ? null : nowIso;
+        updates.status = targetStatus;
+        updates.deactivated_at = targetStatus === "active" ? null : nowIso;
       }
 
-      const { data: updated } = await db
+      const { data: updated, error: updateError } = await db
         .from("project_rfid_cards")
         .update(updates)
         .eq("id", cardId)
+        .eq("project_id", projectId)
+        .eq("account_id", auth.accountId)
         .select("*")
-        .single();
+        .maybeSingle();
+
+      if (updateError || !updated) {
+        return c.json(
+          { error: updateError?.message ?? "RFID card could not be updated." },
+          500
+        );
+      }
+
+      const statusChanged = card.status !== targetStatus;
+      const managementEventType =
+        statusChanged && targetStatus === "active"
+          ? ("card_activated" as const)
+          : statusChanged && targetStatus !== "active"
+            ? ("card_deactivated" as const)
+            : null;
 
       await Promise.all([
         db.from("projects").update({ last_activity_at: nowIso }).eq("id", projectId),
         db.from("project_events").insert({
           account_id: auth.accountId,
           project_id: projectId,
+          board_instance_id: projectBoardId,
           actor_user_id: auth.userId,
           category: "rfid",
-          action: "rfid.card_updated",
-          severity: input.status === "lost" ? "warn" : "info",
-          summary: `Updated RFID card ${card.card_uid} (status: ${targetStatus}).`,
+          action:
+            managementEventType === "card_activated"
+              ? "rfid.card_activated"
+              : managementEventType === "card_deactivated"
+                ? "rfid.card_deactivated"
+                : "rfid.card_updated",
+          severity: targetStatus === "lost" ? "warn" : "info",
+          summary:
+            managementEventType === "card_activated"
+              ? `Reactivated RFID card ${card.card_uid}.`
+              : managementEventType === "card_deactivated"
+                ? `Deactivated RFID card ${card.card_uid} (${targetStatus}).`
+                : `Updated RFID card ${card.card_uid} (status: ${targetStatus}).`,
           metadata: { cardId, status: targetStatus, employeeId: targetEmployeeId },
         }),
+        // Activation / deactivation is card management, not attendance: it is
+        // logged with a management event type so the Attendance Log can show it
+        // without ever implying a check-in or check-out happened.
+        managementEventType
+          ? db.from("project_attendance_events").insert({
+              account_id: auth.accountId,
+              project_id: projectId,
+              board_instance_id: projectBoardId,
+              employee_id: targetEmployeeId,
+              card_id: cardId,
+              event_id: `mgmt:${managementEventType}:${cardId}:${nowIso}`,
+              card_uid: card.card_uid,
+              card_tech: "iso14443a_uid",
+              event_type: managementEventType,
+              accepted: true,
+              rejection_reason: null,
+              response_payload: {
+                source: "dashboard",
+                cardId,
+                status: targetStatus,
+                actorUserId: auth.userId,
+              },
+              server_received_at: nowIso,
+            })
+          : Promise.resolve({ data: null, error: null }),
         publishRealtimeEvents(c.env ?? {}, deps, auth.accountId, [
           makeRealtimeEvent(
             "project",
             "updated",
             projectId,
-            { cardUpdatedId: cardId },
+            { cardUpdatedId: cardId, cardStatus: targetStatus },
             "confirmed",
             nowIso
           ),
         ]),
       ]);
 
-      return c.json({ card: updated });
+      return c.json({
+        ok: true,
+        card: updated,
+        message:
+          managementEventType === "card_activated"
+            ? "RFID card reactivated."
+            : managementEventType === "card_deactivated"
+              ? "RFID card deactivated."
+              : "RFID card updated.",
+      });
     }
   );
 
@@ -4281,6 +4635,187 @@ export function createProjectRoutes(): Hono<AppEnv> {
   // =========================================================================
   // SHIFTS, DEPARTMENTS & HOLIDAYS (Stored cleanly in project settings JSONB)
   // =========================================================================
+
+  /**
+   * GET /api/projects/:projectId/attendly/policy
+   * The workspace attendance policy as the board caches it, with its version and
+   * a fingerprint. Admin-only view includes the version history.
+   */
+  app.get("/:projectId/attendly/policy", async (c) => {
+    const auth = c.get("userAuth")!;
+    const db = c.get("db");
+    const projectId = c.req.param("projectId");
+
+    const { data: projRow } = await db
+      .from("projects")
+      .select("id,timezone,settings,updated_at")
+      .eq("id", projectId)
+      .eq("account_id", auth.accountId)
+      .is("deleted_at", null)
+      .maybeSingle();
+    if (!projRow) return c.json({ error: "Project not found." }, 404);
+
+    const row = projRow as {
+      id: string;
+      timezone: string;
+      settings: Record<string, unknown> | null;
+    };
+    const policy = sanitizeAttendlyPolicy(row.settings);
+    const version = currentPolicyVersion(row.settings);
+    const fingerprint = computeAttendancePolicyFingerprint(policy);
+
+    const { data: history } = await db
+      .from("project_attendance_policy_versions")
+      .select("version,fingerprint,policy,created_at,changed_by")
+      .eq("project_id", projectId)
+      .order("version", { ascending: false })
+      .limit(25);
+
+    return c.json({
+      policy,
+      version,
+      fingerprint,
+      timezone: row.timezone,
+      workingDays: extractWorkingDays(row.settings),
+      history: history ?? [],
+    });
+  });
+
+  /**
+   * PUT /api/projects/:projectId/attendly/policy
+   * Saves the attendance policy the workspace owner configured.
+   *
+   * Only the policy fields are accepted: an unknown key is a 400 rather than a
+   * silent no-op, because a typo in a settings key would otherwise look like a
+   * saved setting that does nothing.
+   */
+  app.put(
+    "/:projectId/attendly/policy",
+    requireStaffRole("owner", "administrator"),
+    async (c) => {
+      const body = await c.req.json().catch(() => null);
+      const parsed = attendlyPolicyPatchSchema.safeParse(body);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "Invalid attendance policy.",
+            details: parsed.error.flatten(),
+          },
+          400
+        );
+      }
+
+      const auth = c.get("userAuth")!;
+      const db = c.get("db");
+      const deps = c.get("deps") ?? {};
+      const projectId = c.req.param("projectId");
+
+      const { data: projRow } = await db
+        .from("projects")
+        .select("id,settings,timezone,board_instance_id")
+        .eq("id", projectId)
+        .eq("account_id", auth.accountId)
+        .is("deleted_at", null)
+        .maybeSingle();
+      if (!projRow) return c.json({ error: "Project not found." }, 404);
+
+      const existing = projRow as {
+        id: string;
+        settings: Record<string, unknown> | null;
+        timezone: string;
+        board_instance_id: string | null;
+      };
+
+      const patch: Record<string, unknown> = { ...parsed.data };
+      // The workspace timezone lives on the project row *and* inside the policy
+      // (the board only caches settings). Keep both in step.
+      if (parsed.data.timezone !== undefined) patch.timezone = parsed.data.timezone;
+
+      const mergedSettings = mergeProjectSettings(existing.settings, patch);
+      const previousVersion = currentPolicyVersion(existing.settings);
+      const nextVersion = currentPolicyVersion(mergedSettings);
+      const changed = previousVersion !== nextVersion;
+
+      const nowIso = new Date().toISOString();
+      const { data: updated, error: updateErr } = await db
+        .from("projects")
+        .update({
+          settings: mergedSettings,
+          ...(parsed.data.timezone !== undefined ? { timezone: parsed.data.timezone } : {}),
+          last_activity_at: nowIso,
+        })
+        .eq("id", projectId)
+        .eq("account_id", auth.accountId)
+        .select("id,settings,timezone")
+        .single();
+
+      if (updateErr || !updated) {
+        return c.json(
+          { error: updateErr?.message ?? "Failed to save the attendance policy." },
+          500
+        );
+      }
+
+      await recordPolicyVersion(db, {
+        accountId: auth.accountId,
+        projectId,
+        settings: mergedSettings,
+        changedBy: auth.userId,
+      });
+
+      if (changed && existing.board_instance_id) {
+        // Push the new policy + card cache to the board right away when it is
+        // connected; a board that is offline picks it up on reconnect.
+        await syncControllerConfigSnapshot(db, c.env ?? {}, deps, {
+          accountId: auth.accountId,
+          boardInstanceId: existing.board_instance_id,
+          reason: "explicit_sync",
+        });
+      }
+
+      await Promise.all([
+        db.from("project_events").insert({
+          account_id: auth.accountId,
+          project_id: projectId,
+          board_instance_id: existing.board_instance_id,
+          actor_user_id: auth.userId,
+          category: "settings",
+          action: changed ? "attendance.policy_updated" : "attendance.policy_saved",
+          severity: "info",
+          summary: changed
+            ? `Attendance policy updated to version ${nextVersion}.`
+            : "Attendance policy saved (no behavioural change).",
+          metadata: {
+            version: nextVersion,
+            previousVersion,
+            fingerprint: computeAttendancePolicyFingerprint(
+              sanitizeAttendlyPolicy(mergedSettings)
+            ),
+          },
+        }),
+        publishRealtimeEvents(c.env ?? {}, deps, auth.accountId, [
+          makeRealtimeEvent(
+            "project",
+            "updated",
+            projectId,
+            { attendancePolicyVersion: nextVersion },
+            "confirmed",
+            nowIso
+          ),
+        ]),
+      ]);
+
+      const policy = sanitizeAttendlyPolicy(mergedSettings);
+      return c.json({
+        ok: true,
+        policy,
+        version: nextVersion,
+        fingerprint: computeAttendancePolicyFingerprint(policy),
+        changed,
+        timezone: (updated as { timezone: string }).timezone,
+      });
+    }
+  );
 
   app.get("/:projectId/attendly/schedules", async (c) => {
     const auth = c.get("userAuth")!;

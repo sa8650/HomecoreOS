@@ -139,6 +139,49 @@ Added an **Attendly Reader Setup** profile rendered by the existing shared porta
 
 ---
 
+## 9. Offline-first attendance (added on `arena/c08e8b0d-homecoreos`)
+
+The reader now decides and stores taps with no uplink, and the dashboard is a
+faithful view of what the reader actually recorded. This section supersedes the
+"online-only" implication of §1: online remains the normal path, and offline is a
+first-class, tested path rather than an error state.
+
+### 9.1 Firmware
+
+| Area | Implementation |
+| --- | --- |
+| Authorisation cache | Bootstrap (`GET /api/device/project/bootstrap`) stores policy + up to 128 `cardUid`/`displayName` pairs as an NVS **blob**. Strings were rejected by NVS above 4000 B, which silently lost the roster at ~57+ cards. |
+| Offline decision | The shared policy engine's C mirror evaluates the tap against the cached policy and stamped `policyVersion`; results are `Welcome`/`Goodbye`/`Shift already completed`/`Not Authorised`/`Auth Cache Stale`/`Offline: No Cache`/`Enroll Needs Cloud`. |
+| Durability | Append-only queue in the `attendq` partition, magic + CRC32 per record, torn writes detected and skipped. 742/1 487/2 976 records on 4/8/16 MB boards. |
+| Upload | `POST /api/device/project/offline-batch`, batched ≤16, retired only on a matching `results[].eventId`, `batchAborted` keeps everything, backoff 15 s → 300 s. |
+| Time | No RTC/SNTP; wall time is an anchor from the Worker's `serverTimestamp` plus uptime. Untrusted clocks are uploaded with `clockTrusted:false` and in UTC; the Worker derives workspace-local time. |
+| Concurrency | The access mutex is non-recursive. All re-entrant paths were split into `_locked` variants and the rule is enforced statically. |
+
+### 9.2 Defects found and fixed in this pass
+
+| ID | Symptom | Root cause | Fix |
+| --- | --- | --- | --- |
+| **BUG-OFF-01** | Reader freezes with no log line shortly after boot | `refresh_offline_clock_view()` held the access mutex, then called `hc_access_restore_bootstrap_state()`, which took the same non-recursive mutex | Split into `apply/serialize/restore_bootstrap_locked()`; the refresh releases the lock before restoring. `verify_access_locking.py` now fails CI on any recurrence. |
+| **BUG-OFF-02** | A site with many employees came back from a reboot showing `Offline: No Cache` | The cache was saved with `nvs_set_str`, which fails above 4000 B; the failure was unchecked | Switched to `nvs_set_blob`, checked and logged the result, and sized `HC_OFFLINE_CACHE_JSON_MAX` from the cache's own limits instead of a guessed 8 KB. |
+| **BUG-UI-01** | Enrollment modal stuck on "Waiting for card tap..." even though the card had been saved | The dashboard discarded the session id and never polled it | Session id is kept, the modal polls, and `Success` is reached only from a terminal server response carrying the saved card. Implemented as a tested state machine. |
+| **BUG-UI-02** | Manual card registration always failed | The dashboard POSTed to `/attendly/cards`, which has no POST handler (the route is `/attendly/cards/manual`) | Corrected URL; a UI test asserts the old URL is never used. |
+| **BUG-UI-03** | "Deactivate Card" reported "Invalid RFID card update." | The dashboard sent `status: "inactive"` and updated optimistically | Sends the DB id in path and body, uses the accepted token, and only reports success after the server returns the saved row. Reactivation is reachable from the same row. |
+| **BUG-API-01** | `GET /attendly/enrollments/active` always 404'd | `/:sessionId` was registered first and captured `"active"` | Reordered; a Worker test pins it. |
+
+### 9.3 Verification for §9
+
+- Firmware: `test_access_logic` (offline decisions + RFC3339 round-trip over a full
+  year), `test_offline_queue` (durability, CRC, wraparound, overflow),
+  `test_attendance_policy` (24 shared vectors), `verify_access_locking`
+  (21 files / 181 functions), `offline_queue_report --check` (20/20).
+- Worker: 212/212 across 33 files, including 19 Attendly lifecycle and
+  offline-batch cases.
+- Web: enrollment state machine 14/14; enrollment and card lifecycle UI 4/4.
+- Pending, and not claimed: a real power cut on hardware with a full 128-card
+  cache, and an actual multi-hour offline window.
+
+---
+
 ## Verification summary
 
 All testable logic in this sandbox is green: C host unit tests, Python firmware validators, Worker backend/frontend tests, and TypeScript typecheck. The remaining items (real `idf.py` board builds and physical hardware tests) require an ESP-IDF toolchain and physical Attendly readers and are explicitly listed as pending rather than claimed.

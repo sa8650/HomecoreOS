@@ -122,8 +122,137 @@ From **Board & Hardware → Replace ESP32 Board**:
 3. Rewire using the updated schematic, flash `HomecoreOS-Access`, and pair the new board.
 4. `POST /api/projects/:id/replace-board/commit` switches the assignment and attempts to revoke the old board's credentials. These operations are not currently a single database transaction; failure and concurrent replacement behavior require further hardening and testing.
 
+## 6a. Attendance Policy Is Configurable, Not Coded
+
+Every attendance rule lives in one object, editable from **Attendly → Settings →
+Attendance Policy** and stored on the project. There is no second copy of the
+rules in the firmware: the reader receives the policy it must apply and evaluates
+taps with it verbatim.
+
+| Rule | Field |
+| --- | --- |
+| Check-in / check-out, or check-in only | `attendanceMode` |
+| Check-in window | `checkInOpenTime`, `checkInCloseTime` |
+| Shift start / end | `workStartTime`, `workEndTime` |
+| Late threshold | `lateGraceMinutes` |
+| Late and after-hours permission | `allowLateCheckIn`, `allowAfterHoursCheckIn` |
+| Check-out window | `checkOutOpenTime`, `checkOutCloseTime` |
+| Early departure | `earlyDepartureGraceMinutes`, `allowEarlyCheckout` |
+| Late checkout | `allowLateCheckout` |
+| Minimum time between scans | `minCheckoutIntervalMinutes` |
+| Double-tap window | `scanDebounceSeconds` |
+| Repeat check-in | `repeatCheckInPolicy`, `allowRepeatCheckInAfterCheckout` |
+| Weekday rules | `workingDays`, `enforceWorkingDays` |
+| Rejected-scan handling | `rejectedScanBehavior` |
+| Wall-clock zone | `timezone` (IANA name) |
+
+Each save assigns a new `policyVersion` and computes a `policyFingerprint` over the
+canonical form. The version is what makes the change observable end to end: the
+reader caches it, stamps it on every tap (including offline taps), and the
+attendance record keeps it, so "why was this tap late?" is answerable months later
+with the actual rules that were in force.
+
+Evaluation order matters and is implemented once, in
+`packages/shared/src/projects/attendance-policy.ts`, mirrored to C by generated
+vectors (24 cases) that both the TypeScript conformance test and
+`test_attendance_policy.c` must satisfy. If the two ever disagree, CI fails.
+
+## 7. Offline-First Attendance
+
+The reader must keep deciding taps when the Wi-Fi is down, and every tap must
+survive a power cut. That constrains the design more than any online feature, so
+it is documented here rather than left to the source.
+
+### 7.1 What the board caches
+
+On every bootstrap the reader receives the whole decision input and stores it in
+NVS as a single blob (`off_cach_b` in the `homecoreos` namespace):
+
+| Field | Why the board needs it offline |
+| --- | --- |
+| `policy` | The attendance rules. The board evaluates taps with **exactly** this object, never a local approximation. |
+| `policyVersion` / `policyFingerprint` | Stamped onto every queued tap, so a record can be explained by the rules that were in force at the time. |
+| `authorizedCards` | Up to 128 `cardUid` + `displayName` entries. The board can only authorise what it has seen. |
+| `timezone` | Recorded for display; the board does **not** apply it (see 7.3). |
+| `maxOfflineAuthorizationHours` | After this window the cache is considered stale and taps are refused with `Auth Cache Stale` rather than silently trusting yesterday's roster. |
+| `syncedAtUnix` | The freshness reference. Restoring from flash keeps the original sync time, so a reboot does not reset the staleness clock. |
+
+The cache is ~70 bytes per card, so a full 128-card roster is roughly 9 KB. It is
+stored as a **blob, not a string**: NVS strings are capped at 4000 bytes, and a
+`nvs_set_str` of a full roster fails with `ESP_ERR_NVS_VALUE_TOO_LONG`. That
+failure was previously ignored, so a site with many employees came back from a
+reboot with `Offline: No Cache`. The save is now checked and logged, and
+`HC_OFFLINE_CACHE_JSON_MAX` in `access_config_bridge.h` is derived from the
+cache's own limits so the restore buffer cannot be undersized.
+
+### 7.2 The queue
+
+Queued taps live in the dedicated `attendq` partition as an append-only log,
+written with a magic word and a CRC32 per record so a torn write from a power cut
+is detected and skipped rather than replayed as a bogus scan.
+
+| Board | Partition | Capacity | Offline window at one tap/min |
+| --- | --- | --- | --- |
+| 4 MB | 64 KiB | 742 records | ~4.4 h |
+| 8 MB | 128 KiB | 1 487 records | ~8.7 h |
+| 16 MB | 256 KiB | 2 976 records | ~17.5 h |
+
+Records are retired only when the Worker confirms them by `eventId`. A `5xx`
+returns `{retryable:true, batchAborted:true}` and the whole batch is kept. A
+permanent rejection also retires the record — keeping it would retry it forever.
+Retry backoff runs 15 s → 300 s. `offline_queue_report.py --check` is run in CI so
+a partition table that cannot hold the contract fails before it reaches a board.
+
+### 7.3 Time, honestly
+
+There is no RTC or SNTP. The board derives wall time from an anchor that is only
+ever set from the Worker's `serverTimestamp`:
+
+```
+wall_now = anchor_epoch_s + (uptime_now_ms - anchor_uptime_ms) / 1000
+```
+
+Until the first sync `clockTrusted` is false. Offline taps are still recorded —
+losing attendance is worse than an approximate time — but they are uploaded with
+`clockTrusted: false` and in **UTC**, and the Worker re-derives the workspace-local
+wall time from the instant. This is deliberate: converting an IANA timezone on an
+ESP32 would need a tz database the boards do not carry, and a hand-rolled DST rule
+would be wrong somewhere. The board therefore never needs to know the zone, and
+the stored record is still correct in the operator's timezone.
+
+`hc_access_parse_rfc3339` / `hc_access_format_rfc3339` are hand-written. ESP-IDF's
+newlib coverage of `strptime`/`timegm`/`gmtime_r` varies by version, so relying on
+them was not portable. A round-trip test walks every hour of a year.
+
+### 7.4 Offline decisions
+
+| Situation | Displayed | Queued |
+| --- | --- | --- |
+| Active card, first tap of the day | `Welcome, <name>` | yes, check-in |
+| Active card, second tap | `Goodbye, <name>` | yes, check-out |
+| Third tap | `Shift already completed` | no |
+| Card not in the cache | `Not Authorised` | no |
+| Cache older than the window | `Auth Cache Stale` | no |
+| No cache at all | `Offline: No Cache` | no |
+| Enrollment tap while offline | `Enroll Needs Cloud` | no |
+
+Enrollment can never complete offline: it needs the cloud to enforce UID
+uniqueness. Saying so plainly beats a modal that waits forever.
+
+### 7.5 Locking
+
+`hc_access_lock()` is a plain FreeRTOS mutex, not a recursive one. Anything that
+runs while the lock is held must call a `_locked` variant, never the public
+function. This was violated once — the loop's clock refresh restored the NVS cache
+while holding the lock and re-entered through `apply_bootstrap_json()` — which
+deadlocks the reader with no log output. `verify_access_locking.py` now enforces
+the rule statically over every Access source, and refuses to report success if the
+lock is never taken at all.
+
 ## Known limitations before production use
+
 
 - Scan processing and the idempotency ledger are separate database operations, not one transaction. Concurrent or retried scans can race, and a failed ledger write can leave attendance and event history inconsistent. Card replacement has similar partial-failure risks.
 - The Access ESP-IDF board builds and the complete flash, provisioning, scan, disconnect and replacement journey must be verified independently; host tests do not prove hardware operation.
+- Offline attendance is covered by host tests (decision logic, queue durability, lock discipline) but has not been exercised on real hardware across a genuine power cut with a full 128-card cache.
 - RFID UIDs are identifiers, not cryptographically secure card authentication. Do not use UID-only scans as a security boundary.
