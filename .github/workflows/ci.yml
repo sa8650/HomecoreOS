@@ -31,6 +31,12 @@ jobs:
           /tmp/test_connectivity_logic
           gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main firmware/access/main/access_logic.c firmware/test/test_access_logic.c -o /tmp/test_access_logic
           /tmp/test_access_logic
+          # Access provisioning stages + backend URL normalisation (shared by
+          # the local portal, BLE payload and recovery console).
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/main -I firmware/access/main \
+            firmware/test/test_access_progress.c firmware/access/main/access_progress.c \
+            firmware/main/url_normalize.c -o /tmp/test_access_progress
+          /tmp/test_access_progress
       - name: Run test suites
         shell: bash
         # Keep the full output so a flaky failure can be inspected from the artifact.

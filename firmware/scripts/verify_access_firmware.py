@@ -98,6 +98,39 @@ def verify_access_tree() -> list[str]:
         if not (ACCESS_DIR / "main" / name).exists():
             errors.append(f"missing firmware/access/main/{name}")
 
+    # Provisioning must run on the shared supervisor, not a second implementation.
+    # These assertions exist because the original Access loop started MQTT and
+    # reported "paired" straight after the HTTP claim, and closed the setup AP
+    # before the broker had accepted the credentials.
+    access_cmake = ACCESS_DIR / "main" / "CMakeLists.txt"
+    if access_cmake.exists():
+        cmake_txt = access_cmake.read_text(encoding="utf-8")
+        for shared in ("provisioning_logic.c", "ble_provisioning.c", "wifi_portal.c", "pairing_client.c"):
+            if shared not in cmake_txt:
+                errors.append(f"firmware/access/main/CMakeLists.txt must compile the shared {shared}")
+        for own in ("access_progress.c", "url_normalize.c"):
+            if own not in cmake_txt:
+                errors.append(f"firmware/access/main/CMakeLists.txt must compile {own}")
+
+    access_main = ACCESS_DIR / "main" / "access_main.c"
+    if access_main.exists():
+        main_txt = access_main.read_text(encoding="utf-8")
+        required_contract = {
+            "hc_prov_tick": "the shared provisioning state machine",
+            "hc_prov_plan_interfaces": "the shared interface plan (open both / close both)",
+            "hc_ble_prov_consume_pending_apply": "the shared BLE credential apply hook",
+            "hc_wifi_take_portal_saved": "the shared local-page save signal",
+            "hc_prov_wifi_backoff_ms": "bounded pairing retry backoff",
+            "access_progress.h": "provisioning stage reporting",
+        }
+        for symbol, why in required_contract.items():
+            if symbol not in main_txt:
+                errors.append(f"access_main.c must use {symbol} ({why})")
+        if "hc_mqtt_is_connected()" not in main_txt:
+            errors.append("access_main.c must gate 'paired' on MQTT connectivity")
+        if "hc_http_post_heartbeat" not in main_txt:
+            errors.append("access_main.c must verify the board with a Worker heartbeat")
+
     for part_csv in sorted(MAIN_PARTITIONS.glob("*.csv")):
         mirror = ACCESS_PARTITIONS / part_csv.name
         if not mirror.exists():

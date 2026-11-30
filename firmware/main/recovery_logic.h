@@ -106,6 +106,12 @@ typedef struct {
     int wifi_rssi;
     char ip[20];
     char wifi_last_error[96];
+    /**
+     * Normalised provisioning stage, so the local page can say exactly which
+     * step is running or failed instead of showing a generic "waiting". Empty on
+     * firmware that does not distinguish stages (older controllers).
+     */
+    char provisioning_stage[24];
     bool mqtt_connected;
     char mqtt_last_error[96];
     /** Last backend (HTTPS) result recorded by the heartbeat loop. */

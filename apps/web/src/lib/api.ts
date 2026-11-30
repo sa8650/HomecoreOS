@@ -211,12 +211,17 @@ export async function apiFetch<T>(
       getCache.clear();
       inflightGets.clear();
     }
-    const obj = parsed as { error?: string; code?: string; details?: unknown } | null;
+    const obj = parsed as {
+      error?: string;
+      code?: string;
+      details?: unknown;
+      reason?: string;
+    } | null;
     throw new ApiError(
       obj?.error ?? `Request failed (${response.status})`,
       response.status,
       obj?.code,
-      obj?.details
+      obj?.details ?? (obj?.reason ? { reason: obj.reason } : undefined)
     );
   }
 
@@ -320,13 +325,18 @@ export async function apiUploadWithProgress<T>(
       }
 
       if (xhr.status < 200 || xhr.status >= 300) {
-        const obj = parsed as { error?: string; code?: string; details?: unknown } | null;
+        const obj = parsed as {
+          error?: string;
+          code?: string;
+          details?: unknown;
+          reason?: string;
+        } | null;
         reject(
           new ApiError(
             obj?.error ?? `Upload failed (${xhr.status})`,
             xhr.status,
             obj?.code,
-            obj?.details
+            obj?.details ?? (obj?.reason ? { reason: obj.reason } : undefined)
           )
         );
         return;

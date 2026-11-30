@@ -20,6 +20,11 @@ import {
 import { Hono } from "hono";
 import { z } from "zod";
 import { recordActivity } from "../lib/audit";
+import {
+  findProjectBoardForAccount,
+  issueBoardPairingCode,
+  type PairingCodeOperation,
+} from "../lib/board-pairing";
 import { syncControllerConfigSnapshot } from "../lib/controller-config";
 import { generateSixDigitPairingCode, sha256Hex } from "../lib/crypto";
 import type { DbClient } from "../lib/db";
@@ -426,6 +431,26 @@ function enumerateIsoDates(fromDate: string, toDate: string, maxDays = 93): stri
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
   return out;
+}
+
+/**
+ * Clears a project link that points at a board the project no longer owns.
+ *
+ * Used when an old build stored an ordinary controller ID on `projects`: the
+ * link is dropped so the next pairing-code request allocates the project's own
+ * `board_purpose = "project"` record instead of pairing onto a smart-home board.
+ * The board itself is never deleted or modified.
+ */
+async function releaseProjectBoardLink(
+  db: DbClient,
+  accountId: string,
+  projectId: string
+): Promise<void> {
+  await db
+    .from("projects")
+    .update({ board_instance_id: null, pending_replacement_board_id: null })
+    .eq("id", projectId)
+    .eq("account_id", accountId);
 }
 
 export function createProjectRoutes(): Hono<AppEnv> {
@@ -1298,6 +1323,17 @@ export function createProjectRoutes(): Hono<AppEnv> {
   /**
    * POST /api/projects/:projectId/pairing-code
    * Issues a 6-digit pairing code for the project's primary or pending replacement board.
+   *
+   * The code always targets the board the project already owns. If the project
+   * has no board record yet (a draft saved before a board was chosen) a single
+   * dedicated `board_purpose = "project"` record is created for it, and every
+   * later call reuses that record: one project, one permanent board.
+   *
+   * `operation` selects the repair semantics:
+   *   initial      (default for a never-paired board)
+   *   recovery     (account re-pair — physical confirmation is implied)
+   *   wifi_repair  (keep pairing and MQTT credentials; the code only authorizes
+   *                 the local repair)
    */
   app.post(
     "/:projectId/pairing-code",
@@ -1308,11 +1344,14 @@ export function createProjectRoutes(): Hono<AppEnv> {
       const projectId = c.req.param("projectId");
       const body = (await c.req.json().catch(() => ({}))) as {
         target?: "primary" | "replacement";
+        operation?: PairingCodeOperation;
       };
 
       const { data: projRow } = await db
         .from("projects")
-        .select("id,name,board_instance_id,pending_replacement_board_id")
+        .select(
+          "id,name,template_slug,home_id,board_instance_id,pending_replacement_board_id,selected_board_profile_id,selected_board_slug"
+        )
         .eq("id", projectId)
         .eq("account_id", auth.accountId)
         .is("deleted_at", null)
@@ -1322,14 +1361,112 @@ export function createProjectRoutes(): Hono<AppEnv> {
       const proj = projRow as {
         id: string;
         name: string;
+        template_slug: string | null;
+        home_id: string | null;
         board_instance_id: string | null;
         pending_replacement_board_id: string | null;
+        selected_board_profile_id: string | null;
+        selected_board_slug: string | null;
       };
 
-      const targetBoardId =
+      let targetBoardId =
         body.target === "replacement"
           ? proj.pending_replacement_board_id
           : proj.board_instance_id;
+
+      const wantsReplacement = body.target === "replacement";
+
+      // A project that has not committed a board yet still owns exactly one
+      // board slot: create it once here (never per request) so pairing has a
+      // permanent record to land on.
+      if (!targetBoardId && !wantsReplacement) {
+        if (!proj.selected_board_profile_id) {
+          return c.json(
+            {
+              error:
+                "Select a compatible ESP32 board first before generating a pairing code.",
+            },
+            400
+          );
+        }
+        const specs = await loadCatalogBoardSpecs(db, [proj.selected_board_profile_id]);
+        const chosen = specs[0];
+        if (!chosen) {
+          return c.json({ error: "Selected ESP32 board profile not found." }, 404);
+        }
+        const template =
+          getProjectTemplateBySlug(String(proj.template_slug || "attendly")) ??
+          PROJECT_TEMPLATES[0]!;
+        const homeId =
+          proj.home_id ?? (await resolveDefaultHomeId(db, auth.accountId));
+        const { data: createdBoard, error: boardErr } = await db
+          .from("board_instances")
+          .insert({
+            account_id: auth.accountId,
+            home_id: homeId,
+            board_profile_id: chosen.id,
+            name: `${proj.name} Reader`,
+            board_model: `${chosen.spec.manufacturer} ${chosen.spec.model}`,
+            chip_variant: chosen.spec.chip_variant,
+            flash_size_mb: chosen.spec.flash_size_mb,
+            psram_size_mb: chosen.spec.psram_size_mb,
+            board_role: "controller",
+            board_purpose: "project",
+            reported_firmware_family: template.firmware.firmwareFamily,
+            status: "pending",
+            pairing_status: "pending",
+          })
+          .select("id,pairing_status,paired_at")
+          .single();
+        if (boardErr || !createdBoard) {
+          return c.json(
+            { error: boardErr?.message ?? "Failed to allocate the dedicated project board." },
+            500
+          );
+        }
+        targetBoardId = (createdBoard as { id: string }).id;
+
+        // Link the project to its new board first: that is the single source of
+        // truth every later pairing request consults. If the link write fails,
+        // and only then, the allocation above would be an orphan, so it is
+        // removed again instead of leaving a stray project record behind.
+        const { error: linkErr } = await db
+          .from("projects")
+          .update({
+            board_instance_id: targetBoardId,
+            last_activity_at: new Date().toISOString(),
+          })
+          .eq("id", projectId)
+          .eq("account_id", auth.accountId);
+        if (linkErr) {
+          await db
+            .from("board_instances")
+            .update({
+              deleted_at: new Date().toISOString(),
+              deleted_reason: "project_board_allocation_failed",
+            })
+            .eq("id", targetBoardId)
+            .eq("account_id", auth.accountId);
+          return c.json(
+            { error: "Could not reserve the project's board. Try again." },
+            500
+          );
+        }
+
+        // Assignment history is a record of what happened; a failure here must
+        // not fail the request that already produced a usable board.
+        await db
+          .from("project_board_assignments")
+          .insert({
+            account_id: auth.accountId,
+            project_id: projectId,
+            board_instance_id: targetBoardId,
+            board_profile_id: chosen.id,
+            board_slug: chosen.spec.slug,
+            status: "provisioning",
+            assigned_by: auth.userId,
+          });
+      }
 
       if (!targetBoardId) {
         return c.json(
@@ -1341,24 +1478,76 @@ export function createProjectRoutes(): Hono<AppEnv> {
         );
       }
 
-      const code = generateSixDigitPairingCode();
-      const codeHash = await sha256Hex(code);
-      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      const { data: boardRow } = await db
+        .from("board_instances")
+        .select("id,paired_at,pairing_status,board_purpose,board_profile_id")
+        .eq("id", targetBoardId)
+        .eq("account_id", auth.accountId)
+        .is("deleted_at", null)
+        .maybeSingle();
+      if (!boardRow) {
+        return c.json({ error: "The project's board record is no longer available." }, 404);
+      }
 
-      await db.from("pairing_codes").insert({
-        account_id: auth.accountId,
-        board_instance_id: targetBoardId,
-        code_hash: codeHash,
-        purpose: "initial_pair",
-        requires_physical_confirmation: false,
-        expires_at: expiresAt,
-        created_by: auth.userId,
+      // A project code must never be issued against an ordinary controller, even
+      // if a stale `projects.board_instance_id` points at one.
+      const linked = await findProjectBoardForAccount(db, {
+        accountId: auth.accountId,
+        projectId,
+        boardInstanceId: targetBoardId,
+      });
+      if (!linked.ok) {
+        await releaseProjectBoardLink(db, auth.accountId, projectId);
+        return c.json({ error: linked.error }, linked.status ?? 409);
+      }
+
+      // A board that reports a different model than the project selected cannot
+      // pair: it is the wrong hardware for this wiring and pin map.
+      const reportedBoardProfileId =
+        (boardRow as { board_profile_id?: string | null }).board_profile_id ?? null;
+      if (
+        proj.selected_board_profile_id &&
+        reportedBoardProfileId &&
+        reportedBoardProfileId !== proj.selected_board_profile_id
+      ) {
+        return c.json(
+          {
+            error:
+              "This board is registered for a different model than the project selected. Reopen the project and pick the board you actually wired.",
+          },
+          409
+        );
+      }
+
+      const issued = await issueBoardPairingCode({
+        db,
+        accountId: auth.accountId,
+        userId: auth.userId,
+        boardInstanceId: targetBoardId,
+        board: boardRow as { paired_at: string | null; pairing_status: string },
+        requestedOperation: body.operation,
+        ttlSecondsOverride: 10 * 60,
+      });
+
+      await recordActivity(db, {
+        accountId: auth.accountId,
+        actorUserId: auth.userId,
+        boardInstanceId: targetBoardId,
+        category: "pairing",
+        action: "project.pairing_code_issued",
+        summary: `Issued a ${issued.operation} pairing code for project "${proj.name}" board`,
       });
 
       return c.json({
-        code,
-        expiresAt,
+        code: issued.pairingCode,
+        pairingCode: issued.pairingCode,
+        purpose: issued.purpose,
+        operation: issued.operation,
+        requiresPhysicalConfirmation: issued.requiresPhysicalConfirmation,
+        expiresAt: issued.expiresAt,
+        expiresInSeconds: issued.expiresInSeconds,
         boardInstanceId: targetBoardId,
+        projectId,
       });
     }
   );

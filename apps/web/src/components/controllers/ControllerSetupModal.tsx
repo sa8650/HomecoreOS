@@ -33,6 +33,12 @@ import type {
 } from "@homecoreos/shared";
 import { apiFetch } from "@/lib/api";
 import {
+  issuePairingCodeForBoard,
+  issueProjectPairingCode,
+  waitForBoardVerified,
+  type PairingCodeResult,
+} from "@/lib/board-pairing";
+import {
   BleClientError,
   HomecoreBleClient,
   isWebBluetoothSupported,
@@ -298,7 +304,7 @@ export function ControllerSetupModal({
   const [showWifiPass, setShowWifiPass] = useState(false);
 
   // Automatic 6-step configuration state
-  const [activeStepIdx, setActiveStepIdx] = useState(0);
+  const [, setActiveStepIdx] = useState(0);
   const [stepStates, setStepStates] = useState<ProgressStepState[]>(() =>
     Array.from({ length: 6 }, () => "pending")
   );
@@ -311,6 +317,9 @@ export function ControllerSetupModal({
 
   const clientRef = useRef<HomecoreBleClient | null>(null);
   const activeControllerIdRef = useRef<string | null>(null);
+  // True once Wi-Fi credentials have been handed to the board. From that moment a
+  // BLE drop means "the board went to work", not "setup failed".
+  const credentialsSubmittedRef = useRef(false);
   const bleExpectedDisconnectRef = useRef(false);
   const disconnectRejectRef = useRef<((err: Error) => void) | null>(null);
   const timeoutRef = useRef<number | null>(null);
@@ -330,6 +339,7 @@ export function ControllerSetupModal({
     clientRef.current?.disconnect();
     clientRef.current = null;
     activeControllerIdRef.current = null;
+    credentialsSubmittedRef.current = false;
     setWifiSsid("");
     setWifiPass("");
     setShowWifiPass(false);
@@ -586,19 +596,45 @@ export function ControllerSetupModal({
     }
   }
 
+  /**
+   * Which board record this flow pairs with.
+   *
+   * Inside an Attendly project the answer is fixed — the project's own
+   * `board_purpose = "project"` record — and it is resolved *before* anything is
+   * sent to the board, so a project can never end up with a second, ordinary
+   * Smart Things controller. Outside a project the original behaviour is kept:
+   * an existing target controller is reused, otherwise a new controller record
+   * is created for the board the user is holding.
+   */
   async function issuePairingAuthorization(
     info: BleDeviceInfoPayload | null,
     deviceLabel: string
-  ): Promise<{ boardInstanceId: string; pairingCode: string }> {
-    // New Controller Setup authorization
+  ): Promise<PairingCodeResult> {
+    const projectBoardId = boardInstanceId ?? targetController?.id ?? null;
+
+    if (projectId) {
+      if (!projectBoardId) {
+        // A project with no board of its own allocates exactly one, through the
+        // project endpoint (which creates a `board_purpose = "project"` record).
+        const issued = await issueProjectPairingCode(projectId, { boardInstanceId: undefined });
+        activeControllerIdRef.current = issued.boardInstanceId;
+        return issued;
+      }
+      const issued = await issueProjectPairingCode(projectId, {
+        boardInstanceId: projectBoardId,
+        operation: isRecoveryBle ? "recovery" : undefined,
+      });
+      activeControllerIdRef.current = issued.boardInstanceId;
+      return issued;
+    }
+
+    // New Controller Setup authorization (no project context)
     if (activeControllerIdRef.current || targetController?.id) {
       const existingId = activeControllerIdRef.current ?? targetController!.id;
       activeControllerIdRef.current = existingId;
-      const res = await apiFetch<{ pairingCode: string }>(
-        `/api/board-instances/${existingId}/regenerate-pairing-code`,
-        { method: "POST" }
-      );
-      return { boardInstanceId: existingId, pairingCode: res.pairingCode };
+      return issuePairingCodeForBoard(existingId, {
+        operation: isRecoveryBle ? "recovery" : undefined,
+      });
     }
 
     const matchedBoard = matchBoardForDeviceInfo(info, catalogBoards, customBoardProfiles);
@@ -622,28 +658,14 @@ export function ControllerSetupModal({
       }
     );
     activeControllerIdRef.current = res.controller.id;
-    return { boardInstanceId: res.controller.id, pairingCode: res.pairingCode };
-  }
-
-  async function waitForControllerOnlineOnBackend(boardInstanceId: string, pairingCode?: string): Promise<boolean> {
-    const deadline = Date.now() + 18_000;
-    while (Date.now() < deadline) {
-      if (!isMountedRef.current) return false;
-      try {
-        const res = await apiFetch<{ controller: ControllerItem }>(
-          pairingCode ? "/api/board-instances/pairing-status" : `/api/board-instances/${boardInstanceId}`,
-          pairingCode ? { method: "POST", body: JSON.stringify({ pairingCode }) } : undefined
-        );
-        const ctrl = res.controller;
-        if (ctrl && ctrl.pairing_status === "paired" && ctrl.mqtt_connected) {
-          return true;
-        }
-      } catch {
-        // retry polling
-      }
-      await new Promise((r) => setTimeout(r, 1200));
-    }
-    return false;
+    return {
+      pairingCode: res.pairingCode,
+      boardInstanceId: res.controller.id,
+      operation: "initial",
+      purpose: "initial_pair",
+      requiresPhysicalConfirmation: false,
+      expiresAt: "",
+    };
   }
 
   async function sendAndAwaitBleStatus(
@@ -782,59 +804,127 @@ export function ControllerSetupModal({
       // Step 1 complete (secure BLE session established) -> Step 2 active (Saving Wi-Fi configuration)
       setStepProgress(1, 1);
 
-        // Setup with BLE: auto-generate pairing code from authenticated account & send encrypted payload
-        const { boardInstanceId, pairingCode } = await issuePairingAuthorization(
-          deviceInfo,
-          connectedDeviceName
-        );
-        currentErrorStep = 2;
-        const { status } = await sendAndAwaitBleStatus(
-          client,
-          {
-            action: "provision_wifi",
-            ssid: cleanSsid,
-            password: wifiPass,
-            backend_url: serverOrigin,
-            pair_code: pairingCode,
-          },
-          "pair_or_recover"
-        );
+      // The code is issued for the exact board record this flow owns before the
+      // board is touched: in a project it is the project's permanent board.
+      let issued: PairingCodeResult;
+      try {
+        issued = await issuePairingAuthorization(deviceInfo, connectedDeviceName);
+      } catch (err) {
+        const pairingErr = err as Error & { reason?: string; stepIdx?: number };
+        pairingErr.stepIdx = 1;
+        throw pairingErr;
+      }
+      const boardInstanceId = issued.boardInstanceId;
+      const pairingCode = issued.pairingCode;
+      credentialsSubmittedRef.current = true;
+      currentErrorStep = 2;
 
-        currentErrorStep = 4;
-        setStepProgress(5, 5);
-        const backendVerified =
-          status.mqtt_connected && (await waitForControllerOnlineOnBackend(boardInstanceId, pairingCode));
-        if (!backendVerified) {
-          const err = new Error(
-            "Board did not complete MQTT verification. Please check your network and retry."
-          );
-          (err as Error & { stepIdx?: number }).stepIdx = 4;
-          throw err;
+      // A disconnect while the board applies the credentials and hands off to
+      // Wi-Fi is *expected*: the board reboots its radio, not its setup. From
+      // this point a lost BLE link is a reason to verify in the cloud, not a
+      // reason to show the generic Bluetooth error.
+      // The BLE reply is an intermediate hint only. `waitForBoardVerified`
+      // below is the authority: a board that says "saved" but never
+      // authenticates to MQTT has not been set up.
+      await sendAndAwaitBleStatus(
+        client,
+        {
+          action: isRecoveryBle ? "recover" : "provision_wifi",
+          ssid: cleanSsid,
+          password: wifiPass,
+          backend_url: serverOrigin,
+          pair_code: pairingCode,
+          ...(isRecoveryBle ? { physical_confirm: true } : {}),
+        },
+        "pair_or_recover"
+      ).catch(async (err: unknown) => {
+        if (
+          credentialsSubmittedRef.current &&
+          err instanceof BleClientError &&
+          err.code === "DISCONNECTED"
+        ) {
+          // Fall through to cloud verification: the board dropped the link
+          // because it is applying the credentials, which is expected.
+          setStepProgress(2, 3);
+          return { status: null as BleStatusPayload | null };
         }
+        throw err;
+      });
 
-      // Clear sensitive temporary credentials immediately upon verified completion
+      currentErrorStep = 4;
+      setStepProgress(4, 4);
+      const verified = await waitForBoardVerified({
+        boardInstanceId,
+        timeoutMs: 90_000,
+        onProgress: (progress) => {
+          if (progress.pairingStatus === "paired") {
+            setStepProgress(4, progress.mqttConnected ? 5 : 4);
+          } else if (progress.mqttConnected) {
+            setStepProgress(4, 4);
+          } else {
+            setStepProgress(3, 3);
+          }
+        },
+      });
+
+      if (!verified.verified) {
+        const err = new Error(
+          verified.lastError ??
+            "The board did not confirm MQTT and backend communication. Check your network and retry."
+        );
+        (err as Error & { stepIdx?: number }).stepIdx =
+          verified.controller?.pairing_status === "paired" ? 5 : 4;
+        throw err;
+      }
+
+      // Only now is the board genuinely ready: paired, MQTT authenticated and
+      // answering the Worker. Temporary interfaces can be closed.
       bleExpectedDisconnectRef.current = true;
       client.disconnect();
       clientRef.current = null;
+      credentialsSubmittedRef.current = false;
       setWifiPass("");
       setShowWifiPass(false);
       setStepStates(Array.from({ length: 6 }, () => "done"));
       setActiveStepIdx(5);
       setProgressDone(true);
-      onSuccess?.(
-        `${connectedDeviceName || "Board"} is connected and ready.`
-      );
+      onSuccess?.(`${connectedDeviceName || "Board"} is connected and ready.`);
     } catch (err) {
       const explicitIdx = (err as Error & { stepIdx?: number }).stepIdx;
-      const failIdx = explicitIdx ?? activeStepIdx ?? currentErrorStep;
+      const failIdx = explicitIdx ?? currentErrorStep;
+      const stillConnected = Boolean(clientRef.current?.isConnected);
+
+      // A link lost *before* the board was told anything is a Bluetooth failure,
+      // not a provisioning one: return to Screen A so the user can rediscover
+      // the board. Once credentials were sent the board is working on them, so
+      // the failure is reported in place and verified against the cloud.
+      if (
+        !credentialsSubmittedRef.current &&
+        err instanceof BleClientError &&
+        err.code === "DISCONNECTED"
+      ) {
+        bleExpectedDisconnectRef.current = false;
+        clientRef.current?.disconnect();
+        clientRef.current = null;
+        setWifiPass("");
+        setBleErrorCode("DISCONNECTED");
+        setBleError(
+          "Bluetooth connection to the board was lost. Click Discover BLE Board to reconnect."
+        );
+        setBleScreen("discover");
+        return;
+      }
+
       setStepProgress(failIdx, failIdx, failIdx);
       setProgressError(
         err instanceof Error
           ? err.message
           : "Could not complete board configuration over Bluetooth."
       );
-      // Wipe password if BLE disconnected so user reconnects cleanly
-      if (err instanceof BleClientError && err.code === "DISCONNECTED") {
+      // A link that is still up may retry immediately; once it is gone the user
+      // has to rediscover the board. The board record — and its project link —
+      // are untouched either way, so retrying cannot create another board.
+      if (!stillConnected) {
         setWifiPass("");
       }
     }
@@ -1123,6 +1213,8 @@ export function ControllerSetupModal({
             websiteUrl={serverOrigin}
             canManage={canManage}
             onSuccess={onSuccess}
+            projectId={projectId}
+            boardInstanceId={boardInstanceId ?? targetController?.id ?? undefined}
           />
         )}
 
@@ -1428,6 +1520,14 @@ export function ControllerSetupModal({
             canManage={canManage}
             onSuccess={onSuccess}
             onClose={handleCloseModal}
+            projectId={projectId}
+            // Outside a project, an existing controller (or the one this flow
+            // already created) is reused instead of creating a second record.
+            boardInstanceId={
+              projectId ?? boardInstanceId
+                ? boardInstanceId ?? undefined
+                : targetController?.id ?? activeControllerIdRef.current ?? undefined
+            }
           />
         )}
         </div>

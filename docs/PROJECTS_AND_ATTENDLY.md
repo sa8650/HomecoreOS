@@ -35,7 +35,7 @@ Smart-home controller/node boards and dedicated project terminals never share fi
      - `homecoreos-access-<board_slug>-v<version>-ota.bin`
    - Contains **no** smart-home relay, dimmer, switch, or automation tasks.
 3. **Defense-in-Depth Cross-Family Guards**:
-   - **Pairing (`/api/device/pair`)**: Rejects `homecoreos` firmware attempting to pair with a `board_purpose = 'project'` board (`409 Conflict`), and rejects `homecoreos-access` firmware attempting to pair with a `board_purpose = 'smart_home'` board (`409 Conflict`).
+   - **Pairing (`/api/device/pair`)**: Rejects `homecoreos` firmware attempting to pair with a `board_purpose = 'project'` board and `homecoreos-access` firmware attempting to pair with a `board_purpose = 'smart_home'` board (`400` with `reason: "incompatible_firmware"`). The rejected code is **released back** to the project so the user can flash the right image and retry with the same code.
    - **OTA (`POST /api/firmware/ota/start`)**: Blocks dispatching a release whose `firmware_family` does not match the target board's purpose (`409 Conflict`).
    - **USB Flash Audit (`POST /api/firmware/usb-flash-events`)**: Rejects recording cross-family USB flashes (`409 Conflict`).
    - **Device Scan Ingestion (`/api/device/project/scan`)**: Verifies bearer credential ownership, `board_purpose === 'project'`, and `reported_firmware_family === 'homecoreos-access'`.
@@ -90,7 +90,31 @@ Smart-home controller/node boards and dedicated project terminals never share fi
 
 ---
 
-## 5. ESP32 Board Replacement
+## 5. One Project, One Permanent Board
+
+A project owns exactly one `board_instances` row with
+`board_purpose = 'project'`, referenced by `projects.board_instance_id`
+(a replacement in flight uses `pending_replacement_board_id`). Every flow — first
+setup, retry, Wi-Fi repair, account re-pair, recovery — reconnects **that** row:
+
+| Flow | Endpoint | What it does |
+| --- | --- | --- |
+| Wizard pairing code | `POST /api/projects/:id/pairing-code` | issues a code for the project board (creating the one record only if the project has none yet) |
+| Setup / repair with BLE or Wi-Fi | `POST /api/board-instances/:id/regenerate-pairing-code` | rotates the code on the same board; `{projectId}` pins and validates the project link; `operation: "wifi_repair"` keeps pairing and MQTT credentials |
+| Recovery (physical confirmation) | `POST /api/projects/:id/pairing-code` | `initial` for a never-paired board, `recovery` otherwise |
+
+The browser never posts to `/api/board-instances` during Attendly setup, and the
+Worker refuses a project code that targets a `smart_home` record
+(`409`, "ordinary Smart Things controller"). Normal smart-home setup is
+unchanged and still creates an ordinary controller.
+
+A board counts as connected only when `pairing_status = "paired"`, MQTT is
+authenticated **and** `last_heartbeat_at` is set; `POST
+/api/board-instances/pairing-status` reports `verified` on exactly that
+condition. The BLE/Wi-Fi setup screens therefore verify in the cloud after
+credentials are submitted, instead of trusting the board's own "saved" message.
+
+## 6. ESP32 Board Replacement
 
 From **Board & Hardware → Replace ESP32 Board**:
 1. Select a replacement ESP32 board (either the same model or a different compatible Wi-Fi ESP32 model, e.g., migrating from `ESP32-DevKitC V4` to `Seeed XIAO ESP32S3`).

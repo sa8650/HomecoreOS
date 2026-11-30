@@ -46,6 +46,7 @@ idf_component_register(
     SRCS
         "access_main.c"
         "access_logic.c"
+        "access_progress.c"
         "rc522_driver.c"
         "access_buzzer.c"
         "access_display.c"
@@ -53,6 +54,7 @@ idf_component_register(
         "access_mqtt.c"
         "${HC_SHARED_MAIN}/nvs_store.c"
         "${HC_SHARED_MAIN}/wifi_portal.c"
+        "${HC_SHARED_MAIN}/url_normalize.c"
         "${HC_SHARED_MAIN}/ble_provisioning.c"
         "${HC_SHARED_MAIN}/ble_protocol_logic.c"
         "${HC_SHARED_MAIN}/provisioning_logic.c"

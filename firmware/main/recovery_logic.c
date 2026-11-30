@@ -425,6 +425,8 @@ int hc_rec_build_status(const hc_recovery_snapshot_t *snap, char *out, size_t ca
     if (hc_rec_escape_json(snap->mode, mode, sizeof(mode)) < 0) return -1;
     if (hc_rec_escape_json(snap->fw_version, fw, sizeof(fw)) < 0) return -1;
     if (hc_rec_escape_json(snap->board_slug, board_esc, sizeof(board_esc)) < 0) return -1;
+    char stage[32];
+    if (hc_rec_escape_json(snap->provisioning_stage, stage, sizeof(stage)) < 0) return -1;
 
     size_t len = 0;
     if (append(
@@ -436,7 +438,8 @@ int hc_rec_build_status(const hc_recovery_snapshot_t *snap, char *out, size_t ca
             "\"wifi_error\":\"%s\",\"mqtt_connected\":%s,\"mqtt_error\":\"%s\","
             "\"backend_reachable\":%s,\"backend_authenticated\":%s,\"backend_ok\":%s,"
             "\"config_revision\":%u,\"synced_config_revision\":%u,\"pending_config\":%s,"
-            "\"heartbeat_age_sec\":%u,\"heartbeat_interval_sec\":%u,",
+            "\"heartbeat_age_sec\":%u,\"heartbeat_interval_sec\":%u,"
+            "\"provisioning_stage\":\"%s\",",
             HC_RECOVERY_PROTO_VERSION,
             mode,
             fw,
@@ -455,7 +458,8 @@ int hc_rec_build_status(const hc_recovery_snapshot_t *snap, char *out, size_t ca
             snap->synced_config_revision,
             snap->config_pending_sync ? "true" : "false",
             snap->heartbeat_age_sec,
-            snap->heartbeat_interval_sec
+            snap->heartbeat_interval_sec,
+            stage
         ) < 0) {
         return -1;
     }

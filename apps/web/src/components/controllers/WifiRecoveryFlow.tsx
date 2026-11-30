@@ -57,6 +57,8 @@ export function WifiRecoveryFlow({
   websiteUrl,
   canManage,
   onSuccess,
+  projectId,
+  boardInstanceId,
 }: {
   controllers: ControllerItem[];
   boardOptions: Array<{ id: string; label: string }>;
@@ -68,6 +70,10 @@ export function WifiRecoveryFlow({
   websiteUrl: string;
   canManage: boolean;
   onSuccess?: (message: string) => void;
+  /** Inside an Attendly project: recovery targets the project's own board. */
+  projectId?: string;
+  /** The exact project board record, when the caller already knows it. */
+  boardInstanceId?: string;
 }) {
   const initialTarget = targetController?.id ?? (controllers.length === 1 ? controllers[0]!.id : "");
   const [targetId, setTargetId] = useState(initialTarget);
@@ -88,9 +94,13 @@ export function WifiRecoveryFlow({
     [controllers, targetId]
   );
 
-  // Recovering a deleted board creates a fresh record (it no longer exists);
-  // every other path updates the existing board ID instead of duplicating it.
-  const needsNewRecord = isDeleted || controllers.length === 0;
+  // A project board is never replaced: even when it is missing from the visible
+  // list (for example after a rename or a stale filter) the project's own board
+  // ID is used. A fresh record is only ever created for a genuinely deleted
+  // board that is not part of a project.
+  const projectBoardId = projectId ? boardInstanceId ?? targetController?.id ?? null : null;
+  const needsNewRecord =
+    !projectId && (isDeleted || controllers.length === 0);
 
   async function generateCode() {
     setBusy(true);
@@ -98,6 +108,35 @@ export function WifiRecoveryFlow({
     try {
       let id: string;
       let pairingCode: string;
+
+      if (projectId) {
+        const res = projectBoardId
+          ? await apiFetch<{ pairingCode: string; boardInstanceId?: string }>(
+              `/api/board-instances/${projectBoardId}/regenerate-pairing-code`,
+              {
+                method: "POST",
+                body: JSON.stringify({ projectId, operation: "recovery" }),
+              }
+            )
+          : // No board ID was handed in: the project endpoint resolves the
+            // project's own record (and only allocates one if the project has
+            // never had a board at all).
+            await apiFetch<{ code?: string; pairingCode?: string; boardInstanceId: string }>(
+              `/api/projects/${projectId}/pairing-code`,
+              {
+                method: "POST",
+                body: JSON.stringify({ operation: "recovery" }),
+              }
+            );
+        id = res.boardInstanceId ?? projectBoardId ?? "";
+        pairingCode = ("pairingCode" in res ? res.pairingCode : undefined) ?? "";
+        if (!id || !pairingCode) {
+          throw new Error("The project has no board to recover yet. Finish project setup first.");
+        }
+        setControllerId(id);
+        setCode(pairingCode);
+        return;
+      }
 
       if (needsNewRecord) {
         const [kind, profileId] = selectedBoardChoice.split(":");

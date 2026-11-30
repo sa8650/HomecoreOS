@@ -7,7 +7,7 @@ import {
   normalizeBindingGeneration,
   normalizeBoardRole,
 } from "@homecoreos/shared";
-import { inspectConfiguration, requireEmqxConfig } from "../config/env";
+import { requireEmqxConfig } from "../config/env";
 import { recordActivity } from "../lib/audit";
 import { evaluateAutomationsForEvent } from "../lib/automation-engine";
 import {
@@ -42,6 +42,7 @@ import {
   recordFailedAttempt,
   resetAttempts,
 } from "../lib/rate-limit";
+import type { DbClient } from "../lib/db";
 import { requireDeviceBearerAuth } from "../middleware/auth";
 import {
   deviceHardwareTestAckSchema,
@@ -2394,6 +2395,55 @@ export function createDeviceApiRoutes() {
   return app;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Device pairing / recovery                                                 */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * A pairing attempt's progress through the code lifecycle.
+ *
+ * The code is *reserved* by `claim_pairing_code` and stays reserved while the
+ * Worker validates the board. Any known, pre-validation failure releases it
+ * again (`release_pairing_code_claim`) so the user can correct a firmware
+ * mismatch or fix a broker configuration and retry with the same code instead of
+ * generating a new one. Once MQTT credentials exist the attempt is consumed: a
+ * later failure cannot honestly be retried, because the board record and EMQX
+ * have already changed.
+ */
+interface PairingAttempt {
+  codeId: string;
+  accountId: string;
+  boardInstanceId: string;
+  isRecovery: boolean;
+  consumed: boolean;
+}
+
+function pairingError(
+  c: Context<AppEnv>,
+  status: 400 | 403 | 404 | 409 | 429 | 500 | 503,
+  reason: string,
+  error: string
+): Response {
+  // `reason` is a stable, sanitized token the firmware and the browser can act
+  // on; `error` is the human sentence. Neither ever contains a code, a token or
+  // an internal identifier.
+  return c.json({ error, reason }, status);
+}
+
+async function releasePairingClaim(
+  db: DbClient,
+  attempt: PairingAttempt,
+  reason: string
+): Promise<boolean> {
+  if (attempt.consumed) return false;
+  const { data, error } = await db.rpc("release_pairing_code_claim", {
+    p_code_id: attempt.codeId,
+    p_reason: reason,
+  });
+  if (error) return false;
+  return data === true || data === "true";
+}
+
 async function handlePairOrRecover(
   c: Context<AppEnv>,
   input: z.infer<typeof pairSchema>,
@@ -2401,6 +2451,7 @@ async function handlePairOrRecover(
 ) {
   const db = c.get("db");
   const deps = c.get("deps") ?? {};
+  const env = c.env ?? {};
   const ip = extractClientIp(c.req.raw);
   const rateKey = `pair:${ip}`;
 
@@ -2409,8 +2460,21 @@ async function handlePairOrRecover(
     return c.json(
       {
         error: `Too many invalid pairing attempts. Retry in ${attemptCheck.retryAfterSeconds}s.`,
+        reason: "rate_limited",
       },
       429
+    );
+  }
+
+  // A board cannot authenticate against a broker that does not exist. Refusing
+  // here (before the code is touched) is what keeps a misconfigured deployment
+  // from burning pairing codes.
+  if (!isEmqxConfigured(env)) {
+    return pairingError(
+      c,
+      503,
+      "broker_not_configured",
+      "The HomecoreOS MQTT broker is not configured on this server, so a board cannot be connected yet. The pairing code was not used; ask your administrator to finish the server setup and retry."
     );
   }
 
@@ -2420,68 +2484,130 @@ async function handlePairOrRecover(
   });
 
   if (claimErr) {
-    return c.json({ error: claimErr.message }, 500);
+    return pairingError(
+      c,
+      500,
+      "claim_failed",
+      "The pairing code could not be checked. Try again in a moment."
+    );
   }
 
-  const claimed = Array.isArray(claimRows)
-    ? (claimRows[0] as ClaimedPairingRow | undefined)
-    : (claimRows as ClaimedPairingRow | null | undefined);
+  const claimRow = (
+    Array.isArray(claimRows) ? claimRows[0] : claimRows
+  ) as (ClaimedPairingRow & { failure_reason?: string | null }) | null | undefined;
 
-  if (!claimed) {
+  const claimFailure = claimRow?.failure_reason ?? null;
+  if (!claimRow || claimFailure || !claimRow.pairing_code_id) {
     const attempt = await recordFailedAttempt(db, rateKey, ip, 10);
-    return c.json(
-      {
-        error: attempt.locked
-          ? "Too many invalid pairing attempts. Temporarily locked."
-          : "Pairing code is invalid, expired, or already used.",
-      },
-      attempt.locked ? 429 : 400
+    if (attempt.locked) {
+      return pairingError(
+        c,
+        429,
+        "rate_limited",
+        "Too many invalid pairing attempts. Temporarily locked."
+      );
+    }
+    if (claimFailure === "expired") {
+      return pairingError(
+        c,
+        400,
+        "code_expired",
+        "This pairing code has expired. Generate a new code in HomecoreOS and retry."
+      );
+    }
+    if (claimFailure === "already_used") {
+      return pairingError(
+        c,
+        400,
+        "code_already_used",
+        "This pairing code is no longer available. Generate a new code in HomecoreOS and retry."
+      );
+    }
+    if (claimFailure === "attempts_exhausted") {
+      return pairingError(
+        c,
+        400,
+        "code_attempts_exhausted",
+        "This pairing code has been tried too many times. Generate a new code in HomecoreOS and retry."
+      );
+    }
+    if (claimFailure === "account_unavailable") {
+      return pairingError(
+        c,
+        403,
+        "account_unavailable",
+        "The HomecoreOS account that owns this pairing code is not active. Sign in to the account and retry."
+      );
+    }
+    return pairingError(
+      c,
+      400,
+      "invalid_code",
+      "This pairing code is not valid, has expired, or has already been used. Generate a new code and retry."
     );
   }
 
   await resetAttempts(db, rateKey, ip);
 
-  const {
-    account_id: accountId,
-    board_instance_id: provisionalBoardId,
-    purpose = "initial_pair",
-    requires_physical_confirmation: requiresPhysical = false,
-  } = claimed;
+  const attempt: PairingAttempt = {
+    codeId: claimRow.pairing_code_id,
+    accountId: claimRow.account_id,
+    boardInstanceId: claimRow.board_instance_id,
+    isRecovery: false,
+    consumed: false,
+  };
 
+  const purpose = claimRow.purpose ?? "initial_pair";
+  const requiresPhysical = claimRow.requires_physical_confirmation ?? false;
   const isRecovery = forceRecoveryEndpoint || purpose === "recovery" || requiresPhysical;
+  attempt.isRecovery = isRecovery;
 
   // Enforce physical confirmation & hardware identity proof on recovery re-pairing
   if (isRecovery) {
     if (!input.physicalConfirmed || !input.physicalConfirmationMethod) {
-      return c.json(
-        {
-          error:
-            "Physical confirmation on the controller (recovery button press or local setup webpage) is required before re-pairing succeeds.",
-        },
-        403
+      return pairingError(
+        c,
+        403,
+        "physical_confirmation_required",
+        "Physical confirmation on the controller (recovery button press or local setup webpage) is required before re-pairing succeeds."
       );
     }
     if (!input.identityKey || input.identityKey.length < 32) {
-      return c.json(
-        {
-          error:
-            "Controller hardware identity proof is required for recovery re-pairing.",
-        },
-        400
+      return pairingError(
+        c,
+        400,
+        "identity_proof_required",
+        "Controller hardware identity proof is required for recovery re-pairing."
       );
     }
   }
 
   const identityHash = input.identityKey ? await sha256Hex(input.identityKey) : null;
   const { data: resolvedId, error: resolveError } = await db.rpc("resolve_pairing_board", {
-    p_code_id: claimed.pairing_code_id,
+    p_code_id: attempt.codeId,
     p_hardware_uid: input.macAddress ?? null,
     p_identity_hash: identityHash,
   });
   if (resolveError || typeof resolvedId !== "string") {
-    return c.json({ error: resolveError?.message ?? "Could not resolve installed board identity." }, 409);
+    const message = resolveError?.message ?? "Could not resolve installed board identity.";
+    // These are identity conflicts, not code problems: the code stays usable
+    // while the user sorts out the duplicate, unless another attempt now holds
+    // it. A rejected resolve cannot have provisioned anything.
+    await releasePairingClaim(db, attempt, "identity_conflict");
+    const isConflict = /another account|already recorded|Ambiguous/i.test(message);
+    return pairingError(
+      c,
+      isConflict ? 409 : 409,
+      isConflict ? "identity_conflict" : "board_resolution_failed",
+      isConflict
+        ? "This board is already assigned to another controller record or account. Remove the duplicate pairing in HomecoreOS, then retry with the same code."
+        : "The board record for this pairing code is no longer available. Reopen the project or controller in HomecoreOS and generate a new code."
+    );
   }
-  const boardInstanceId = resolvedId || provisionalBoardId;
+  const boardInstanceId = resolvedId || attempt.boardInstanceId;
+  if (boardInstanceId !== attempt.boardInstanceId) {
+    attempt.boardInstanceId = boardInstanceId;
+  }
 
   const { data: ctrlData } = await db
     .from("board_instances")
@@ -2489,34 +2615,44 @@ async function handlePairOrRecover(
       "id,name,connection_history,pairing_status,board_instance_identity_secret_hash,board_role,board_purpose,board_profile_id,custom_board_profile_id"
     )
     .eq("id", boardInstanceId)
-    .eq("account_id", accountId)
+    .eq("account_id", attempt.accountId)
     .is("deleted_at", null)
     .is("permanently_deleted_at", null)
     .maybeSingle();
 
   if (!ctrlData) {
-    return c.json({ error: "Target controller no longer exists." }, 404);
+    await releasePairingClaim(db, attempt, "target_unavailable");
+    return pairingError(
+      c,
+      404,
+      "target_unavailable",
+      "The board this pairing code belongs to is no longer available. Reopen the project or controller in HomecoreOS and generate a new code."
+    );
   }
 
   const targetPurpose =
     (ctrlData as { board_purpose?: string | null }).board_purpose ?? "smart_home";
   const reportedFamily = input.firmwareFamily?.trim().toLowerCase() ?? null;
+
+  // Known firmware/target mismatches are *pre-validation* failures: the board is
+  // simply the wrong image for the record, nothing was provisioned, and the user
+  // can fix it and retry with the same code.
   if (targetPurpose === "project" && reportedFamily && reportedFamily !== "homecoreos-access") {
-    return c.json(
-      {
-        error:
-          "This project board requires dedicated HomecoreOS-Access firmware; standard smart-device firmware cannot be paired to Attendly.",
-      },
-      400
+    await releasePairingClaim(db, attempt, "incompatible_firmware");
+    return pairingError(
+      c,
+      400,
+      "incompatible_firmware",
+      "This project board requires dedicated HomecoreOS-Access firmware; standard smart-device firmware cannot be paired to Attendly. The pairing code was not used."
     );
   }
   if (targetPurpose !== "project" && reportedFamily === "homecoreos-access") {
-    return c.json(
-      {
-        error:
-          "HomecoreOS-Access project firmware cannot be paired to a standard smart-home board.",
-      },
-      400
+    await releasePairingClaim(db, attempt, "incompatible_firmware");
+    return pairingError(
+      c,
+      400,
+      "incompatible_firmware",
+      "HomecoreOS-Access project firmware cannot be paired to a standard smart-home board. The pairing code was not used."
     );
   }
 
@@ -2547,12 +2683,12 @@ async function handlePairOrRecover(
         dedupKey: `sec:dup_id:${(dupByIdentity as { id: string }).id}`,
         dedupWindowSeconds: 600,
       });
-      return c.json(
-        {
-          error:
-            "This controller hardware identity is already actively paired to another controller slot. Delete or unpair the active controller first.",
-        },
-        409
+      await releasePairingClaim(db, attempt, "identity_conflict");
+      return pairingError(
+        c,
+        409,
+        "identity_conflict",
+        "This controller hardware identity is already actively paired to another controller slot. Delete or unpair the active controller first; the pairing code was not used."
       );
     }
   }
@@ -2583,12 +2719,12 @@ async function handlePairOrRecover(
         dedupKey: `sec:dup_mac:${(dupByMac as { id: string }).id}`,
         dedupWindowSeconds: 600,
       });
-      return c.json(
-        {
-          error:
-            "A controller with this hardware UID is already actively paired. Remove or move it to Trash before pairing it again.",
-        },
-        409
+      await releasePairingClaim(db, attempt, "identity_conflict");
+      return pairingError(
+        c,
+        409,
+        "identity_conflict",
+        "A controller with this hardware UID is already actively paired. Remove or move it to Trash before pairing it again; the pairing code was not used."
       );
     }
   }
@@ -2620,19 +2756,30 @@ async function handlePairOrRecover(
   const mqttPassword = generateRandomToken(24);
   const deviceApiToken = generateRandomToken(32);
   const deviceTokenHash = await sha256Hex(deviceApiToken);
-  const topicPrefix = buildControllerTopicPrefix(accountId, boardInstanceId);
+  const topicPrefix = buildControllerTopicPrefix(attempt.accountId, boardInstanceId);
+  const accountId = attempt.accountId;
 
-  let emqxSynced = false;
-  if (isEmqxConfigured(c.env ?? {})) {
-    const emqx = new EmqxClient(c.env!, deps.emqxFetch);
+  // From here on the attempt provisions credentials: a failure is no longer a
+  // clean pre-validation rejection, and the code must stay consumed.
+  attempt.consumed = true;
+
+  const emqx = new EmqxClient(c.env!, deps.emqxFetch);
+  try {
     await emqx.provisionControllerCredentials({
       accountId,
       boardInstanceId,
       username: mqttUsername,
       password: mqttPassword,
     });
-    emqxSynced = true;
+  } catch {
+    return pairingError(
+      c,
+      503,
+      "broker_provision_failed",
+      "The board's credential could not be provisioned on the MQTT broker. The pairing code was used; generate a new one once the broker is reachable."
+    );
   }
+  const emqxSynced = true;
 
   const now = new Date().toISOString();
 
@@ -2734,14 +2881,9 @@ async function handlePairOrRecover(
       : `${pairedRoleLabel} "${(ctrlData as { name: string }).name}" paired and provisioned on EMQX`,
   });
 
-  const cfgStatus = inspectConfiguration(c.env ?? {});
-  let brokerHost = "";
-  let tlsPort = 8883;
-  if (cfgStatus.emqxReady) {
-    const emqxCfg = requireEmqxConfig(c.env!);
-    brokerHost = emqxCfg.brokerHost;
-    tlsPort = emqxCfg.tlsPort;
-  }
+  const emqxCfg = requireEmqxConfig(env);
+  const brokerHost = emqxCfg.brokerHost;
+  const tlsPort = emqxCfg.tlsPort;
 
   const builtConfig = await buildConsolidatedControllerConfig(
     db,
@@ -2853,6 +2995,8 @@ async function handlePairOrRecover(
   return c.json({
     board_instance_id: boardInstanceId,
     account_id: accountId,
+    board_purpose: targetPurpose,
+    board_paired_at: now,
     broker_host: brokerHost,
     tls_port: tlsPort,
     mqtt_username: mqttUsername,
