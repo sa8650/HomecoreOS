@@ -140,6 +140,35 @@ jobs:
             cd build
             esptool.py --chip "${{ matrix.chip_family }}" merge_bin -o homecoreos-access-usb-factory.bin "@flash_args"
 
+      # The main firmware workflow already republishes compiler errors as
+      # check annotations; Access did not, so a red Access matrix showed only
+      # "process completed with exit code 2" and the real `error:` line was
+      # buried in a log attached to a Docker-based job.
+      - name: Report Access firmware build errors
+        if: failure()
+        shell: bash
+        run: |
+          LOG="${{ github.workspace }}/firmware/access/build.log"
+          if [ ! -f "${LOG}" ]; then
+            echo "::error::No build log was written to ${LOG}; listing firmware/access instead."
+            ls -la "${{ github.workspace }}/firmware/access" || true
+            exit 0
+          fi
+          BOARD="${{ matrix.board_slug }}"
+          {
+            echo "### Access build failure — ${BOARD}"
+            echo '```'
+            grep -aE "error:|CMake Error|FAILED:|undefined reference|ninja: build stopped" "${LOG}" \
+              | head -n 25 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          tail -n 60 "${LOG}" || true
+          grep -aE "error:|CMake Error|FAILED:|undefined reference|ninja: build stopped" "${LOG}" \
+            | head -n 25 \
+            | while IFS= read -r line; do
+                echo "::error::$(printf "%s" "${line}" | tr -d "\r" | cut -c1-900)"
+              done
+
       - name: Package HomecoreOS-Access release artifacts
         shell: bash
         run: |
