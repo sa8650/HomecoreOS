@@ -1,6 +1,7 @@
 #include "homecore_config.h"
 #include "pairing_logic.h"
 #include "role_runtime.h"
+#include "runtime_health.h"
 #include "sdkconfig.h"
 
 #include <stdio.h>

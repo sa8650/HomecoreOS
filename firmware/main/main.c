@@ -1,6 +1,7 @@
 #include "homecore_config.h"
 #include "recovery_console.h"
 #include "recovery_logic.h"
+#include "runtime_health.h"
 #include "role_runtime.h"
 #include "sensor_drivers.h"
 

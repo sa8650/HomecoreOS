@@ -21,6 +21,7 @@
 #include "rc522_driver.h"
 #include "recovery_console.h"
 #include "recovery_logic.h"
+#include "runtime_health.h"
 
 #if !HC_BOARD_HAS_WIFI || !HC_BOARD_HAS_MQTT
 #error "HomecoreOS-Access requires a board profile with native Wi-Fi and direct MQTT support."

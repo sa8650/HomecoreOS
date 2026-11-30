@@ -116,8 +116,10 @@ def verify_access_tree() -> list[str]:
     # Every shared source that is compiled into a firmware component must be
     # listed. A source file that exists but is not in SRCS compiles to nothing,
     # which only surfaces as an "undefined reference" at the very last link
-    # step of every Wi-Fi target — expensive, and easy to miss because the
-    # ESP32-H2 build (no Wi-Fi code paths) still links cleanly.
+    # step of every board build — expensive, and easily missed because no host
+    # test links the real component. (`verify_firmware_includes.py` covers the
+    # sibling failure: a source that *is* compiled but cannot see the
+    # declaration of what it calls.)
     for component_dir in (REPO / "firmware/main", ACCESS_DIR / "main"):
         cmake = component_dir / "CMakeLists.txt"
         if not cmake.exists():
