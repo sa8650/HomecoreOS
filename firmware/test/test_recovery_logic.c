@@ -324,11 +324,20 @@ static void test_espnow_repair_is_a_non_destructive_action(void) {
     hc_recovery_snapshot_t snap;
     hc_rec_snapshot_init(&snap);
     // A relink is an ordinary repair: no BOOT press and no confirmation needed,
-    // even on a board sitting in normal mode.
+    // even on a board sitting in normal mode — but only on a board that has
+    // an ESP-NOW radio at all.
     snprintf(snap.mode, sizeof(snap.mode), "normal");
+    snap.espnow_supported = true;
     char reason[160];
     assert(hc_rec_action_allowed(&snap, HC_REC_ACTION_ESPNOW, false, reason, sizeof(reason)) == true);
     assert(hc_rec_action_allowed(&snap, HC_REC_ACTION_RESTART, false, reason, sizeof(reason)) == true);
+
+    // A board without an ESP-NOW radio (every HomecoreOS-Access reader, which
+    // connects directly over Wi-Fi/MQTT) must refuse the repair instead of
+    // pretending to re-link Nodes.
+    snap.espnow_supported = false;
+    assert(hc_rec_action_allowed(&snap, HC_REC_ACTION_ESPNOW, false, reason, sizeof(reason)) == false);
+    assert(strstr(reason, "ESP-NOW") != NULL);
     // Re-pairing and factory reset still require physical recovery mode.
     assert(hc_rec_action_allowed(&snap, HC_REC_ACTION_PAIR, false, reason, sizeof(reason)) == false);
     assert(strstr(reason, "BOOT") != NULL);

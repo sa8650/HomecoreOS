@@ -33,15 +33,6 @@ config HOMECORE_BOOT_BUTTON_GPIO
     help
         Active-low BOOT / Recovery GPIO pin on this development board.
 
-config HOMECORE_ROLE_DEFAULT
-    string "Default transport mode"
-    default "controller"
-
-config HOMECORE_ESPNOW_CHANNEL
-    int "Reserved channel compatibility field"
-    range 0 13
-    default 0
-
 config HOMECORE_FLASH_SIZE_MB
     int "Target SPI Flash Size (MB)"
     range 2 64

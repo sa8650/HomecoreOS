@@ -150,13 +150,6 @@ void hc_mqtt_publish_config_ack(uint32_t revision, const char *hash) {
     cJSON_free(payload);
 }
 
-int hc_access_mqtt_publish_project_event(const char *json_payload) {
-    if (!s_client || !s_mqtt_connected || !s_cfg || !json_payload) return -1;
-    char topic[224];
-    snprintf(topic, sizeof(topic), "%s/project/event", s_cfg->topic_prefix);
-    return esp_mqtt_client_publish(s_client, topic, json_payload, 0, 1, 0);
-}
-
 static void handle_project_command(const char *data, int len) {
     if (!data || len <= 0) return;
     cJSON *root = cJSON_ParseWithLength(data, (size_t)len);

@@ -233,9 +233,11 @@ const heartbeatSchema = z
     rev: z.number().int().min(0).optional(),
     driverManifestHash: z.string().trim().max(128).optional(),
     dmh: z.string().trim().max(128).optional(),
-    // Unified Controller / Node role reporting
-    boardRole: z.enum(["controller", "node"]).optional(),
-    role: z.enum(["controller", "node"]).optional(),
+    // Unified Controller / Node role reporting. HomecoreOS-Access readers
+    // report "access": they are dedicated project terminals, never
+    // Controllers or Nodes, and the stored role remains authoritative.
+    boardRole: z.enum(["controller", "node", "access"]).optional(),
+    role: z.enum(["controller", "node", "access"]).optional(),
     commMode: z.enum(["espnow", "wifi_mqtt", "offline"]).optional(),
     cm: z.enum(["espnow", "wifi_mqtt", "offline"]).optional(),
     linkState: z

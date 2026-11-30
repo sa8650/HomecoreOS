@@ -64,6 +64,7 @@ esp_err_t hc_wifi_start(homecore_config_t *cfg, bool allow_ap_portal) {
 #else
 
 #include "esp_wifi.h"
+#include "portal_form_logic.h"
 #include "recovery_console.h"
 #include "recovery_logic.h"
 #include "url_normalize.h"
@@ -257,7 +258,150 @@ static void apply_sta_config_and_connect(const homecore_config_t *cfg) {
     }
 }
 
+/**
+ * True for the dedicated HomecoreOS-Access (Attendly) firmware family.
+ *
+ * The same shared portal serves two page profiles: the standard Controller
+ * setup page and the Attendly Reader page. The profile is selected by the
+ * firmware family the image was built for — never by user input — so an
+ * Attendly board can never render Controller wording (or vice versa).
+ */
+static bool portal_is_access(void) {
+    return strcmp(HOMECORE_FIRMWARE_FAMILY, "homecoreos-access") == 0;
+}
+
+/**
+ * Live-status script shared by the Attendly setup page and its post-save
+ * page. It polls the recovery snapshot and maps the board's provisioning
+ * stage onto the Attendly connection stages. Setup is only reported as
+ * complete when the board is verified (paired + MQTT authenticated +
+ * Worker heartbeat); submitting the form is never reported as success.
+ * No secret is ever rendered: the snapshot carries only status facts.
+ */
+#define HC_ACCESS_STATUS_JS \
+    "<script>" \
+    "function hcStage(t){var s=t.provisioning_stage||'';" \
+    "if(s==='verified'||(t.paired&&t.mqtt_connected&&t.backend_ok))return 'Connected \\u2014 Attendly reader is set up and verified by HomecoreOS.';" \
+    "if(s==='wifi_failed')return 'Connecting to Wi-Fi failed: '+(t.wifi_last_error||'the board could not join the network')+'. Check the network name and password, then save again.';" \
+    "if(s==='wifi_connecting')return 'Connecting to Wi-Fi\\u2026';" \
+    "if(s==='pairing')return 'Authorizing Attendly project\\u2026';" \
+    "if(s==='mqtt_connecting')return 'Connecting to MQTT\\u2026';" \
+    "if(s==='mqtt_failed')return 'Connecting to MQTT failed: '+(t.mqtt_last_error||'MQTT authentication failed')+'. The pairing code was accepted; check the network and retry.';" \
+    "if(s==='backend_verifying')return 'Verifying board with HomecoreOS\\u2026';" \
+    "if(s==='backend_failed')return 'Verifying board failed: '+(t.pairing_message||'HomecoreOS has not confirmed the board yet')+'.';" \
+    "if(t.wifi_connected)return 'Connecting to HomecoreOS\\u2026';" \
+    "return 'Waiting for Wi-Fi details\\u2026';}" \
+    "function hcShow(t){var m='<strong>'+hcStage(t)+'</strong><br>Wi-Fi: '+(t.wifi_connected?'connected':'down')+(t.ip?' ('+t.ip+')':'')+' \\u00b7 MQTT: '+(t.mqtt_connected?'connected':'down')+' \\u00b7 '+(t.paired?'paired':'not paired');" \
+    "if(t.pairing_failing){m+='<br><strong>Authorizing failed at '+t.pairing_stage+'</strong> (HTTP '+t.pairing_http_status+'). '+(t.pairing_message||'');" \
+    "m+=t.pairing_code_cleared?' <em>This code was refused permanently; generate a new one in HomecoreOS.</em>':' <em>The code was kept; retrying automatically.</em>';}" \
+    "var e=document.getElementById('hcst');if(e)e.innerHTML=m;" \
+    "var i=document.getElementById('hcinfo');if(i)i.innerHTML='Firmware v'+(t.fw_version||'?')+' \\u00b7 Board: '+(t.board_slug||'?')+' \\u00b7 Stage: '+(t.provisioning_stage||'unknown');" \
+    "var b=document.getElementById('hcrt');if(b)b.disabled=!t.pairing_retry_supported;}" \
+    "function hcPoll(){fetch('/api/recovery',{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){if(j&&j.status)hcShow(j.status);}).catch(function(){});}" \
+    "function hcRetry(){fetch('/api/recovery',{method:'POST',headers:{'Content-Type':'application/json'},body:'{\\\"command\\\":\\\"HC REPAIR {\\\\\\\"action\\\\\\\":\\\\\\\"retry_pairing\\\\\\\"}\\\"}'}).then(hcPoll).catch(function(){});}" \
+    "var rb=document.getElementById('hcrt');if(rb)rb.onclick=hcRetry;hcPoll();setInterval(hcPoll,3000);" \
+    "</script>"
+
+static esp_err_t portal_get_handler_access(httpd_req_t *req) {
+    char uid[24];
+    hc_wifi_get_mac_uid(uid, sizeof(uid));
+
+    const bool is_paired = s_cfg_ref && s_cfg_ref->paired;
+
+    char ssid_esc[192];
+    hc_html_escape(s_cfg_ref ? s_cfg_ref->wifi_ssid : "", ssid_esc, sizeof(ssid_esc));
+
+    /* The URL field is only shown when the board has no valid stored
+     * default (same rule the form validator enforces). */
+    hc_portal_form_input_t probe_in;
+    memset(&probe_in, 0, sizeof(probe_in));
+    probe_in.is_access = true;
+    probe_in.is_paired = is_paired;
+    probe_in.stored_backend_url = s_cfg_ref ? s_cfg_ref->backend_url : "";
+    hc_portal_form_decision_t probe;
+    hc_portal_evaluate_form(&probe_in, &probe);
+    const bool show_url = probe.show_url_field;
+
+    const size_t page_cap = 9216;
+    char *page = calloc(1, page_cap);
+    if (!page) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_FAIL;
+    }
+
+    /* One form, one action: Save & Connect. An unpaired reader asks for
+     * Wi-Fi + the Attendly project pairing code; a paired reader in repair
+     * asks for Wi-Fi only (the pairing code field stays optional so a
+     * Wi-Fi change never forces a re-pair). */
+    const int page_len = snprintf(
+        page,
+        page_cap,
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Attendly Reader Setup</title>"
+        "<style>body{font-family:sans-serif;max-width:460px;margin:1.5rem auto;padding:1rem;background:#0a0a0a;color:#fafafa}"
+        "input,select,button{width:100%%;padding:.65rem;margin:.3rem 0 .8rem;border-radius:10px;border:1px solid #333;box-sizing:border-box}"
+        "input,select{background:#171717;color:#fff}button{background:#2563eb;color:#fff;font-weight:700;cursor:pointer;border:none}"
+        ".card{background:#121212;border:1px solid #262626;border-radius:16px;padding:1.25rem}"
+        ".meta{font-size:12px;color:#94a3b8;margin-bottom:1rem}</style></head><body>"
+        "<div class='card'><h2>Attendly Reader Setup</h2>"
+        "<p class='meta'>UID: <code>%s</code> &middot; Firmware v%s<br>"
+        "Board: <code>%s</code> (%s)<br>"
+        "Pairing: <strong>%s</strong> &middot; Wi-Fi: <strong>%s</strong></p>"
+        "<form method='post' action='/provision'>"
+        "<label>Wi-Fi network name<input name='ssid' maxlength='63'%s value='%s' placeholder='HomeNetwork'></label>"
+        "<label>Wi-Fi password<input name='password' type='password' maxlength='63' placeholder='%s'></label>"
+        "<label>%s<input name='pair_code' maxlength='6'%s pattern='[0-9]{6}' placeholder='123456'></label>"
+        "%s"
+        "<input type='hidden' name='mode' value='wifi_only'>"
+        "<button type='submit'>Save &amp; Connect</button>"
+        "<p class='meta'>%s</p>"
+        "</form>"
+        "<hr style='border-color:#262626;margin:1.25rem 0'>"
+        "<h3 style='margin:0 0 .5rem'>Connection</h3>"
+        "<div id='hcst' class='meta'>Checking&hellip;</div>"
+        "<div id='hcinfo' class='meta'></div>"
+        "<button type='button' id='hcrt' disabled>Retry pairing now</button>"
+        "<p class='meta'>A retry reuses the code already stored on this board. If the code was refused permanently, generate a new one in HomecoreOS first.</p>"
+        HC_ACCESS_STATUS_JS
+        "</div></body></html>",
+        uid,
+        hc_get_runtime_fw_version(),
+        HOMECORE_BOARD_SLUG,
+        CONFIG_IDF_TARGET,
+        is_paired ? "Paired (Preserved)" : "Unpaired",
+        s_connected ? "Connected" : (strlen(s_last_wifi_error) > 0 ? s_last_wifi_error : "Disconnected"),
+        is_paired ? "" : " required",
+        ssid_esc,
+        (s_cfg_ref && strlen(s_cfg_ref->wifi_pass) > 0) ? "Leave blank to keep the saved password" : "Wi-Fi password",
+        is_paired
+            ? "New pairing code (only to re-pair this reader; leave blank to keep Attendly pairing)"
+            : "Attendly project pairing code (from the HomecoreOS website)",
+        is_paired ? "" : " required",
+        show_url
+            ? "<label>HomecoreOS website URL<input name='backend_url' required placeholder='https://your-worker.workers.dev' value=''></label>"
+            : "",
+        is_paired
+            ? "Saving updates Wi-Fi and reconnects. Your Attendly project, board identity and MQTT credentials are kept."
+            : "Saving connects this reader to Wi-Fi, authorizes the Attendly project with the pairing code, then connects to HomecoreOS over MQTT. Setup is only complete when HomecoreOS verifies the board \\u2014 watch the status below."
+    );
+    if (page_len < 0 || (size_t)page_len >= page_cap) {
+        ESP_LOGE(TAG, "Attendly setup page exceeded its %u-byte buffer", (unsigned)page_cap);
+        free(page);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Page too large");
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "text/html");
+    esp_err_t res = httpd_resp_sendstr(req, page);
+    free(page);
+    return res;
+}
+
 static esp_err_t portal_get_handler(httpd_req_t *req) {
+    if (portal_is_access()) {
+        return portal_get_handler_access(req);
+    }
     char uid[24];
     hc_wifi_get_mac_uid(uid, sizeof(uid));
 
@@ -398,19 +542,40 @@ static esp_err_t portal_post_handler(httpd_req_t *req) {
         extract_form_field(buf, "pair_code", pair_code, sizeof(pair_code));
         extract_form_field(buf, "phys_confirm", phys_confirm, sizeof(phys_confirm));
 
-        const bool is_recover = (strcmp(mode, "recover") == 0);
-        const bool has_code = (strlen(pair_code) == 6);
+        /* One validation/classification for both page profiles (and the same
+         * rules BLE provisioning follows): the portal never invents its own
+         * idea of what a valid submission is. */
+        hc_portal_form_input_t form_in;
+        memset(&form_in, 0, sizeof(form_in));
+        form_in.is_access = portal_is_access();
+        form_in.is_paired = s_cfg_ref->paired;
+        form_in.physical_confirmed = s_cfg_ref->physical_confirmed;
+        form_in.mode = mode;
+        form_in.ssid = ssid;
+        form_in.password = pass;
+        form_in.backend_url = backend;
+        form_in.pair_code = pair_code;
+        form_in.phys_confirm = phys_confirm;
+        form_in.stored_backend_url = s_cfg_ref->backend_url;
+        hc_portal_form_decision_t decision;
+        hc_portal_evaluate_form(&form_in, &decision);
 
-        if (is_recover && !s_cfg_ref->physical_confirmed && strcmp(phys_confirm, "1") != 0) {
+        if (!decision.ok) {
+            /* The error text is a fixed string from the validator (never
+             * user input), so it is safe to embed in the page. */
+            char err_page[640];
+            snprintf(
+                err_page,
+                sizeof(err_page),
+                "<!doctype html><body style='font-family:sans-serif;padding:2rem;background:#0a0a0a;color:#fafafa'>"
+                "<h2>Settings not saved</h2>"
+                "<p>%.120s</p>"
+                "<p><a href='/' style='color:#60a5fa'>Back to Setup</a></p></body></html>",
+                decision.error
+            );
             httpd_resp_set_status(req, "400 Bad Request");
             httpd_resp_set_type(req, "text/html");
-            httpd_resp_sendstr(
-                req,
-                "<!doctype html><body style='font-family:sans-serif;padding:2rem;background:#0a0a0a;color:#fafafa'>"
-                "<h2>Physical Confirmation Required</h2>"
-                "<p>Check the physical access confirmation box or hold the BOOT/Recovery button for 3 seconds before re-pairing.</p>"
-                "<p><a href='/' style='color:#60a5fa'>Back to Setup</a></p></body></html>"
-            );
+            httpd_resp_sendstr(req, err_page);
             return ESP_OK;
         }
 
@@ -423,8 +588,8 @@ static esp_err_t portal_post_handler(httpd_req_t *req) {
         }
         if (strlen(backend) > 0) {
             /* Stored canonical: no trailing slash, scheme supplied when the user
-             * typed a bare host. A value that normalises to nothing keeps the
-             * previously stored URL instead of breaking the board. */
+             * typed a bare host. The validator already proved this value
+             * normalises, so the stored value is always usable. */
             char normalized[192];
             if (hc_normalize_backend_url(backend, normalized, sizeof(normalized))) {
                 hc_copy_str(s_cfg_ref->backend_url, sizeof(s_cfg_ref->backend_url), normalized);
@@ -434,17 +599,18 @@ static esp_err_t portal_post_handler(httpd_req_t *req) {
         }
         hc_copy_str(s_cfg_ref->prov_transport, sizeof(s_cfg_ref->prov_transport), "softap");
 
-        if (has_code && strcmp(mode, "wifi_only") != 0) {
+        if (decision.is_pair) {
             // Pairing or recovery re-pairing: keep identity_key intact!
             hc_copy_str(s_cfg_ref->pending_pair_code, sizeof(s_cfg_ref->pending_pair_code), pair_code);
             s_cfg_ref->paired = false;
-            s_cfg_ref->recovery_mode = is_recover;
+            s_cfg_ref->recovery_mode = decision.is_recover;
             if (strcmp(phys_confirm, "1") == 0 && !s_cfg_ref->physical_confirmed) {
                 s_cfg_ref->physical_confirmed = true;
                 hc_copy_str(s_cfg_ref->confirm_method, sizeof(s_cfg_ref->confirm_method), "local_portal");
             }
         }
-        // Note: wifi_only preserves s_cfg_ref->paired, mqtt_*, device_api_token, identity_key, and local IO rules!
+        // Note: a repair (wifi_only) preserves s_cfg_ref->paired, mqtt_*,
+        // device_api_token, identity_key, and local IO rules!
 
         hc_nvs_save_config(s_cfg_ref);
         apply_sta_config_and_connect(s_cfg_ref);
@@ -452,14 +618,37 @@ static esp_err_t portal_post_handler(httpd_req_t *req) {
     }
 
     httpd_resp_set_type(req, "text/html");
-    httpd_resp_sendstr(
-        req,
-        "<!doctype html><html><body style='font-family:sans-serif;padding:2rem;background:#0a0a0a;color:#fafafa'>"
-        "<h2>Saved. Restarting the connection&hellip;</h2>"
-        "<p>Wi-Fi, the HomecoreOS website URL and any pairing/recovery code were saved. These are settings only &mdash; the board is not paired yet. It is reconnecting now and will re-join HomecoreOS with its existing board ID; devices, rooms, sensors, switches, Nodes and local automations are untouched.</p>"
-        "<p>This temporary Wi-Fi network closes by itself once HomecoreOS confirms the board. You can disconnect from it now.</p>"
-        "</body></html>"
-    );
+    if (portal_is_access()) {
+        /* Saving is not success: keep this page open and polling until the
+         * cloud verifies the board (paired + MQTT + Worker heartbeat). */
+        httpd_resp_sendstr(
+            req,
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Attendly Reader Setup</title>"
+            "<style>body{font-family:sans-serif;max-width:460px;margin:1.5rem auto;padding:1rem;background:#0a0a0a;color:#fafafa}"
+            "button{width:100%;padding:.65rem;margin:.3rem 0 .8rem;border-radius:10px;border:none;background:#2563eb;color:#fff;font-weight:700;cursor:pointer}"
+            ".card{background:#121212;border:1px solid #262626;border-radius:16px;padding:1.25rem}"
+            ".meta{font-size:12px;color:#94a3b8;margin-bottom:1rem}</style></head><body>"
+            "<div class='card'><h2>Saving &amp; connecting&hellip;</h2>"
+            "<p class='meta'>Settings are saved on the board. This reader is now connecting to Wi-Fi and HomecoreOS &mdash; setup is only complete when HomecoreOS verifies the board. Keep this page open.</p>"
+            "<div id='hcst' class='meta'>Connecting&hellip;</div>"
+            "<div id='hcinfo' class='meta'></div>"
+            "<button type='button' id='hcrt' disabled>Retry pairing now</button>"
+            "<p class='meta'><a href='/' style='color:#60a5fa'>Back to setup form</a></p>"
+            HC_ACCESS_STATUS_JS
+            "</div></body></html>"
+        );
+    } else {
+        httpd_resp_sendstr(
+            req,
+            "<!doctype html><html><body style='font-family:sans-serif;padding:2rem;background:#0a0a0a;color:#fafafa'>"
+            "<h2>Saved. Restarting the connection&hellip;</h2>"
+            "<p>Wi-Fi, the HomecoreOS website URL and any pairing/recovery code were saved. These are settings only &mdash; the board is not paired yet. It is reconnecting now and will re-join HomecoreOS with its existing board ID; devices, rooms, sensors, switches, Nodes and local automations are untouched.</p>"
+            "<p>This temporary Wi-Fi network closes by itself once HomecoreOS confirms the board. You can disconnect from it now.</p>"
+            "</body></html>"
+        );
+    }
 
     // The supervisor closes temporary interfaces only after cloud verification.
     return ESP_OK;

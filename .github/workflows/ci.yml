@@ -47,6 +47,13 @@ jobs:
           # on the host instead of only on hardware.
           gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_pairing_logic.c firmware/main/pairing_logic.c -o /tmp/test_pairing_logic
           /tmp/test_pairing_logic
+          # Local setup-page form validation shared by the Controller and
+          # Attendly Reader portal profiles (long values, URL handling,
+          # repair-vs-pair classification, physical-proof gating).
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/main \
+            firmware/test/test_portal_form_logic.c firmware/main/portal_form_logic.c \
+            firmware/main/url_normalize.c -o /tmp/test_portal_form_logic
+          /tmp/test_portal_form_logic
           gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_recovery_logic.c firmware/main/recovery_logic.c -o /tmp/test_recovery_logic
           /tmp/test_recovery_logic
       - name: Run test suites

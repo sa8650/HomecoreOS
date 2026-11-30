@@ -301,9 +301,13 @@ void hc_access_run_hardware_self_test(cJSON *out_report) {
     }
 }
 
-// ---------------- Standalone Project Role Runtime Bridge ----------------
-// HomecoreOS-Access boards always maintain direct Wi-Fi + TLS MQTT connectivity
-// and never participate in smart-home ESP-NOW Controller/Node meshing.
+// ---------------- Direct-cloud role bridge ----------------
+// HomecoreOS-Access is a dedicated attendance reader, not a smart-home
+// Controller or Node. It always connects directly (Wi-Fi station + TLS MQTT
+// to EMQX) and reports role "access" so it can never be mistaken for — or
+// converted into — a Controller/Node board. These stubs satisfy the shared
+// recovery/pairing code that links against the role interface; the Access
+// image never links the smart-home role runtime.
 
 bool hc_role_apply_snapshot(homecore_config_t *cfg, const char *snapshot_json) {
     (void)cfg;
@@ -314,7 +318,7 @@ bool hc_role_apply_snapshot(homecore_config_t *cfg, const char *snapshot_json) {
 void hc_role_fill_heartbeat(const homecore_config_t *cfg, cJSON *root) {
     (void)cfg;
     if (!root) return;
-    cJSON_AddStringToObject(root, "role", "controller");
+    cJSON_AddStringToObject(root, "role", "access");
     cJSON_AddStringToObject(root, "cm", "wifi_mqtt");
 }
 

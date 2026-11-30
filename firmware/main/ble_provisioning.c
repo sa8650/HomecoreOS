@@ -502,8 +502,13 @@ void hc_ble_prov_update_status(
     cJSON_AddBoolToObject(root, "ota_pending", snap.ota_pending);
     cJSON_AddBoolToObject(root, "has_wifi", HOMECORE_HAS_WIFI ? true : false);
     cJSON_AddBoolToObject(root, "has_ble", HOMECORE_HAS_BLE ? true : false);
-    cJSON_AddBoolToObject(root, "espnow_supported", snap.espnow_supported);
-    if (snap.espnow_link[0]) cJSON_AddStringToObject(root, "espnow_link", snap.espnow_link);
+    /* Attendly (HomecoreOS-Access) readers have no ESP-NOW radio: the field
+     * is omitted entirely so a BLE client can never offer an ESP-NOW repair
+     * for a board that connects directly over Wi-Fi/MQTT. */
+    if (strcmp(HOMECORE_FIRMWARE_FAMILY, "homecoreos-access") != 0) {
+        cJSON_AddBoolToObject(root, "espnow_supported", snap.espnow_supported);
+        if (snap.espnow_link[0]) cJSON_AddStringToObject(root, "espnow_link", snap.espnow_link);
+    }
     if (snap.backend_url[0]) cJSON_AddStringToObject(root, "backend_url", snap.backend_url);
     char *printed = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
