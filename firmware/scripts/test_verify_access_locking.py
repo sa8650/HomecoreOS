@@ -273,6 +273,104 @@ class CompilabilityTests(unittest.TestCase):
         self.assertEqual(findings, [])
 
 
+class FormatTruncationTests(unittest.TestCase):
+    """The third compile-error class: `-Werror=format-truncation`.
+
+    Both shapes below shipped and turned the whole 20-board matrix red.
+    """
+
+    def test_reports_a_batch_id_buffer_that_is_too_small(self) -> None:
+        # 8+1+8+1+4+1+4+1+6+6 = 46 characters; a 37-byte buffer truncates.
+        findings = verifier.check_format_truncation(
+            self._write(
+                """
+                static void f(void) {
+                    char batch_id[37];
+                    snprintf(batch_id, sizeof(batch_id), "%08lx-%08lx-%04lx-%04lx-%06lx%06lx",
+                             (unsigned long)esp_random(), (unsigned long)esp_random(),
+                             (unsigned long)(esp_random() & 0xFFFF),
+                             (unsigned long)(esp_random() & 0xFFFF),
+                             (unsigned long)(esp_random() & 0xFFFFFF),
+                             (unsigned long)(esp_random() & 0xFFFFFF));
+                }
+                """
+            )
+        )
+        self.assertTrue(any("batch_id[37]" in f.message for f in findings))
+
+    def test_accepts_the_corrected_batch_id(self) -> None:
+        findings = verifier.check_format_truncation(
+            self._write(
+                """
+                static void f(void) {
+                    char batch_id[47];
+                    snprintf(batch_id, sizeof(batch_id), "%08lx-%08lx-%04lx-%04lx-%06lx%06lx",
+                             (unsigned long)esp_random(), (unsigned long)esp_random(),
+                             (unsigned long)(esp_random() & 0xFFFF),
+                             (unsigned long)(esp_random() & 0xFFFF),
+                             (unsigned long)(esp_random() & 0xFFFFFF),
+                             (unsigned long)(esp_random() & 0xFFFFFF));
+                }
+                """
+            )
+        )
+        self.assertEqual(findings, [])
+
+    def test_reports_a_masked_byte_that_does_not_fit(self) -> None:
+        findings = verifier.check_format_truncation(
+            self._write(
+                """
+                static void f(unsigned ver) {
+                    char ver_hex[3];
+                    snprintf(ver_hex, sizeof(ver_hex), "0x%02X", (unsigned)(ver & 0xFFu));
+                }
+                """
+            )
+        )
+        self.assertTrue(any("ver_hex[3]" in f.message for f in findings))
+
+    def test_accepts_a_clamped_local_narrowed_by_division(self) -> None:
+        # This is the pattern the firmware now uses, and the only form the C
+        # compiler itself accepts.
+        findings = verifier.check_format_truncation(
+            self._write(
+                """
+                static void f(unsigned now_min) {
+                    char clock_buf[6];
+                    const unsigned clamped_min = now_min % 1440u;
+                    snprintf(clock_buf, sizeof(clock_buf), "%02u:%02u",
+                             clamped_min / 60u, clamped_min % 60u);
+                }
+                """
+            )
+        )
+        self.assertEqual(findings, [])
+
+    def test_does_not_flag_an_unknown_size_pointer_parameter(self) -> None:
+        # A helper formatting into `char *out` cannot be checked and GCC does not
+        # check it either; flagging it would make the rule unusable.
+        findings = verifier.check_format_truncation(
+            self._write(
+                """
+                static void f(unsigned minutes, char *out, size_t out_size) {
+                    snprintf(out, out_size, "%02u:%02u", minutes / 60u, minutes % 60u);
+                }
+                """
+            )
+        )
+        self.assertEqual(findings, [])
+
+    @staticmethod
+    def _write(body: str) -> Path:
+        tmp = TemporaryDirectory()
+        # Keep the directory alive for the life of the process; the verifier reads
+        # the file immediately.
+        FormatTruncationTests._tmp = getattr(FormatTruncationTests, "_tmp", []) + [tmp]
+        path = Path(tmp.name) / "access_main.c"
+        path.write_text(body, encoding="utf-8")
+        return path
+
+
 class MainTests(unittest.TestCase):
     def test_refuses_to_pass_when_the_lock_is_never_taken(self) -> None:
         """A vacuous pass is the failure mode this guards against."""

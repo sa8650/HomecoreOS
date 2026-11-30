@@ -500,7 +500,10 @@ static void sync_offline_queue(void) {
         return;
     }
 
-    char batch_id[37];
+    /* 8+1+8+1+4+1+4+1+6+6 = 46 characters plus the terminator. The old 37-byte
+     * buffer silently produced a corrupted batch id (and is a -Werror
+     * format-truncation error on ESP-IDF). */
+    char batch_id[47];
     snprintf(batch_id, sizeof(batch_id), "%08lx-%08lx-%04lx-%04lx-%06lx%06lx",
              (unsigned long)esp_random(), (unsigned long)esp_random(),
              (unsigned long)(esp_random() & 0xFFFF), (unsigned long)(esp_random() & 0xFFFF),

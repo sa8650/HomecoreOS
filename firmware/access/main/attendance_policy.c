@@ -216,8 +216,12 @@ static void flagged_check_in(
     char clock_buf[8];
     /* display_line2 is composed from the caller's time label below; the time
      * string is rebuilt here because this helper runs before it is needed. */
-    snprintf(clock_buf, sizeof(clock_buf), "%02u:%02u", (unsigned)(now_min / 60),
-             (unsigned)(now_min % 60));
+    /* Clamp into a local first: the compiler can then prove this 8-byte buffer
+     * is enough. An inline `% 1440u / 60u` does not give it that bound and is
+     * rejected under -Werror=format-truncation. */
+    const unsigned clamped_min = (unsigned)now_min % 1440u;
+    snprintf(clock_buf, sizeof(clock_buf), "%02u:%02u", clamped_min / 60u,
+             clamped_min % 60u);
 
     out->accepted = true;
     out->event = is_late ? HC_POLICY_EVENT_LATE_CHECK_IN : HC_POLICY_EVENT_CHECK_IN;

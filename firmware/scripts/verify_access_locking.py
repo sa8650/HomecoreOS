@@ -30,6 +30,10 @@ full 20-board matrix run to discover:
      declaration (an implicit declaration, which `-Werror` rejects).
   5. No array is compared against NULL (`-Werror=address`); the check is always
      true, and that is always a bug in the intent rather than the syntax.
+  6. No `snprintf` writes a literal format into a buffer too small for its
+     worst case (`-Werror=format-truncation`). Two of these shipped: a 6-byte
+     `hhmm` for a minutes-of-day value that can be 4 digits, and a 37-byte
+     `batch_id` for a format that produces 46 characters.
 
 The checks are deliberately syntactic rather than a full parser. Every rule maps
 to a mistake that has a plausible-looking shape, and the messages name the
@@ -316,6 +320,187 @@ def collect_array_members() -> set[str]:
     return members
 
 
+def clamped_locals(source: str) -> dict[str, int]:
+    """Locals whose value is provably bounded: `const unsigned x = expr % 1440u;`
+
+    This is the pattern the sources use, because it is also the only form the C
+    compiler will accept under `-Werror=format-truncation`: an inline
+    `% 1440u / 60u` in an argument list gives it no usable bound.
+    """
+    bounds: dict[str, int] = {}
+    for match in re.finditer(
+        r"\b(?:const\s+)?(?:unsigned|uint\w+_t|int|size_t)\s+(\w+)\s*=\s*"
+        r"[^;]*?%\s*(\d+)u?\s*;",
+        source,
+    ):
+        bounds[match.group(1)] = int(match.group(2)) - 1
+    for match in re.finditer(
+        r"\b(?:const\s+)?(?:unsigned|uint\w+_t|int|size_t)\s+(\w+)\s*=\s*"
+        r"[^;]*?&\s*0x([0-9A-Fa-f]+)u?\s*;",
+        source,
+    ):
+        bounds.setdefault(match.group(1), int(match.group(2), 16))
+    return bounds
+
+
+def worst_case_digits(
+    argument: str, conversion: str = "u", locals_bounds: dict[str, int] | None = None
+) -> int:
+    """Upper bound on the digits a printf integer argument can print.
+
+    GCC reasons about the *expression*, so `(unsigned)(x) % 1440u` is provably
+    4 digits while a bare `(unsigned)x` is not. Rather than pad buffers to hide
+    the uncertainty, the sources make the bound explicit and this mirrors it.
+    """
+    expr = argument.strip()
+    # A plain integer literal is its own bound (and has no `%` to parse).
+    if re.fullmatch(r"\d+[uUlL]*", expr):
+        literal = re.match(r"\d+", expr).group(0)
+        return len(literal)
+    bound: int | None = None
+    modulo = re.search(r"%\s*(\d+)u?\b", expr)
+    mask = re.search(r"&\s*0x([0-9A-Fa-f]+)u?\b", expr)
+    if modulo:
+        bound = int(modulo.group(1)) - 1
+    elif mask:
+        bound = int(mask.group(1), 16)
+    elif locals_bounds:
+        # `<clamped local>` or `<clamped local> / N`: division by N narrows the
+        # value, so the bound carries through.
+        local = re.fullmatch(
+            # The cast is optional: `clamped_min / 60u` has no type keyword, and
+            # requiring one silently skipped every real call site.
+            r"(?:\(?\s*(?:unsigned|int|size_t)\s*\)?)?\s*(\w+)"
+            r"(?:\s*/\s*(\d+)u?)?",
+            expr,
+        )
+        if local and local.group(1) in locals_bounds:
+            bound = locals_bounds[local.group(1)]
+            if local.group(2):
+                divisor = int(local.group(2))
+                if divisor > 1:
+                    bound //= divisor
+
+    if conversion in ("x", "X"):
+        if bound is None:
+            return 8
+        return max(1, (bound.bit_length() + 3) // 4)
+    if bound is None:
+        return 10
+    return len(str(bound))
+
+
+def worst_case_width(
+    spec: str, argument: str = "", locals_bounds: dict[str, int] | None = None
+) -> int | None:
+    """Worst-case printable width of one printf conversion spec."""
+    match = re.match(r"%([-+ #0]*)(\d*)(?:\.(\d+))?(?:hh|h|ll|l|z|j|t)?([diouxXcs%])", spec)
+    if not match:
+        return None
+    width, conversion = match.group(2), match.group(4)
+    if conversion == "%":
+        return 0
+    if conversion == "c":
+        return 1
+    if conversion == "s":
+        # A string with no precision can be arbitrarily long.
+        return None
+    digits = worst_case_digits(argument, conversion, locals_bounds)
+    # A `%02u` field pads to at least 2, but never widens beyond the value bound.
+    field_width = int(width) if width else 0
+    return max(min(field_width, digits), digits)
+
+
+def check_format_truncation(path: Path) -> list[Finding]:
+    """Flag `snprintf` calls whose literal format cannot fit the destination.
+
+    This one reads the raw source. The other checks blank out string literals so a
+    log message cannot look like code, but here the format string *is* the subject,
+    so stripping it would make the check match nothing and always pass.
+
+    Statements are scanned rather than lines, because a policy time is formatted
+    across three lines and the bounds that make it safe live in those arguments.
+    """
+    findings: list[Finding] = []
+    raw = path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+
+    declarations: dict[str, int] = {}
+    for line in lines:
+        for match in re.finditer(r"\bchar\s+(\w+)\s*\[\s*(\d+)\s*\]", line):
+            declarations[match.group(1)] = int(match.group(2))
+
+    locals_bounds = clamped_locals(raw)
+
+    # Join continuation lines so the argument list is visible in one string.
+    statements: list[tuple[int, str]] = []
+    buffer: list[str] = []
+    start_line = 0
+    for index, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not buffer and "snprintf" not in stripped:
+            continue
+        if not buffer:
+            start_line = index
+        buffer.append(stripped)
+        if stripped.endswith(";"):
+            statements.append((start_line, " ".join(buffer)))
+            buffer = []
+    if buffer:
+        statements.append((start_line, " ".join(buffer)))
+
+    call_re = re.compile(
+        r'snprintf\s*\(\s*(\w+)\s*,\s*sizeof\s*\(\s*\1\s*\)\s*,\s*'
+        r'"((?:[^"\\]|\\.)*)"\s*(?:,\s*(.*?))?\)\s*;'
+    )
+    spec_re = re.compile(r"%[-+ #0]*\d*(?:\.\d+)?(?:hh|h|ll|l|z|j|t)?[diouxXcs%]")
+
+    for line_number, statement in statements:
+        for match in call_re.finditer(statement):
+            buffer_name, fmt = match.group(1), match.group(2)
+            if buffer_name not in declarations:
+                continue
+            size = declarations[buffer_name]
+            arguments = [a.strip() for a in (match.group(3) or "").split(",")]
+            argument_index = 0
+            needed = 0
+            consumed = 0
+            unknown = False
+            while consumed < len(fmt):
+                if fmt[consumed] == "%":
+                    spec = spec_re.match(fmt, consumed)
+                    if not spec:
+                        unknown = True
+                        break
+                    argument = (
+                        arguments[argument_index]
+                        if argument_index < len(arguments)
+                        else ""
+                    )
+                    argument_index += 1
+                    width = worst_case_width(spec.group(0), argument, locals_bounds)
+                    if width is None:
+                        unknown = True
+                        break
+                    needed += width
+                    consumed = spec.end()
+                else:
+                    needed += 1
+                    consumed += 1
+            if unknown or needed + 1 <= size:
+                continue
+            findings.append(
+                Finding(
+                    path,
+                    line_number,
+                    f"`{buffer_name}[{size}]` cannot hold \"{fmt}\" (needs up to "
+                    f"{needed + 1} bytes); ESP-IDF rejects this with "
+                    f"-Werror=format-truncation.",
+                )
+            )
+    return findings
+
+
 def collect_pointer_names() -> set[str]:
     """Every name ever declared as `char *` anywhere in the access tree.
 
@@ -437,6 +622,7 @@ def collect_findings() -> list[Finding]:
         findings.extend(check_source(path))
         if path.suffix == ".c":
             findings.extend(check_compilability(path, tree_array_members, tree_pointer_names))
+            findings.extend(check_format_truncation(path))
     findings.extend(check_headers())
 
     # The same two compile-only error classes occur in the shared firmware, which

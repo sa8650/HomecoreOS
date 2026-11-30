@@ -272,6 +272,20 @@ bool hc_access_apply_bootstrap_json(const char *json, int64_t synced_at_unix) {
     return ok;
 }
 
+/**
+ * Formats minutes-of-day as "HH:MM".
+ *
+ * The value is clamped to 0..1439 before it is split, which is what lets the
+ * compiler prove a 6-byte destination is enough. `% 1440u / 60u` inside the
+ * argument list does not: the compiler sees the modulo applied to an unbounded
+ * unsigned and rejects the call under -Werror=format-truncation, so the bound has
+ * to be a real variable rather than an expression.
+ */
+static void hc_policy_format_hhmm(unsigned minutes, char *out, size_t out_size) {
+    const unsigned clamped = minutes % 1440u;
+    snprintf(out, out_size, "%02u:%02u", clamped / 60u, clamped % 60u);
+}
+
 /* Internal body: the caller must already hold `hc_access_lock()`. */
 static char *serialize_bootstrap_locked(void) {
     cJSON *root = cJSON_CreateObject();
@@ -287,23 +301,23 @@ static char *serialize_bootstrap_locked(void) {
     cJSON *policy = cJSON_AddObjectToObject(root, "policy");
     if (policy) {
         const hc_attendance_policy_t *p = &s_rt.offline.policy;
+        /* A minutes-of-day value is clamped to 0..1439 *before* splitting it into
+         * hours and minutes, so each field is provably 0..23 / 0..59 and a 6-byte
+         * "HH:MM" buffer is provably sufficient. Clamping inside the formatting
+         * expression instead (`x % 1440u / 60u`) does not give the compiler that
+         * bound, so it rejects the snprintf under -Werror=format-truncation. */
         char hhmm[6];
-        snprintf(hhmm, sizeof(hhmm), "%02u:%02u", p->check_in_open_min / 60,
-                 p->check_in_open_min % 60);
+        hc_policy_format_hhmm(p->check_in_open_min, hhmm, sizeof(hhmm));
         cJSON_AddStringToObject(policy, "checkInOpenTime", hhmm);
-        snprintf(hhmm, sizeof(hhmm), "%02u:%02u", p->check_in_close_min / 60,
-                 p->check_in_close_min % 60);
+        hc_policy_format_hhmm(p->check_in_close_min, hhmm, sizeof(hhmm));
         cJSON_AddStringToObject(policy, "checkInCloseTime", hhmm);
-        snprintf(hhmm, sizeof(hhmm), "%02u:%02u", p->work_start_min / 60,
-                 p->work_start_min % 60);
+        hc_policy_format_hhmm(p->work_start_min, hhmm, sizeof(hhmm));
         cJSON_AddStringToObject(policy, "workStartTime", hhmm);
-        snprintf(hhmm, sizeof(hhmm), "%02u:%02u", p->work_end_min / 60, p->work_end_min % 60);
+        hc_policy_format_hhmm(p->work_end_min, hhmm, sizeof(hhmm));
         cJSON_AddStringToObject(policy, "workEndTime", hhmm);
-        snprintf(hhmm, sizeof(hhmm), "%02u:%02u", p->check_out_open_min / 60,
-                 p->check_out_open_min % 60);
+        hc_policy_format_hhmm(p->check_out_open_min, hhmm, sizeof(hhmm));
         cJSON_AddStringToObject(policy, "checkOutOpenTime", hhmm);
-        snprintf(hhmm, sizeof(hhmm), "%02u:%02u", p->check_out_close_min / 60,
-                 p->check_out_close_min % 60);
+        hc_policy_format_hhmm(p->check_out_close_min, hhmm, sizeof(hhmm));
         cJSON_AddStringToObject(policy, "checkOutCloseTime", hhmm);
         cJSON_AddNumberToObject(policy, "lateGraceMinutes", p->late_grace_min);
         cJSON_AddNumberToObject(policy, "earlyDepartureGraceMinutes",
@@ -655,8 +669,8 @@ void hc_access_run_hardware_self_test(cJSON *out_report) {
     bool display_ok = (dtype == HC_DISPLAY_NONE) ? true : hc_access_display_is_ready();
 
     if (out_report) {
-        char ver_hex[8];
-        snprintf(ver_hex, sizeof(ver_hex), "0x%02X", ver);
+        char ver_hex[5];
+        snprintf(ver_hex, sizeof(ver_hex), "0x%02X", (unsigned)(ver & 0xFFu));
         cJSON_AddBoolToObject(out_report, "configured", configured);
         cJSON_AddBoolToObject(out_report, "rc522Ok", rc522_ok);
         cJSON_AddStringToObject(out_report, "rc522VersionHex", ver_hex);
