@@ -21,6 +21,7 @@
 #include "rc522_driver.h"
 #include "recovery_console.h"
 #include "recovery_logic.h"
+#include "runtime_health.h"
 
 #if !HC_BOARD_HAS_WIFI || !HC_BOARD_HAS_MQTT
 #error "HomecoreOS-Access requires a board profile with native Wi-Fi and direct MQTT support."
@@ -512,17 +513,22 @@ static void attempt_pairing_claim(uint32_t now_ms, const char *ip_str) {
     if (hc_ble_prov_is_active()) {
         const bool still_has_code = (strlen(s_config.pending_pair_code) == 6);
         const hc_pairing_diagnostics_t *diag = hc_pairing_get_diagnostics();
-        char msg[128];
+        /* Explicit precision, not just a bigger buffer: `diag->stage` is 40
+         * bytes and `diag->message` 128, so an unbounded "%s" pair cannot be
+         * proven to fit a fixed buffer and ESP-IDF compiles with
+         * -Werror=format-truncation. The tail of a long Worker sentence is
+         * worth losing; a failed build is not. */
+        char msg[224];
         if (still_has_code) {
             /* Name the failing stage: "did not accept yet" hid the difference
              * between a code the Worker refused transiently and a broker/network
              * problem the user could have fixed. */
-            snprintf(msg, sizeof(msg), "Not verified yet (%s): %s Retrying in %u s.",
+            snprintf(msg, sizeof(msg), "Not verified yet (%.39s): %.120s Retrying in %u s.",
                      (diag && diag->stage[0]) ? diag->stage : "pairing",
                      (diag && diag->message[0]) ? diag->message : "HomecoreOS did not answer.",
                      (unsigned)(backoff / 1000U));
         } else {
-            snprintf(msg, sizeof(msg), "%s",
+            snprintf(msg, sizeof(msg), "%.120s",
                      (diag && diag->message[0])
                          ? diag->message
                          : "Pairing code rejected or expired. Generate a new code in HomecoreOS.");

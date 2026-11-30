@@ -59,6 +59,11 @@ jobs:
           set -eu
           python3 firmware/scripts/verify_firmware_image.py --verify-board-overlays firmware/boards
           python3 firmware/scripts/verify_board_capabilities.py
+          # Every firmware C source must see a declaration for every project
+          # function it calls; otherwise the ESP-IDF build fails at link/compile
+          # time with an implicit-declaration error no host test can see.
+          python3 firmware/scripts/verify_firmware_includes.py
+          python3 -m unittest -v firmware/scripts/test_verify_firmware_includes.py
           # Every .c in firmware/main must be in the component SRCS: a source that
           # is present but unlisted compiles to nothing and only fails at the
           # final link of every Wi-Fi target.

@@ -1,6 +1,7 @@
 #include "homecore_config.h"
 #include "recovery_console.h"
 #include "recovery_logic.h"
+#include "runtime_health.h"
 #include "role_runtime.h"
 #include "sensor_drivers.h"
 
@@ -544,13 +545,17 @@ static void sync_cloud_and_report_state(char *telem_buf, size_t telem_cap, bool 
 static void notify_pairing_failure(const char *ip_str) {
     if (!hc_ble_prov_is_active()) return;
     const hc_pairing_diagnostics_t *diag = hc_pairing_get_diagnostics();
-    char msg[128];
+    /* Explicit precision: `stage` is 40 bytes and `message` 128, so unbounded
+     * "%s" pairs cannot be proven to fit a fixed buffer and ESP-IDF builds with
+     * -Werror=format-truncation. Losing the tail of a long Worker sentence is
+     * cheaper than a failed build. */
+    char msg[224];
     if (diag && diag->code_cleared) {
-        snprintf(msg, sizeof(msg), "%s",
+        snprintf(msg, sizeof(msg), "%.120s",
                  diag->message[0] ? diag->message
                                   : "HomecoreOS refused the pairing code. Generate a new one and retry.");
     } else if (diag && diag->failing) {
-        snprintf(msg, sizeof(msg), "Not paired yet (%s): %s The code was kept; retrying.",
+        snprintf(msg, sizeof(msg), "Not paired yet (%.39s): %.120s The code was kept; retrying.",
                  diag->stage[0] ? diag->stage : "pairing",
                  diag->message[0] ? diag->message : "HomecoreOS did not answer.");
     } else {

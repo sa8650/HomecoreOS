@@ -24,7 +24,12 @@ jobs:
         run: |
           python3 firmware/scripts/verify_board_capabilities.py
           python3 firmware/scripts/verify_access_firmware.py
+          # A project function called without the header that declares it is
+          # only an *implicit declaration* (and only fails under ESP-IDF), so the
+          # firmware build caught it and every host test did not. Fail fast here.
+          python3 firmware/scripts/verify_firmware_includes.py
           PYTHONPATH=firmware/scripts python3 -m unittest -v firmware/scripts/test_verify_access_firmware.py
+          PYTHONPATH=firmware/scripts python3 -m unittest -v firmware/scripts/test_verify_firmware_includes.py
       - name: Run firmware connectivity & HomecoreOS-Access host tests
         run: |
           gcc -Wall -Wextra -Werror -std=c11 firmware/test/test_connectivity_logic.c firmware/main/connectivity_logic.c -o /tmp/test_connectivity_logic
