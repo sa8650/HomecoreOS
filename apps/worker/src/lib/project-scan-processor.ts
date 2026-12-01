@@ -1118,11 +1118,16 @@ async function routeAssociationPendingTap(params: {
   }
 
   // --- Is the UID already registered in this project? ---------------------
+  // Only an ACTIVE card blocks reuse. A deactivated row (deleted/archived
+  // user, replaced badge) is history: it must keep existing for the audit
+  // trail without holding the UID hostage — the database's partial unique
+  // index agrees, uniqueness covers active rows only.
   const { data: uidRows } = await db
     .from("project_rfid_cards")
     .select("id,employee_id,status,card_uid")
     .eq("project_id", projectId)
     .eq("card_uid", normalizedUid)
+    .eq("status", "active")
     .is("deleted_at", null)
     .order("updated_at", { ascending: false });
 
@@ -1310,12 +1315,15 @@ export async function completeEnrollmentAssociation(params: {
   }
 
   // Re-check UID uniqueness at save time: registration may have happened via
-  // another session between detection and this click.
+  // another session between detection and this click. Same rule as live
+  // detection — only an ACTIVE card blocks the save; deactivated history
+  // (deleted user, replaced badge) releases the UID for reuse.
   const { data: uidRows } = await db
     .from("project_rfid_cards")
     .select("id,employee_id,status,card_uid")
     .eq("project_id", projectId)
     .eq("card_uid", normalizedUid)
+    .eq("status", "active")
     .is("deleted_at", null)
     .order("updated_at", { ascending: false });
   const alreadyRegistered = ((uidRows ?? []) as Array<{

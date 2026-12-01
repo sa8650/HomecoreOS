@@ -3286,17 +3286,43 @@ export function createProjectRoutes(): Hono<AppEnv> {
       if (!empRow) return c.json({ error: "Employee not found." }, 404);
       const emp = empRow as { id: string; full_name: string; employee_code: string };
 
+      // Deactivate the cards FIRST and verify the write. The half-state we
+      // must never leave behind is an archived user whose card still
+      // authorizes taps offline; if this fails, nothing has been changed and
+      // the operator can simply retry.
+      const { error: cardErr } = await db
+        .from("project_rfid_cards")
+        .update({ status: "deactivated", deactivated_at: nowIso })
+        .eq("project_id", projectId)
+        .eq("employee_id", employeeId)
+        .eq("status", "active");
+      if (cardErr) {
+        return c.json(
+          {
+            error:
+              cardErr.message ??
+              "Could not deactivate the employee's RFID card. The employee is unchanged.",
+          },
+          500
+        );
+      }
+
+      const { error: empErr } = await db
+        .from("project_employees")
+        .update({ status: "inactive", deleted_at: nowIso })
+        .eq("id", employeeId);
+      if (empErr) {
+        return c.json(
+          {
+            error:
+              empErr.message ??
+              "Could not archive the employee. Their cards are deactivated; retry to finish.",
+          },
+          500
+        );
+      }
+
       await Promise.all([
-        db
-          .from("project_employees")
-          .update({ status: "inactive", deleted_at: nowIso })
-          .eq("id", employeeId),
-        db
-          .from("project_rfid_cards")
-          .update({ status: "deactivated", deactivated_at: nowIso })
-          .eq("project_id", projectId)
-          .eq("employee_id", employeeId)
-          .eq("status", "active"),
         db.from("project_events").insert({
           account_id: auth.accountId,
           project_id: projectId,
@@ -4980,7 +5006,7 @@ export function createProjectRoutes(): Hono<AppEnv> {
 
     const { data: projRow } = await db
       .from("projects")
-      .select("id,timezone,settings,updated_at")
+      .select("id,timezone,settings,updated_at,board_instance_id")
       .eq("id", projectId)
       .eq("account_id", auth.accountId)
       .is("deleted_at", null)
@@ -4991,17 +5017,36 @@ export function createProjectRoutes(): Hono<AppEnv> {
       id: string;
       timezone: string;
       settings: Record<string, unknown> | null;
+      board_instance_id: string | null;
     };
     const policy = sanitizeAttendlyPolicy(row.settings);
     const version = currentPolicyVersion(row.settings);
     const fingerprint = computeAttendancePolicyFingerprint(policy);
 
-    const { data: history } = await db
-      .from("project_attendance_policy_versions")
-      .select("version,fingerprint,policy,created_at,changed_by")
-      .eq("project_id", projectId)
-      .order("version", { ascending: false })
-      .limit(25);
+    const [{ data: history }, { data: boardRow }] = await Promise.all([
+      db
+        .from("project_attendance_policy_versions")
+        .select("version,fingerprint,policy,created_at,changed_by")
+        .eq("project_id", projectId)
+        .order("version", { ascending: false })
+        .limit(25),
+      row.board_instance_id
+        ? db
+            .from("board_instances")
+            .select("status,mqtt_connected,pending_config_sync,last_config_published_at")
+            .eq("id", row.board_instance_id)
+            .eq("account_id", auth.accountId)
+            .is("deleted_at", null)
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+    ]);
+
+    const board = boardRow as {
+      status: string | null;
+      mqtt_connected: boolean | null;
+      pending_config_sync: boolean | null;
+      last_config_published_at: string | null;
+    } | null;
 
     return c.json({
       policy,
@@ -5010,6 +5055,14 @@ export function createProjectRoutes(): Hono<AppEnv> {
       timezone: row.timezone,
       workingDays: extractWorkingDays(row.settings),
       history: history ?? [],
+      // Where the assigned reader stands right now, so Settings can show the
+      // real synchronization state instead of a hopeful guess.
+      boardSync: {
+        assigned: Boolean(row.board_instance_id && board),
+        online: Boolean(board && (board.status === "online" || board.mqtt_connected === true)),
+        pendingConfigSync: Boolean(board?.pending_config_sync),
+        lastPublishedAt: board?.last_config_published_at ?? null,
+      },
     });
   });
 
@@ -5095,14 +5148,56 @@ export function createProjectRoutes(): Hono<AppEnv> {
         changedBy: auth.userId,
       });
 
-      if (changed && existing.board_instance_id) {
-        // Push the new policy + card cache to the board right away when it is
-        // connected; a board that is offline picks it up on reconnect.
-        await syncControllerConfigSnapshot(db, c.env ?? {}, deps, {
-          accountId: auth.accountId,
-          boardInstanceId: existing.board_instance_id,
-          reason: "explicit_sync",
-        });
+      // Push the new policy + card cache to the board right away when it is
+      // connected; a board that is offline picks it up on reconnect. The
+      // outcome is reported back to Settings so the operator sees whether the
+      // reader actually received the change — a failed push is surfaced, not
+      // swallowed, and can be retried without re-saving the policy.
+      let boardSync: Record<string, unknown>;
+      if (!existing.board_instance_id) {
+        boardSync = {
+          assigned: false,
+          attempted: false,
+          published: false,
+          queuedForReconnect: false,
+          skippedReason: "no_board",
+          error: null,
+        };
+      } else if (!changed) {
+        boardSync = {
+          assigned: true,
+          attempted: false,
+          published: false,
+          queuedForReconnect: false,
+          skippedReason: "unchanged",
+          error: null,
+        };
+      } else {
+        try {
+          const result = await syncControllerConfigSnapshot(db, c.env ?? {}, deps, {
+            accountId: auth.accountId,
+            boardInstanceId: existing.board_instance_id,
+            reason: "explicit_sync",
+          });
+          boardSync = {
+            assigned: true,
+            attempted: true,
+            published: result.published,
+            queuedForReconnect: result.queuedForReconnect,
+            skippedReason: result.skippedReason ?? null,
+            error: null,
+          };
+        } catch (err) {
+          boardSync = {
+            assigned: true,
+            attempted: true,
+            published: false,
+            queuedForReconnect: false,
+            skippedReason: null,
+            error:
+              err instanceof Error ? err.message : "Could not push the policy to the reader.",
+          };
+        }
       }
 
       await Promise.all([
@@ -5145,7 +5240,82 @@ export function createProjectRoutes(): Hono<AppEnv> {
         fingerprint: computeAttendancePolicyFingerprint(policy),
         changed,
         timezone: (updated as { timezone: string }).timezone,
+        boardSync,
       });
+    }
+  );
+
+  /**
+   * POST /api/projects/:projectId/attendly/policy/sync
+   *
+   * Re-pushes the current config snapshot to the assigned reader. Settings
+   * uses this as the "Retry" after a failed or queued policy sync, so the
+   * operator does not have to re-save an unchanged policy just to trigger a
+   * delivery attempt. The outcome (published / queued / error) is returned
+   * rather than thrown, because a completed attempt with a bad outcome is a
+   * reportable result, not a transport failure.
+   */
+  app.post(
+    "/:projectId/attendly/policy/sync",
+    requireStaffRole("owner", "administrator"),
+    async (c) => {
+      const auth = c.get("userAuth")!;
+      const db = c.get("db");
+      const deps = c.get("deps") ?? {};
+      const projectId = c.req.param("projectId");
+
+      const { data: projRow } = await db
+        .from("projects")
+        .select("id,board_instance_id")
+        .eq("id", projectId)
+        .eq("account_id", auth.accountId)
+        .is("deleted_at", null)
+        .maybeSingle();
+      if (!projRow) return c.json({ error: "Project not found." }, 404);
+
+      const boardInstanceId = (projRow as { board_instance_id: string | null })
+        .board_instance_id;
+      if (!boardInstanceId) {
+        return c.json({
+          boardSync: {
+            assigned: false,
+            attempted: false,
+            published: false,
+            queuedForReconnect: false,
+            skippedReason: "no_board",
+            error: null,
+          },
+        });
+      }
+
+      try {
+        const result = await syncControllerConfigSnapshot(db, c.env ?? {}, deps, {
+          accountId: auth.accountId,
+          boardInstanceId,
+          reason: "explicit_sync",
+        });
+        return c.json({
+          boardSync: {
+            assigned: true,
+            attempted: true,
+            published: result.published,
+            queuedForReconnect: result.queuedForReconnect,
+            skippedReason: result.skippedReason ?? null,
+            error: null,
+          },
+        });
+      } catch (err) {
+        return c.json({
+          boardSync: {
+            assigned: true,
+            attempted: true,
+            published: false,
+            queuedForReconnect: false,
+            skippedReason: null,
+            error: err instanceof Error ? err.message : "Could not push the policy to the reader.",
+          },
+        });
+      }
     }
   );
 

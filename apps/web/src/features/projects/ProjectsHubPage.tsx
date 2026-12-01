@@ -3,11 +3,8 @@ import {
   RiArrowRightLine,
   RiCheckboxCircleLine,
   RiCpuLine,
-  RiDeleteBinLine,
-  RiEditLine,
   RiHardDrive2Line,
   RiLoader4Line,
-  RiMore2Fill,
   RiPlayCircleLine,
   RiRfidLine,
   RiShieldCheckLine,
@@ -33,24 +30,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
 import { cn } from "cn";
 import type { FirmwareReleaseItem } from "@/features/types";
 import type { ProjectRecord, TemplateCatalogSummary } from "./types";
@@ -143,13 +122,6 @@ export function ProjectsHubPage({ canManage, onNavigate }: ProjectsHubPageProps)
   const [installing, setInstalling] = useState(false);
   const installingRef = useRef(false);
 
-  // Rename & Delete dialogs for My Projects
-  const [renameTarget, setRenameTarget] = useState<ProjectRecord | null>(null);
-  const [renameValue, setRenameValue] = useState("");
-  const [renaming, setRenaming] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<ProjectRecord | null>(null);
-  const [deleting, setDeleting] = useState(false);
-
   const loadHub = useCallback(async () => {
     try {
       const [projRes, tplRes, fwRes] = await Promise.all([
@@ -228,41 +200,6 @@ export function ProjectsHubPage({ canManage, onNavigate }: ProjectsHubPageProps)
     } finally {
       installingRef.current = false;
       setInstalling(false);
-    }
-  }
-
-  async function handleRenameProject() {
-    if (!renameTarget || !renameValue.trim()) return;
-    setRenaming(true);
-    try {
-      await apiFetch(`/api/projects/${renameTarget.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ name: renameValue.trim() }),
-      });
-      invalidateApiCache("/api/projects");
-      toast.success("Project renamed.");
-      setRenameTarget(null);
-      await loadHub();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not rename project.");
-    } finally {
-      setRenaming(false);
-    }
-  }
-
-  async function handleDeleteProject() {
-    if (!deleteTarget) return;
-    setDeleting(true);
-    try {
-      await apiFetch(`/api/projects/${deleteTarget.id}`, { method: "DELETE" });
-      invalidateApiCache("/api/projects");
-      toast.success(`Deleted "${deleteTarget.name}".`);
-      setDeleteTarget(null);
-      await loadHub();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not delete project.");
-    } finally {
-      setDeleting(false);
     }
   }
 
@@ -381,60 +318,6 @@ export function ProjectsHubPage({ canManage, onNavigate }: ProjectsHubPageProps)
                               </p>
                             </div>
 
-                            {canManage && (
-                              <DropdownMenu>
-                                <DropdownMenuTrigger asChild>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    className="size-8 shrink-0"
-                                    aria-label={`More actions for ${proj.name}`}
-                                  >
-                                    <RiMore2Fill className="size-4" />
-                                  </Button>
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end">
-                                  <DropdownMenuItem
-                                    onClick={() =>
-                                      onNavigate(
-                                        isCompleted
-                                          ? `/projects/${proj.id}`
-                                          : `/projects/${proj.id}/setup`
-                                      )
-                                    }
-                                  >
-                                    {isCompleted ? (
-                                      <>
-                                        <RiArrowRightLine className="mr-2 size-4" />
-                                        Enter Project
-                                      </>
-                                    ) : (
-                                      <>
-                                        <RiPlayCircleLine className="mr-2 size-4" />
-                                        Continue Setup
-                                      </>
-                                    )}
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    onClick={() => {
-                                      setRenameTarget(proj);
-                                      setRenameValue(proj.name);
-                                    }}
-                                  >
-                                    <RiEditLine className="mr-2 size-4" />
-                                    Rename Project
-                                  </DropdownMenuItem>
-                                  <DropdownMenuSeparator />
-                                  <DropdownMenuItem
-                                    className="text-destructive focus:text-destructive"
-                                    onClick={() => setDeleteTarget(proj)}
-                                  >
-                                    <RiDeleteBinLine className="mr-2 size-4" />
-                                    Delete Project
-                                  </DropdownMenuItem>
-                                </DropdownMenuContent>
-                              </DropdownMenu>
-                            )}
                           </div>
 
                           <div className="grid grid-cols-1 gap-2 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs sm:grid-cols-2">
@@ -765,81 +648,6 @@ export function ProjectsHubPage({ canManage, onNavigate }: ProjectsHubPageProps)
         </DialogContent>
       </Dialog>
 
-      {/* Rename Project Dialog */}
-      <Dialog
-        open={Boolean(renameTarget)}
-        onOpenChange={(open) => !open && setRenameTarget(null)}
-      >
-        <DialogContent className="w-[calc(100%-2rem)] max-w-[calc(100%-2rem)] sm:max-w-[min(calc(100%-2rem),28rem)]">
-          <form
-            className="grid grid-cols-[minmax(0,1fr)] gap-4"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleRenameProject();
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>Rename Project</DialogTitle>
-              <DialogDescription className="break-words">
-                Update the display name for this project instance. Your project ID, board
-                assignment, users, and attendance records remain unchanged.
-              </DialogDescription>
-            </DialogHeader>
-            <Input
-              value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
-              maxLength={120}
-              placeholder="Project name"
-            />
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                className="w-full sm:w-auto"
-                onClick={() => setRenameTarget(null)}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="submit"
-                className="w-full sm:w-auto"
-                disabled={renaming || !renameValue.trim()}
-              >
-                {renaming ? "Saving..." : "Save Name"}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      {/* Delete Project Confirmation */}
-      <AlertDialog
-        open={Boolean(deleteTarget)}
-        onOpenChange={(open) => !open && setDeleteTarget(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle className="break-words">
-              Delete &ldquo;{deleteTarget?.name}&rdquo;?
-            </AlertDialogTitle>
-            <AlertDialogDescription className="break-words">
-              This permanently removes the project instance and its associated attendance records,
-              registered users, and RFID card assignments. This action does not erase your ESP32
-              board firmware.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={deleting}
-              onClick={() => void handleDeleteProject()}
-            >
-              {deleting ? "Deleting..." : "Delete Project"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </div>
   );
 }
