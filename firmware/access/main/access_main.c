@@ -1130,7 +1130,12 @@ void app_main(void) {
          *     authorisation cache and drain the queue when connected. */
         refresh_offline_clock_view();
         if (hc_wifi_is_connected() && s_config.paired) {
-            if (time_reached(now_ms, s_bootstrap_next_ms)) {
+            /* A config snapshot (published by the Worker whenever the project
+             * changed — a policy save, a card change) asks for an immediate
+             * bootstrap refresh so policy + authorization data reach flash
+             * now; otherwise refresh on the 10-minute cadence. */
+            const bool bootstrap_requested = hc_mqtt_consume_bootstrap_request();
+            if (bootstrap_requested || time_reached(now_ms, s_bootstrap_next_ms)) {
                 fetch_offline_bootstrap();
                 s_bootstrap_next_ms = now_ms + 10U * 60U * 1000U;
             }

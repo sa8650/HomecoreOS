@@ -22,8 +22,10 @@ function jsonResponse(body: unknown, status = 200): Response {
  * The dashboard's own workflow, driven through the UI against a scripted API.
  *
  * These exist because the reported defects were all *UI* defects that the API
- * tests could not see: the enrollment modal never resolved, manual registration
- * hit a URL with no handler, and deactivation sent a status the Worker rejected.
+ * tests could not see: the enrollment modal never resolved, an already
+ * registered card slipped through, and deactivation sent a status the Worker
+ * rejected. The only registration path is live enrollment: start a session,
+ * tap, get "Card Detected", associate the user, Save (or Cancel).
  */
 describe("Attendly workspace: enrollment and card lifecycle UI", () => {
   afterEach(() => {
@@ -35,7 +37,8 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
   function stubBoard(overrides: {
     enrollmentStatus: () => string;
     onDeactivate?: (body: unknown) => void;
-    onEnrollmentStart?: (body: unknown) => unknown;
+    onEnrollmentStart?: (body: unknown) => void;
+    onEnrollmentSave?: (body: unknown) => void;
   }) {
     const cards = [
       {
@@ -211,31 +214,69 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
       }
 
       if (url.endsWith("/api/projects/proj-1/attendly/enrollments") && method === "POST") {
-        const extra = overrides.onEnrollmentStart?.(body);
+        overrides.onEnrollmentStart?.(body);
         return jsonResponse({
           enrollment: {
             id: "sess-1",
             status: "awaiting_scan",
+            employee_id: null,
+            detected_card_uid: null,
+            registered_card_id: null,
+            error_message: null,
+            failure_reason: null,
             expires_at: new Date(Date.now() + 90_000).toISOString(),
+            replace_card_id: null,
           },
           remainingSeconds: 90,
-          ...(extra as object),
+          terminal: false,
         }, 201);
+      }
+
+      // "Save Card" on an association-pending session.
+      if (url.match(/\/api\/projects\/proj-1\/attendly\/enrollments\/sess-1\/save$/) && method === "POST") {
+        overrides.onEnrollmentSave?.(body);
+        return jsonResponse({
+          enrollment: {
+            id: "sess-1",
+            status: "completed",
+            employee_id: (body?.employeeId as string) ?? null,
+            detected_card_uid: "04:A1:B2:C3",
+            registered_card_id: "card-9",
+            error_message: null,
+            failure_reason: null,
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+            replace_card_id: null,
+          },
+          card: {
+            id: "card-9",
+            card_uid: "04:A1:B2:C3",
+            card_label: "New Badge",
+            status: "active",
+          },
+          remainingSeconds: 60,
+          terminal: true,
+        });
       }
 
       if (url.match(/\/api\/projects\/proj-1\/attendly\/enrollments\/sess-1$/)) {
         const status = overrides.enrollmentStatus();
+        const row = {
+          id: "sess-1",
+          employee_id: null,
+          registered_card_id: null,
+          error_message: null,
+          failure_reason: null,
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+          replace_card_id: null,
+        };
         if (status === "completed") {
           return jsonResponse({
             enrollment: {
-              id: "sess-1",
+              ...row,
               status: "completed",
+              employee_id: "emp-1",
               detected_card_uid: "04:A1:B2:C3",
               registered_card_id: "card-9",
-              error_message: null,
-              failure_reason: null,
-              expires_at: new Date(Date.now() + 60_000).toISOString(),
-              replace_card_id: null,
             },
             card: {
               id: "card-9",
@@ -247,16 +288,36 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
             terminal: true,
           });
         }
+        if (status === "detected") {
+          return jsonResponse({
+            enrollment: {
+              ...row,
+              status: "detected",
+              detected_card_uid: "04:A1:B2:C3",
+            },
+            card: null,
+            remainingSeconds: 70,
+            terminal: false,
+          });
+        }
+        if (status === "conflict") {
+          return jsonResponse({
+            enrollment: {
+              ...row,
+              status: "conflict",
+              detected_card_uid: "04:A1:B2:C3",
+              failure_reason: "Card Already Registered. Use another card.",
+            },
+            card: null,
+            remainingSeconds: 55,
+            terminal: true,
+          });
+        }
         return jsonResponse({
           enrollment: {
-            id: "sess-1",
+            ...row,
             status: "awaiting_scan",
             detected_card_uid: null,
-            registered_card_id: null,
-            error_message: null,
-            failure_reason: null,
-            expires_at: new Date(Date.now() + 90_000).toISOString(),
-            replace_card_id: null,
           },
           card: null,
           remainingSeconds: 80,
@@ -272,13 +333,19 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
     }) as typeof fetch;
   }
 
-  it("shows the live session as it progresses and reaches Success with the saved card", async () => {
+  it("runs the association-first live flow: detect, assign, save, Success", async () => {
     let pollCount = 0;
+    const startBodies: unknown[] = [];
+    const saveBodies: unknown[] = [];
     stubBoard({
       enrollmentStatus: () => {
         pollCount += 1;
-        return pollCount >= 2 ? "completed" : "awaiting_scan";
+        // First poll: still waiting for the tap. After that: detected with a
+        // UID and no user bound — the association step must appear.
+        return pollCount >= 2 ? "detected" : "awaiting_scan";
       },
+      onEnrollmentStart: (body) => startBodies.push(body),
+      onEnrollmentSave: (body) => saveBodies.push(body),
     });
 
     const user = userEvent.setup();
@@ -288,28 +355,46 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
     await user.click(screen.getByTestId("workspace-nav-users"));
     await waitFor(() => expect(screen.getByTestId("attendly-section-users")).toBeInTheDocument());
 
-    await user.click(screen.getByRole("button", { name: /replace card/i }));
-
-    // The modal opens on the live-enrollment option.
-    const startButton = await screen.findByRole("button", { name: /start live card enrollment/i });
+    // The only registration entry point: one live-enrollment dialog per user.
+    await user.click(screen.getByRole("button", { name: /enroll card/i }));
+    const startButton = await screen.findByTestId("attendly-start-live-enrollment");
     await user.click(startButton);
 
-    // The modal must leave "Start" and show a polled status block.
-    await waitFor(() =>
-      expect(screen.getByTestId("attendly-enrollment-status")).toBeInTheDocument()
-    );
-    expect(screen.getByTestId("attendly-enrollment-status")).toHaveAttribute(
-      "data-phase",
-      expect.stringMatching(/waiting|validating|saving/)
-    );
+    // The session starts WITHOUT a user: association happens after detection.
+    await waitFor(() => expect(startBodies).toHaveLength(1));
+    expect((startBodies[0] as Record<string, unknown>).employeeId).toBeUndefined();
 
-    // And it must end in Success with the real UID, without reopening the modal.
+    // Waiting → detected: the status block shows the UID and the Save/Cancel step.
+    await waitFor(() =>
+      expect(screen.getByTestId("attendly-enrollment-status")).toHaveAttribute(
+        "data-phase",
+        expect.stringMatching(/waiting|detected/)
+      )
+    );
+    await waitFor(
+      () => expect(screen.getByTestId("attendly-enrollment-associate")).toBeInTheDocument(),
+      { timeout: 8000 }
+    );
+    expect(screen.getByTestId("attendly-detected-uid")).toHaveTextContent("04:A1:B2:C3");
+
+    // The dialog pre-selects the user whose row opened it (the picker can
+    // still be changed), and Save posts the association.
+    expect(screen.getByTestId("attendly-associate-select")).toHaveValue("emp-1");
+    expect(screen.getByTestId("attendly-save-card")).not.toBeDisabled();
+    await user.click(screen.getByTestId("attendly-save-card"));
+
+    await waitFor(() => expect(saveBodies).toHaveLength(1));
+    const saveBody = saveBodies[0] as Record<string, unknown>;
+    expect(saveBody.employeeId).toBe("emp-1");
+    expect(saveBody.cardUid).toBeUndefined();
+
+    // Success comes only from the server's committed session + card rows.
     await waitFor(
       () => expect(screen.getByTestId("attendly-enrollment-success")).toBeInTheDocument(),
       { timeout: 8000 }
     );
-    expect(screen.getByText("04:A1:B2:C3")).toBeInTheDocument();
-    expect(screen.getByText(/now assigned/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/04:A1:B2:C3/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/assigned to Tariq Hasan/i)).toBeInTheDocument();
     // The old bug: the modal stayed on "Waiting for card tap...".
     expect(screen.queryByText(/waiting for card tap/i)).not.toBeInTheDocument();
   }, 20000);
@@ -336,31 +421,72 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
     expect(body.status).toBe("deactivated");
   });
 
-  it("registers a manual UID through /cards/manual", async () => {
-    const calls: string[] = [];
-    stubBoard({ enrollmentStatus: () => "awaiting_scan" });
-    const baseFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push(`${(init?.method ?? "GET").toUpperCase()} ${String(input)}`);
-      return baseFetch(input as RequestInfo, init);
-    }) as typeof fetch;
+  it("blocks a card the server reports as already registered", async () => {
+    let pollCount = 0;
+    stubBoard({
+      enrollmentStatus: () => {
+        pollCount += 1;
+        return pollCount >= 2 ? "conflict" : "awaiting_scan";
+      },
+    });
 
     const user = userEvent.setup();
     render(<AttendlyWorkspacePage projectId="proj-1" canManage onNavigate={() => {}} />);
+
     await waitFor(() => expect(screen.getByTestId("attendly-section-overview")).toBeInTheDocument());
     await user.click(screen.getByTestId("workspace-nav-users"));
     await waitFor(() => expect(screen.getByTestId("attendly-section-users")).toBeInTheDocument());
 
-    await user.click(screen.getByRole("button", { name: /replace card/i }));
-    const manualInput = await screen.findByPlaceholderText(/a1b2c3d4/i);
-    await user.type(manualInput, "99887766");
-    await user.click(screen.getByRole("button", { name: /save card uid manually/i }));
+    await user.click(screen.getByRole("button", { name: /enroll card/i }));
+    await user.click(await screen.findByTestId("attendly-start-live-enrollment"));
 
-    await waitFor(() =>
-      expect(calls.some((c) => c.includes("/attendly/cards/manual"))).toBe(true)
+    // The conflict is terminal: the dialog must show the server's refusal and
+    // never a success state, and the association step must not appear. (The
+    // refusal appears both as a toast and in the dialog, so count matches.)
+    await waitFor(
+      () => expect(screen.getAllByText(/use another card/i).length).toBeGreaterThan(0),
+      { timeout: 8000 }
     );
-    // The old code POSTed to /attendly/cards, which has no handler.
-    expect(calls.some((c) => /POST .*\/attendly\/cards$/.test(c))).toBe(false);
+    expect(screen.getAllByText(/already registered/i).length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("attendly-enrollment-success")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("attendly-enrollment-associate")).not.toBeInTheDocument();
+  }, 20000);
+
+  it("keeps Settings sectioned with the wiring diagram collapsed until asked", async () => {
+    stubBoard({ enrollmentStatus: () => "awaiting_scan" });
+    const user = userEvent.setup();
+    render(<AttendlyWorkspacePage projectId="proj-1" canManage onNavigate={() => {}} />);
+
+    await waitFor(() => expect(screen.getByTestId("attendly-section-overview")).toBeInTheDocument());
+    await user.click(screen.getByTestId("workspace-nav-settings"));
+
+    // The five redesigned groups are all present.
+    await waitFor(() => expect(screen.getByTestId("attendly-board-hardware")).toBeInTheDocument());
+    expect(screen.getByTestId("attendly-policy-editor")).toBeInTheDocument();
+    expect(screen.getByTestId("attendly-rfid-users")).toBeInTheDocument();
+    expect(screen.getByTestId("attendly-firmware-updates")).toBeInTheDocument();
+    expect(screen.getByTestId("attendly-diagnostics")).toBeInTheDocument();
+
+    // The wiring schematic is collapsed by default…
+    expect(screen.queryByTestId("project-board-wiring-diagram")).not.toBeInTheDocument();
+    const toggle = screen.getByTestId("attendly-wiring-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent(/view wiring diagram/i);
+
+    // …and expands in place via the explicit control.
+    await user.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByTestId("project-board-wiring-diagram")).toBeInTheDocument()
+    );
+    expect(screen.getByTestId("attendly-wiring-toggle")).toHaveTextContent(
+      /hide wiring diagram/i
+    );
+    expect(screen.getByTestId("attendly-wiring-toggle")).toHaveAttribute("aria-expanded", "true");
+
+    await user.click(screen.getByTestId("attendly-wiring-toggle"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("project-board-wiring-diagram")).not.toBeInTheDocument()
+    );
   });
 
   it("renders the attendance policy editor with the saved version", async () => {

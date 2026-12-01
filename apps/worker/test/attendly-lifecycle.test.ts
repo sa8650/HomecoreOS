@@ -1115,4 +1115,325 @@ describe("Attendly offline batch synchronisation", () => {
     expect(pendingRow.rows[0].pending_event_count).toBe(1);
   });
 });
+
+describe("Attendly association-first live enrollment", () => {
+  /** Starts an enrollment session; `employeeId` omitted = association flow. */
+  async function startSession(extra: Record<string, unknown> = {}) {
+    const res = await req(
+      `/api/projects/${projectId}/attendly/enrollments`,
+      jsonCookieInit("POST", extra)
+    );
+    const body = (await res.json()) as {
+      enrollment?: { id: string; status: string; employee_id?: string | null };
+      error?: string;
+    };
+    return { status: res.status, body };
+  }
+
+  async function tap(sessionId: string, cardUid: string, eventId: string) {
+    return deviceScan({ eventId, cardUid, enrollmentSessionId: sessionId });
+  }
+
+  async function getSession(sessionId: string) {
+    const res = await req(`/api/projects/${projectId}/attendly/enrollments/${sessionId}`, {
+      headers: { Cookie: ownerCookie },
+    });
+    return {
+      status: res.status,
+      body: (await res.json()) as {
+        enrollment: {
+          id: string;
+          status: string;
+          employee_id: string | null;
+          detected_card_uid: string | null;
+          registered_card_id: string | null;
+          failure_reason: string | null;
+        };
+        terminal: boolean;
+        card: { id: string; card_uid: string; employee_id?: string | null } | null;
+      },
+    };
+  }
+
+  async function saveCard(sessionId: string, body: Record<string, unknown>) {
+    const res = await req(
+      `/api/projects/${projectId}/attendly/enrollments/${sessionId}/save`,
+      jsonCookieInit("POST", body)
+    );
+    return {
+      status: res.status,
+      body: (await res.json()) as Record<string, unknown>,
+    };
+  }
+
+  async function countRows(sql: string, params: unknown[] = []): Promise<number> {
+    const rows = await dbHarness.pg.query<{ n: number }>(sql, params);
+    return rows.rows[0].n;
+  }
+
+  it("refuses to start when the assigned reader is missing, unpaired or unreachable", async () => {
+    // No board assigned yet would need a second project; the harness board is
+    // assigned, so exercise the paired and reachable gates directly.
+    await dbHarness.pg.query(
+      `UPDATE public.board_instances SET pairing_status = 'pending' WHERE id = $1`,
+      [primaryBoardId]
+    );
+    const unpaired = await startSession();
+    expect(unpaired.status).toBe(409);
+    expect(String(unpaired.body.error)).toMatch(/not paired/i);
+
+    await dbHarness.pg.query(
+      `UPDATE public.board_instances
+          SET pairing_status = 'paired',
+              last_heartbeat_at = NULL,
+              last_communication_at = NULL,
+              mqtt_connected = false
+        WHERE id = $1`,
+      [primaryBoardId]
+    );
+    const silent = await startSession();
+    expect(silent.status).toBe(409);
+    expect(String(silent.body.error)).toMatch(/offline/i);
+
+    // Restore reachability for every later case.
+    await dbHarness.pg.query(
+      `UPDATE public.board_instances
+          SET last_heartbeat_at = now(),
+              last_communication_at = now(),
+              mqtt_connected = true
+        WHERE id = $1`,
+      [primaryBoardId]
+    );
+    const ok = await startSession();
+    expect(ok.status).toBe(201);
+  });
+
+  it("detects a tap without any user bound, and writes no attendance or card row", async () => {
+    const started = await startSession();
+    expect(started.status).toBe(201);
+    const sessionId = started.body.enrollment!.id;
+
+    // The session itself carries no user: association happens after detection.
+    const seeded = await dbHarness.pg.query<{ employee_id: string | null; card_label: string }>(
+      `SELECT employee_id, card_label FROM public.project_rfid_enrollments WHERE id = $1`,
+      [sessionId]
+    );
+    expect(seeded.rows[0].employee_id).toBeNull();
+
+    const eventsBefore = await countRows(
+      `SELECT count(*)::int AS n FROM public.project_attendance_events WHERE project_id = $1`,
+      [projectId]
+    );
+    const cardsBefore = await countRows(
+      `SELECT count(*)::int AS n FROM public.project_rfid_cards
+        WHERE project_id = $1 AND deleted_at IS NULL`,
+      [projectId]
+    );
+
+    const uid = "FE:ED:01:02";
+    const first = await tap(sessionId, uid, "assoc-tap-1");
+    expect(first.status).toBe(200);
+    expect(first.body).toMatchObject({
+      accepted: true,
+      eventType: "card_detected",
+      buzzerTone: "detected",
+      displayLine1: "Card Detected",
+      displayLine2: "Confirm in App",
+    });
+    expect(first.body.cardId).toBeUndefined();
+
+    // Re-reading the same card is deduplicated, not re-processed.
+    const repeat = await tap(sessionId, uid, "assoc-tap-2");
+    expect(repeat.status).toBe(200);
+    expect(repeat.body).toMatchObject({ accepted: true, eventType: "card_detected" });
+
+    // A second, different card while one is held: warn and keep the first UID.
+    const other = await tap(sessionId, "FE:ED:03:04", "assoc-tap-3");
+    expect(other.status).toBe(200);
+    expect(other.body).toMatchObject({
+      accepted: false,
+      eventType: "duplicate_debounced",
+      buzzerTone: "warn_duplicate",
+    });
+
+    const seen = await getSession(sessionId);
+    expect(seen.body.enrollment.status).toBe("detected");
+    expect(seen.body.enrollment.employee_id).toBeNull();
+    expect(seen.body.enrollment.detected_card_uid).toBe(uid);
+    expect(seen.body.enrollment.registered_card_id).toBeNull();
+    expect(seen.body.terminal).toBe(false);
+
+    // Detection is not enrollment: no card row, no attendance or management row.
+    expect(
+      await countRows(
+        `SELECT count(*)::int AS n FROM public.project_attendance_events WHERE project_id = $1`,
+        [projectId]
+      )
+    ).toBe(eventsBefore);
+    expect(
+      await countRows(
+        `SELECT count(*)::int AS n FROM public.project_rfid_cards
+          WHERE project_id = $1 AND deleted_at IS NULL`,
+        [projectId]
+      )
+    ).toBe(cardsBefore);
+  });
+
+  it("saves the association explicitly, completes idempotently, and syncs the cache", async () => {
+    const started = await startSession();
+    expect(started.status).toBe(201);
+    const sessionId = started.body.enrollment!.id;
+    const uid = "FE:ED:0A:0B";
+    expect((await tap(sessionId, uid, "assoc-save-tap")).status).toBe(200);
+
+    const recordsBefore = await countRows(
+      `SELECT count(*)::int AS n FROM public.project_attendance_records WHERE project_id = $1`,
+      [projectId]
+    );
+
+    const saved = await saveCard(sessionId, { employeeId: tanvirId, cardLabel: "Tanvir Badge" });
+    expect(saved.status).toBe(200);
+    expect(saved.body.ok).toBe(true);
+    const card = saved.body.card as { id: string; card_uid: string };
+    expect(card.card_uid).toBe(uid);
+
+    const after = await getSession(sessionId);
+    expect(after.body.enrollment.status).toBe("completed");
+    expect(after.body.enrollment.registered_card_id).toBe(card.id);
+    expect(after.body.terminal).toBe(true);
+
+    const rows = await dbHarness.pg.query<{ employee_id: string; status: string }>(
+      `SELECT employee_id, status FROM public.project_rfid_cards WHERE id = $1`,
+      [card.id]
+    );
+    expect(rows.rows[0]).toMatchObject({ employee_id: tanvirId, status: "active" });
+
+    // One management event, keyed by the session so replays cannot duplicate it.
+    const mgmt = await dbHarness.pg.query<{ event_type: string }>(
+      `SELECT event_type FROM public.project_attendance_events
+        WHERE project_id = $1 AND event_id = $2`,
+      [projectId, `enroll-save-${sessionId}`]
+    );
+    expect(mgmt.rows).toHaveLength(1);
+    expect(mgmt.rows[0].event_type).toBe("enrolled");
+
+    // Enrollment never becomes attendance.
+    expect(
+      await countRows(
+        `SELECT count(*)::int AS n FROM public.project_attendance_records WHERE project_id = $1`,
+        [projectId]
+      )
+    ).toBe(recordsBefore);
+
+    // A repeated save is an idempotent replay of the first committed card.
+    const replay = await saveCard(sessionId, { employeeId: aliceId });
+    expect(replay.status).toBe(200);
+    expect(replay.body.idempotentReplay).toBe(true);
+    expect((replay.body.card as { id: string }).id).toBe(card.id);
+
+    // Terminal sessions report alreadyEnded instead of a second outcome.
+    const cancel = await req(
+      `/api/projects/${projectId}/attendly/enrollments/${sessionId}/cancel`,
+      jsonCookieInit("POST", {})
+    );
+    expect(cancel.status).toBe(200);
+    expect((await cancel.json()) as Record<string, unknown>).toMatchObject({
+      ok: true,
+      alreadyEnded: true,
+    });
+  });
+
+  it("rejects an already-registered UID at tap time and blocks the save", async () => {
+    // Seed a registered card through the legacy manual route (kept for tests
+    // and imports); the live flow must refuse to touch it.
+    const seed = await req(
+      `/api/projects/${projectId}/attendly/cards/manual`,
+      jsonCookieInit("POST", { employeeId: aliceId, cardUid: "C0:FF:EE:01" })
+    );
+    expect([200, 201, 409]).toContain(seed.status);
+
+    const started = await startSession();
+    expect(started.status).toBe(201);
+    const sessionId = started.body.enrollment!.id;
+
+    const rejected = await tap(sessionId, "C0:FF:EE:01", "assoc-conflict-tap");
+    expect(rejected.status).toBe(200);
+    expect({
+      accepted: rejected.body.accepted,
+      eventType: rejected.body.eventType,
+      buzzerTone: rejected.body.buzzerTone,
+      displayLine1: rejected.body.displayLine1,
+      seedStatus: seed.status,
+      cardUid: rejected.body.cardUid,
+    }).toMatchObject({
+      accepted: false,
+      // The management-event vocabulary is reused for the answer so the
+      // Attendance Log and the board response tell the same story.
+      eventType: "rejected_conflict",
+      buzzerTone: "error_rejected",
+      displayLine1: "Card Already Registered",
+      seedStatus: 201,
+    });
+    expect(String(rejected.body.displayLine2)).toMatch(/another card/i);
+
+    const seen = await getSession(sessionId);
+    expect(seen.body.enrollment.status).toBe("conflict");
+    expect(String(seen.body.enrollment.failure_reason)).toMatch(/already registered/i);
+    expect(seen.body.terminal).toBe(true);
+
+    // Nothing may be written for a refused UID.
+    const saved = await saveCard(sessionId, { employeeId: tanvirId });
+    expect(saved.status).toBe(409);
+
+    const mgmt = await dbHarness.pg.query<{ event_type: string }>(
+      `SELECT event_type FROM public.project_attendance_events
+        WHERE project_id = $1 AND event_id = $2`,
+      [projectId, `assoc-conflict-tap`]
+    );
+    expect(mgmt.rows).toHaveLength(1);
+    expect(mgmt.rows[0].event_type).toBe("rejected_conflict");
+  });
+
+  it("answers 404 for unknown sessions and closes an expired detected session at save", async () => {
+    const missing = await saveCard("00000000-0000-4000-8000-000000000000", {
+      employeeId: aliceId,
+    });
+    expect(missing.status).toBe(404);
+
+    const missingCancel = await req(
+      `/api/projects/${projectId}/attendly/enrollments/00000000-0000-4000-8000-000000000000/cancel`,
+      jsonCookieInit("POST", {})
+    );
+    expect(missingCancel.status).toBe(404);
+
+    // Expire a detected session, then try to save: the window is closed and
+    // the card must not be written.
+    const started = await startSession();
+    expect(started.status).toBe(201);
+    const sessionId = started.body.enrollment!.id;
+    expect((await tap(sessionId, "FE:ED:EE:01", "assoc-expire-tap")).status).toBe(200);
+    await dbHarness.pg.query(
+      `UPDATE public.project_rfid_enrollments SET expires_at = now() - interval '1 minute' WHERE id = $1`,
+      [sessionId]
+    );
+
+    const expired = await saveCard(sessionId, { employeeId: aliceId });
+    expect(expired.status).toBe(409);
+    expect(String(expired.body.error)).toMatch(/expired/i);
+
+    const closed = await dbHarness.pg.query<{ status: string }>(
+      `SELECT status FROM public.project_rfid_enrollments WHERE id = $1`,
+      [sessionId]
+    );
+    expect(closed.rows[0].status).toBe("failed");
+
+    const cardCount = await countRows(
+      `SELECT count(*)::int AS n FROM public.project_rfid_cards
+        WHERE project_id = $1 AND card_uid = 'FE:ED:EE:01' AND deleted_at IS NULL`,
+      [projectId]
+    );
+    expect(cardCount).toBe(0);
+  });
+});
+
 });

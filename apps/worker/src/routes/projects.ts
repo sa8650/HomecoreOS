@@ -28,7 +28,9 @@ import {
 } from "../lib/board-pairing";
 import { syncControllerConfigSnapshot } from "../lib/controller-config";
 import { generateSixDigitPairingCode, sha256Hex } from "../lib/crypto";
-import type { DbClient } from "../lib/db";
+import { completeEnrollmentAssociation } from "../lib/project-scan-processor";
+import type { WorkerBindings } from "../config/env";
+import type { CustomFetch, DbClient } from "../lib/db";
 import { EmqxClient, buildControllerTopicPrefix, isEmqxConfigured } from "../lib/emqx";
 import { makeRealtimeEvent, publishRealtimeEvents } from "../lib/realtime";
 import { requireStaffRole, requireUserSession } from "../middleware/auth";
@@ -36,6 +38,40 @@ import { startOtaForBoard } from "./firmware";
 import type { AppEnv } from "../types/context";
 
 const SEEDED_ATTENDLY_TEMPLATE_ID = "a11e0d11-7e00-4a11-8001-000000000001";
+
+/**
+ * Best-effort push that prompts the assigned reader to refresh its offline
+ * authorization cache (policy + active users). Used whenever the *set of
+ * authorized cards* changes outside the enrollment save flow — card status
+ * changes, manual registration, user removal. Failures are swallowed: the
+ * board's periodic bootstrap fetch (and reconnect fetch) still converges.
+ */
+async function syncProjectAuthorizationCache(
+  db: DbClient,
+  env: WorkerBindings,
+  deps: { emqxFetch?: CustomFetch },
+  accountId: string,
+  projectId: string
+): Promise<void> {
+  try {
+    const { data: proj } = await db
+      .from("projects")
+      .select("board_instance_id")
+      .eq("id", projectId)
+      .eq("account_id", accountId)
+      .is("deleted_at", null)
+      .maybeSingle();
+    const boardId = (proj as { board_instance_id: string | null } | null)?.board_instance_id;
+    if (!boardId) return;
+    await syncControllerConfigSnapshot(db, env, deps, {
+      accountId,
+      boardInstanceId: boardId,
+      reason: "explicit_sync",
+    });
+  } catch {
+    // Best-effort only; see doc comment.
+  }
+}
 
 interface DbBoardProfileRow {
   id: string;
@@ -437,8 +473,21 @@ const employeeCreateSchema = z.object({
 const employeePatchSchema = employeeCreateSchema.partial();
 
 const enrollStartSchema = z.object({
-  employeeId: z.string().uuid(),
+  /**
+   * Optional pre-selected user. The final live-enrollment workflow starts
+   * *without* one: the board only reports the tapped UID, and the operator
+   * associates it with a user after the server answers "Card Detected". A
+   * session created with `employeeId` keeps the legacy bind-on-tap behaviour
+   * for API clients that still send it.
+   */
+  employeeId: z.string().uuid().optional(),
   replaceCardId: z.string().uuid().optional(),
+  cardLabel: z.string().trim().max(80).optional(),
+});
+
+/** Associates the UID a live-enrollment session detected with a real user. */
+const enrollAssociateSchema = z.object({
+  employeeId: z.string().uuid(),
   cardLabel: z.string().trim().max(80).optional(),
 });
 
@@ -3270,6 +3319,10 @@ export function createProjectRoutes(): Hono<AppEnv> {
         ]),
       ]);
 
+      // The archived user's cards were deactivated: refresh the board's cache
+      // so the reader refuses them offline immediately.
+      await syncProjectAuthorizationCache(db, c.env ?? {}, deps, auth.accountId, projectId);
+
       return c.json({ ok: true });
     }
   );
@@ -3369,13 +3422,15 @@ export function createProjectRoutes(): Hono<AppEnv> {
           .eq("account_id", auth.accountId)
           .is("deleted_at", null)
           .maybeSingle(),
-        db
-          .from("project_employees")
-          .select("id,full_name,employee_code,status")
-          .eq("id", input.employeeId)
-          .eq("project_id", projectId)
-          .is("deleted_at", null)
-          .maybeSingle(),
+        input.employeeId
+          ? db
+              .from("project_employees")
+              .select("id,full_name,employee_code,status")
+              .eq("id", input.employeeId)
+              .eq("project_id", projectId)
+              .is("deleted_at", null)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
       ]);
 
       if (!projRow) return c.json({ error: "Project not found." }, 404);
@@ -3384,18 +3439,68 @@ export function createProjectRoutes(): Hono<AppEnv> {
         return c.json(
           {
             error:
-              "Connect an ESP32 board first, or use Manual Card UID Entry to pre-register cards.",
+              "Connect an ESP32 board first — live card enrollment needs the assigned reader.",
           },
           409
         );
       }
 
-      if (!empRow) return c.json({ error: "Employee not found." }, 404);
-      const emp = empRow as { id: string; full_name: string; employee_code: string };
+      /* Enrollment requires an *online, authenticated* board: the enroll
+       * command travels over the board's MQTT session, so a reader that is
+       * unpaired or has been silent longer than the 180 s monitoring window
+       * would swallow the session and leave the modal waiting on a tap that
+       * can never arrive. Reject loudly instead. */
+      const { data: boardRow } = await db
+        .from("board_instances")
+        .select("pairing_status,status,mqtt_connected,last_heartbeat_at,last_communication_at")
+        .eq("id", boardId)
+        .eq("account_id", auth.accountId)
+        .is("deleted_at", null)
+        .maybeSingle();
+      const board = boardRow as {
+        pairing_status: string | null;
+        status: string | null;
+        mqtt_connected: boolean | null;
+        last_heartbeat_at: string | null;
+        last_communication_at: string | null;
+      } | null;
+      if (!board || board.pairing_status !== "paired") {
+        return c.json(
+          { error: "The assigned reader is not paired yet. Finish board setup first." },
+          409
+        );
+      }
+      const heartbeatMs = Date.parse(board.last_heartbeat_at ?? "");
+      const commMs = Date.parse(board.last_communication_at ?? "");
+      const lastSeenMs = Math.max(
+        Number.isFinite(heartbeatMs) ? heartbeatMs : 0,
+        Number.isFinite(commMs) ? commMs : 0
+      );
+      const boardReachable =
+        board.mqtt_connected === true ||
+        (lastSeenMs > 0 && Date.now() - lastSeenMs < 180_000);
+      if (!boardReachable) {
+        return c.json(
+          {
+            error:
+              "The assigned reader is offline. Live card enrollment needs an online, connected board.",
+          },
+          409
+        );
+      }
+
+      if (input.employeeId && !empRow) return c.json({ error: "Employee not found." }, 404);
+      const emp = empRow as { id: string; full_name: string; employee_code: string } | null;
 
       // A replacement must name a card that really is this employee's current
       // active card. Anything else would silently deactivate a different badge.
       if (input.replaceCardId) {
+        if (!emp) {
+          return c.json(
+            { error: "A replacement session must name the user whose card is replaced." },
+            400
+          );
+        }
         const { data: replaceRow } = await db
           .from("project_rfid_cards")
           .select("id,employee_id,status,card_uid")
@@ -3444,9 +3549,12 @@ export function createProjectRoutes(): Hono<AppEnv> {
           account_id: auth.accountId,
           project_id: projectId,
           board_instance_id: boardId,
-          employee_id: emp.id,
+          // NULL employee_id = association-pending: the tap only *detects* the
+          // UID, the operator picks the user afterwards (see the save route).
+          employee_id: emp?.id ?? null,
           replace_card_id: input.replaceCardId ?? null,
-          card_label: input.cardLabel ?? `${emp.full_name} Badge`,
+          card_label:
+            input.cardLabel ?? (emp ? `${emp.full_name} Badge` : "Live Card Enrollment"),
           status: "awaiting_scan",
           expires_at: expiresAt,
           requested_by: auth.userId,
@@ -3482,8 +3590,14 @@ export function createProjectRoutes(): Hono<AppEnv> {
               payload: {
                 action: "enroll_card",
                 sessionId,
-                employeeName: emp.full_name,
-                employeeLabel: emp.full_name.slice(0, 16),
+                // Association-pending sessions carry no user yet; the board
+                // falls back to its own "Tap Badge Now" label.
+                ...(emp
+                  ? {
+                      employeeName: emp.full_name,
+                      employeeLabel: emp.full_name.slice(0, 16),
+                    }
+                  : {}),
                 ttlMs: 90_000,
               },
               qos: 1,
@@ -3501,7 +3615,7 @@ export function createProjectRoutes(): Hono<AppEnv> {
           {
             enrollmentSessionId: sessionId,
             enrollmentStatus: "awaiting_scan",
-            employeeId: emp.id,
+            employeeId: emp?.id ?? null,
           },
           "accepted",
           nowIso
@@ -3629,16 +3743,29 @@ export function createProjectRoutes(): Hono<AppEnv> {
       const sessionId = c.req.param("sessionId");
       const nowIso = new Date().toISOString();
 
+      // Compare-and-set: only a still-live session may be cancelled, so a
+      // late cancel can never rewrite a completed/conflict outcome.
       const { data: row } = await db
         .from("project_rfid_enrollments")
         .update({ status: "cancelled", completed_at: nowIso })
         .eq("id", sessionId)
         .eq("project_id", projectId)
         .eq("account_id", auth.accountId)
+        .in("status", ["awaiting_scan", "detected"])
         .select("id,board_instance_id")
         .maybeSingle();
 
-      if (!row) return c.json({ error: "Enrollment session not found." }, 404);
+      if (!row) {
+        const { data: existing } = await db
+          .from("project_rfid_enrollments")
+          .select("id")
+          .eq("id", sessionId)
+          .eq("project_id", projectId)
+          .eq("account_id", auth.accountId)
+          .maybeSingle();
+        if (!existing) return c.json({ error: "Enrollment session not found." }, 404);
+        return c.json({ ok: true, alreadyEnded: true });
+      }
       const boardId = (row as { board_instance_id: string }).board_instance_id;
 
       if (isEmqxConfigured(c.env ?? {})) {
@@ -3666,6 +3793,153 @@ export function createProjectRoutes(): Hono<AppEnv> {
       ]);
 
       return c.json({ ok: true });
+    }
+  );
+
+  /**
+   * POST /api/projects/:projectId/attendly/enrollments/:sessionId/save
+   *
+   * The "Save Card" step of live enrollment: associates the UID the reader
+   * detected with an existing Attendly user. Validates everything again at
+   * save time (session still live, user active, UID still unregistered),
+   * writes the card, completes the session, then tells the board to leave
+   * enrollment mode and pushes a config snapshot so the board refreshes its
+   * offline authorization cache.
+   */
+  app.post(
+    "/:projectId/attendly/enrollments/:sessionId/save",
+    requireStaffRole("owner", "administrator"),
+    async (c) => {
+      const body = await c.req.json().catch(() => null);
+      const parsed = enrollAssociateSchema.safeParse(body);
+      if (!parsed.success) {
+        return c.json(
+          { error: "Invalid card association.", details: parsed.error.flatten() },
+          400
+        );
+      }
+
+      const auth = c.get("userAuth")!;
+      const db = c.get("db");
+      const deps = c.get("deps") ?? {};
+      const projectId = c.req.param("projectId");
+      const sessionId = c.req.param("sessionId");
+      const nowIso = new Date().toISOString();
+
+      const { data: row } = await db
+        .from("project_rfid_enrollments")
+        .select("*")
+        .eq("id", sessionId)
+        .eq("project_id", projectId)
+        .eq("account_id", auth.accountId)
+        .maybeSingle();
+      if (!row) return c.json({ error: "Enrollment session not found." }, 404);
+      const session = row as {
+        id: string;
+        status: string;
+        expires_at: string;
+        board_instance_id: string;
+        detected_card_uid: string | null;
+        registered_card_id: string | null;
+        employee_id: string | null;
+        replace_card_id: string | null;
+        card_label: string | null;
+        requested_by: string | null;
+        scanned_card_uid: string | null;
+        error_message: string | null;
+      };
+
+      // A session that outlived its window must not save: close it the same
+      // way the poll endpoint would and tell the operator to start again.
+      if (
+        (session.status === "awaiting_scan" || session.status === "detected") &&
+        String(session.expires_at ?? "") <= nowIso
+      ) {
+        const detectedOnly = session.status === "detected";
+        await db
+          .from("project_rfid_enrollments")
+          .update({
+            status: detectedOnly ? "failed" : "expired",
+            completed_at: nowIso,
+            ...(detectedOnly
+              ? {
+                  failure_reason:
+                    "The card was detected but the assignment was not saved before the session expired.",
+                }
+              : {}),
+          })
+          .eq("id", sessionId)
+          .in("status", ["awaiting_scan", "detected"]);
+        return c.json(
+          { error: "The enrollment session expired before the card was saved. Start a new enrollment." },
+          409
+        );
+      }
+
+      const result = await completeEnrollmentAssociation({
+        db,
+        env: c.env ?? {},
+        deps,
+        accountId: auth.accountId,
+        projectId,
+        session,
+        employeeId: parsed.data.employeeId,
+        cardLabel: parsed.data.cardLabel ?? null,
+        nowIso,
+        requestedBy: auth.userId,
+      });
+      if (result.status !== 200) {
+        return c.json(
+          result.body,
+          result.status as 400 | 404 | 409 | 500
+        );
+      }
+
+      // The board leaves enrollment mode only after save/cancel/timeout —
+      // this is the save half of that contract.
+      const boardId = session.board_instance_id;
+      if (isEmqxConfigured(c.env ?? {})) {
+        const emqx = new EmqxClient(c.env!, deps.emqxFetch);
+        const prefix = buildControllerTopicPrefix(auth.accountId, boardId);
+        await emqx
+          .publish({
+            topic: `${prefix}/cmd/project`,
+            payload: { action: "cancel_enroll", sessionId },
+            qos: 1,
+            retain: false,
+          })
+          .catch(() => null);
+      }
+
+      // Authorization cache refresh: the config snapshot prompts the board to
+      // re-fetch its bootstrap (policy + active users) immediately, so the new
+      // card works offline without waiting for the 10-minute refresh.
+      try {
+        await syncControllerConfigSnapshot(db, c.env ?? {}, deps, {
+          accountId: auth.accountId,
+          boardInstanceId: boardId,
+          reason: "explicit_sync",
+        });
+      } catch {
+        // Best-effort: the periodic bootstrap fetch still converges.
+      }
+
+      await publishRealtimeEvents(c.env ?? {}, deps, auth.accountId, [
+        makeRealtimeEvent(
+          "project",
+          "updated",
+          projectId,
+          {
+            enrollmentSessionId: sessionId,
+            enrollmentStatus: "completed",
+            cardRegisteredId: (result.body as { card?: { id?: string } }).card?.id ?? null,
+          },
+          "confirmed",
+          nowIso
+        ),
+      ]);
+
+      return c.json(result.body, 200);
     }
   );
 
@@ -3806,6 +4080,9 @@ export function createProjectRoutes(): Hono<AppEnv> {
           ),
         ]),
       ]);
+
+      // The set of authorized cards changed: refresh the board's cache.
+      await syncProjectAuthorizationCache(db, c.env ?? {}, deps, auth.accountId, projectId);
 
       return c.json({ card: createdCard }, 201);
     }
@@ -4027,6 +4304,12 @@ export function createProjectRoutes(): Hono<AppEnv> {
         ]),
       ]);
 
+      // Activation, deactivation or reassignment changes who the board may
+      // authorize offline: refresh the reader's cache.
+      if (managementEventType !== null || input.employeeId !== undefined) {
+        await syncProjectAuthorizationCache(db, c.env ?? {}, deps, auth.accountId, projectId);
+      }
+
       return c.json({
         ok: true,
         card: updated,
@@ -4071,6 +4354,9 @@ export function createProjectRoutes(): Hono<AppEnv> {
           nowIso
         ),
       ]);
+
+      // A deleted card must stop working offline too: refresh the cache.
+      await syncProjectAuthorizationCache(db, c.env ?? {}, deps, auth.accountId, projectId);
 
       return c.json({ ok: true });
     }

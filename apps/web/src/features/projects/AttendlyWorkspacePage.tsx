@@ -3,6 +3,7 @@ import {
   RiAddLine,
   RiAlertLine,
   RiArrowLeftLine,
+  RiCheckboxCircleLine,
   RiCheckLine,
   RiCpuLine,
   RiDeleteBinLine,
@@ -16,7 +17,6 @@ import {
   RiRfidLine,
   RiSettings3Line,
   RiShieldCheckLine,
-  RiToolsLine,
   RiUsbLine,
   RiUser3Line,
   RiWifiLine,
@@ -237,11 +237,11 @@ export function AttendlyWorkspacePage({
   const [savingUser, setSavingUser] = useState(false);
   const [deleteUserTarget, setDeleteUserTarget] = useState<AttendlyEmployeeRow | null>(null);
 
-  // RFID Card modal state
-  const [cardTargetUser, setCardTargetUser] = useState<AttendlyEmployeeRow | null>(null);
-  const [manualCardUid, setManualCardUid] = useState("");
+  // Live card enrollment — the single RFID registration workflow.
+  const [enrollmentDialogOpen, setEnrollmentDialogOpen] = useState(false);
+  const [associationEmployeeId, setAssociationEmployeeId] = useState("");
   const [cardLabel, setCardLabel] = useState("");
-  const [enrollingCard, setEnrollingCard] = useState(false);
+  const [savingAssociation, setSavingAssociation] = useState(false);
   /**
    * Live enrollment is a polled session, not a fire-and-forget POST. The old
    * `liveEnrollActive` boolean was set true, never revisited, and produced the
@@ -269,6 +269,8 @@ export function AttendlyWorkspacePage({
   >("flash");
   const [renameValue, setRenameValue] = useState("");
   const [renaming, setRenaming] = useState(false);
+  /** The wiring SVG stays collapsed so Settings remains compact. */
+  const [wiringDiagramOpen, setWiringDiagramOpen] = useState(false);
   const [resetLogOpen, setResetLogOpen] = useState(false);
   const [resetLogConfirm, setResetLogConfirm] = useState("");
   const [resettingLog, setResettingLog] = useState(false);
@@ -498,16 +500,36 @@ export function AttendlyWorkspacePage({
     }
   }
 
-  // RFID Card registration & management
+  // RFID card registration — one process: live enrollment only.
+
+  /** Opens the single live-enrollment dialog, optionally pre-picking a user. */
+  function openEnrollmentDialog(preset?: AttendlyEmployeeRow | null) {
+    setEnrollment(INITIAL_ENROLLMENT_STATE);
+    setAssociationEmployeeId(preset?.id ?? "");
+    setCardLabel(preset ? `${preset.full_name} Card` : "");
+    setEnrollmentDialogOpen(true);
+  }
+
+  function closeEnrollmentDialog() {
+    if (isPollingPhase(enrollment.phase)) {
+      void handleCancelEnrollment();
+    }
+    setEnrollment(INITIAL_ENROLLMENT_STATE);
+    setEnrollmentDialogOpen(false);
+    setAssociationEmployeeId("");
+    setCardLabel("");
+  }
 
   /**
    * Starts a live enrollment session and remembers its id.
    *
    * The session id is the whole point: without it the dashboard has nothing to
    * poll, which is exactly how the modal used to get stuck on "Waiting for card
-   * tap..." after the card had already been saved.
+   * tap..." after the card had already been saved. No user is pre-bound: the
+   * board only reports the tapped UID, and the operator associates it with a
+   * user after the server answers "Card Detected".
    */
-  async function handleStartLiveEnrollment(emp: AttendlyEmployeeRow) {
+  async function handleStartLiveEnrollment() {
     setEnrollment({
       ...INITIAL_ENROLLMENT_STATE,
       phase: "starting",
@@ -519,11 +541,7 @@ export function AttendlyWorkspacePage({
         remainingSeconds?: number;
       }>(`/api/projects/${projectId}/attendly/enrollments`, {
         method: "POST",
-        body: JSON.stringify({
-          employeeId: emp.id,
-          ...(emp.activeCard ? { replaceCardId: emp.activeCard.id } : {}),
-          cardLabel: cardLabel.trim() || `${emp.full_name} Card`,
-        }),
+        body: JSON.stringify({}),
       });
       const sessionId = res?.enrollment?.id ?? null;
       if (!sessionId) {
@@ -554,6 +572,44 @@ export function AttendlyWorkspacePage({
           err instanceof Error ? err.message : "Could not start live enrollment.",
         canRetry: true,
       });
+    }
+  }
+
+  /**
+   * "Save Card": associates the detected UID with the chosen user. Success is
+   * taken only from the server's committed session + card rows — the same rule
+   * the state machine enforces for every other transition.
+   */
+  async function handleSaveAssociation() {
+    const sessionId = enrollment.sessionId;
+    if (!sessionId || !associationEmployeeId || savingAssociation) return;
+    setSavingAssociation(true);
+    try {
+      const res = await apiFetch<{
+        enrollment: EnrollmentPollPayload["enrollment"];
+        card: EnrollmentPollPayload["card"];
+      }>(`/api/projects/${projectId}/attendly/enrollments/${sessionId}/save`, {
+        method: "POST",
+        body: JSON.stringify({
+          employeeId: associationEmployeeId,
+          ...(cardLabel.trim() ? { cardLabel: cardLabel.trim() } : {}),
+        }),
+      });
+      setEnrollment((prev) =>
+        reduceEnrollment(prev, {
+          enrollment: res.enrollment,
+          card: res.card,
+          remainingSeconds: 0,
+          terminal: true,
+        })
+      );
+      toast.success("Card saved and assigned.");
+      void loadWorkspace();
+    } catch (err) {
+      // Stay in the detected phase: the operator can retry the save or cancel.
+      toast.error(err instanceof Error ? err.message : "Could not save the card.");
+    } finally {
+      setSavingAssociation(false);
     }
   }
 
@@ -656,43 +712,6 @@ export function AttendlyWorkspacePage({
       message: "Enrollment cancelled. Nothing was saved.",
       needsNewSession: true,
     });
-  }
-
-  async function handleRegisterManualCard() {
-    if (!cardTargetUser || !manualCardUid.trim()) return;
-    const normalizedUid = manualCardUid.trim().toUpperCase();
-    // Client-side duplicate check (backend also enforces uniqueness)
-    const duplicate = cards.find(
-      (c) => c.card_uid.toUpperCase() === normalizedUid && c.status === "active"
-    );
-    if (duplicate) {
-      toast.error("This RFID card UID is already assigned to an active user.");
-      return;
-    }
-    setEnrollingCard(true);
-    try {
-      /* The Worker exposes manual entry at /attendly/cards/manual. The old
-       * /attendly/cards path has no POST handler, so every manual registration
-       * failed with a 404 that read like a validation error. */
-      await apiFetch(`/api/projects/${projectId}/attendly/cards/manual`, {
-        method: "POST",
-        body: JSON.stringify({
-          employeeId: cardTargetUser.id,
-          cardUid: normalizedUid,
-          cardLabel: cardLabel.trim() || `${cardTargetUser.full_name} Card`,
-          ...(cardTargetUser.activeCard ? { replaceCardId: cardTargetUser.activeCard.id } : {}),
-        }),
-      });
-      toast.success("RFID card registered.");
-      setCardTargetUser(null);
-      setManualCardUid("");
-      setCardLabel("");
-      await loadWorkspace();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not register RFID card.");
-    } finally {
-      setEnrollingCard(false);
-    }
   }
 
   /**
@@ -1074,14 +1093,11 @@ export function AttendlyWorkspacePage({
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => {
-                          setCardTargetUser(emp);
-                          setManualCardUid("");
-                          setCardLabel(`${emp.full_name} Card`);
-                        }}
+                        data-testid={`enroll-card-${emp.id}`}
+                        onClick={() => openEnrollmentDialog(emp)}
                       >
                         <RiRfidLine className="mr-1 size-3.5" />
-                        {emp.activeCard ? "Replace Card" : "Register Card"}
+                        Enroll Card
                       </Button>
                       {emp.activeCard ? (
                         <Button
@@ -1270,24 +1286,60 @@ export function AttendlyWorkspacePage({
       {/* SECTION 4: SETTINGS */}
       {section === "settings" && (
         <div className="space-y-6" data-testid="attendly-section-settings">
-          {/* 4.1 Board & Hardware: identity + derived health (never `status` alone) */}
+          {/* 4.1 Board & Hardware: identity, derived health (never `status`
+              alone), and the guided setup / repair / recovery flows. */}
           <section
             className="space-y-3 rounded-2xl border border-border bg-card p-5"
             data-testid="attendly-board-hardware"
           >
-            <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-sm font-semibold text-foreground">Board &amp; Hardware</h2>
                 <p className="text-xs text-muted-foreground">
-                  Assigned ESP32 terminal and its live health. Replacing a broken board preserves
-                  all users, RFID cards, and attendance history.
+                  Assigned ESP32 terminal and its live health. Repairs preserve this project&apos;s
+                  users, RFID cards and attendance history; replacing a broken board does too.
                 </p>
               </div>
               {canManage && (
-                <Button size="sm" variant="outline" onClick={() => setReplaceBoardOpen(true)}>
-                  <RiCpuLine className="mr-1.5 size-4" />
-                  Replace Board
-                </Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSetupModalView("setup");
+                      setSetupModalOpen(true);
+                    }}
+                  >
+                    <RiRfidLine className="mr-1.5 size-4" />
+                    Setup Reader
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSetupModalView("recover");
+                      setSetupModalOpen(true);
+                    }}
+                  >
+                    <RiWifiLine className="mr-1.5 size-4" />
+                    Repair Connection
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSetupModalView("diagnostics");
+                      setSetupModalOpen(true);
+                    }}
+                  >
+                    <RiShieldCheckLine className="mr-1.5 size-4" />
+                    Recovery &amp; Diagnostics
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => setReplaceBoardOpen(true)}>
+                    <RiCpuLine className="mr-1.5 size-4" />
+                    Replace Board
+                  </Button>
+                </div>
               )}
             </div>
 
@@ -1379,29 +1431,189 @@ export function AttendlyWorkspacePage({
           {/* 4.1b Attendance policy: every attendance rule lives here. */}
           <AttendlyPolicyEditor projectId={projectId} canManage={canManage} />
 
-          {/* 4.2 Wiring and Pins */}
-          {detail.boardSpec && (
-            <section className="space-y-4 rounded-2xl border border-border bg-card p-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-semibold text-foreground">Wiring and Pins</h2>
-                  <p className="text-xs text-muted-foreground">
-                    Edit GPIO assignments using the HomecoreOS pin-management modal.
-                  </p>
-                </div>
+          {/* 4.2 RFID & Users: registered cards + the single live-enrollment
+              workflow (detect → associate → save). */}
+          <section
+            className="space-y-3 rounded-2xl border border-border bg-card p-5"
+            data-testid="attendly-rfid-users"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-foreground">RFID &amp; Users</h2>
+                <p className="text-xs text-muted-foreground">
+                  Registered cards and live enrollment: start a session, tap the card on the
+                  reader, confirm the detected UID and assign it to a user. Cards already
+                  registered are never re-registered from here.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" onClick={() => setSection("users")}>
+                  <RiUser3Line className="mr-1.5 size-4" />
+                  Manage Users
+                </Button>
                 {canManage && (
                   <Button
                     size="sm"
-                    disabled={savingPins || !settingsPinValidation?.valid}
-                    onClick={() => void handleSavePins()}
+                    disabled={!boardOnline}
+                    onClick={() => openEnrollmentDialog()}
+                    data-testid="attendly-start-enrollment"
                   >
-                    <RiCheckLine className="mr-1.5 size-4" />
-                    {savingPins ? "Saving..." : "Save Wiring Changes"}
+                    <RiRfidLine className="mr-1.5 size-4" />
+                    Start Live Card Enrollment
                   </Button>
                 )}
               </div>
+            </div>
+            {canManage && !boardOnline && (
+              <p className="text-[11px] text-muted-foreground">
+                The reader must be online for live card enrollment.
+              </p>
+            )}
 
-              {settingsWiringPlan && (
+            <div className="overflow-x-auto rounded-xl border border-border">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-border bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground">
+                  <tr>
+                    <th className="px-4 py-2.5">Card UID</th>
+                    <th className="px-4 py-2.5">Label</th>
+                    <th className="px-4 py-2.5">Assigned To</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5">Last Scanned</th>
+                    {canManage && <th className="px-4 py-2.5 text-right">Actions</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/70">
+                  {cards.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={canManage ? 6 : 5}
+                        className="px-4 py-8 text-center text-muted-foreground"
+                      >
+                        No RFID cards registered yet. Use{" "}
+                        <span className="font-medium text-foreground">
+                          Start Live Card Enrollment
+                        </span>{" "}
+                        to register the first one.
+                      </td>
+                    </tr>
+                  ) : (
+                    cards.map((card) => (
+                      <tr key={card.id} className="hover:bg-muted/20">
+                        <td className="px-4 py-2.5 font-mono font-semibold text-foreground">
+                          {card.card_uid}
+                        </td>
+                        <td className="px-4 py-2.5 text-muted-foreground">
+                          {card.card_label ?? "—"}
+                        </td>
+                        <td className="px-4 py-2.5 text-foreground">
+                          {card.employee ? (
+                            <span>
+                              {card.employee.full_name}{" "}
+                              <span className="font-mono text-[11px] text-muted-foreground">
+                                ({card.employee.employee_code})
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground">Unassigned</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <Badge
+                            variant={
+                              card.status === "active"
+                                ? "success"
+                                : card.status === "lost"
+                                  ? "destructive"
+                                  : "outline"
+                            }
+                            size="sm"
+                          >
+                            {card.status}
+                          </Badge>
+                        </td>
+                        <td className="px-4 py-2.5 text-muted-foreground">
+                          {card.last_scanned_at ? formatServerTimestamp(card.last_scanned_at) : "Never"}
+                        </td>
+                        {canManage && (
+                          <td className="px-4 py-2.5 text-right">
+                            {card.status === "active" ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                data-testid={`deactivate-card-${card.id}`}
+                                onClick={() => void handleDeactivateCard(card.id)}
+                              >
+                                Deactivate
+                              </Button>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                data-testid={`activate-card-${card.id}`}
+                                onClick={() => void handleActivateCard(card.id)}
+                              >
+                                Reactivate
+                              </Button>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* 4.3 Wiring and Pins — the schematic is collapsed by default so
+              Settings stays compact; "View Wiring Diagram" expands it inline. */}
+          {detail.boardSpec && (
+            <section
+              className="space-y-4 rounded-2xl border border-border bg-card p-5"
+              data-testid="attendly-wiring-pins"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-foreground">Wiring &amp; Pins</h2>
+                  <p className="text-xs text-muted-foreground">
+                    Edit GPIO assignments using the HomecoreOS pin-management modal. The full
+                    schematic stays collapsed until you ask for it.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    data-testid="attendly-wiring-toggle"
+                    aria-expanded={wiringDiagramOpen}
+                    onClick={() => setWiringDiagramOpen((open) => !open)}
+                  >
+                    {wiringDiagramOpen ? (
+                      <>
+                        <RiEyeOffLine className="mr-1.5 size-4" />
+                        Hide Wiring Diagram
+                      </>
+                    ) : (
+                      <>
+                        <RiEyeLine className="mr-1.5 size-4" />
+                        View Wiring Diagram
+                      </>
+                    )}
+                  </Button>
+                  {canManage && (
+                    <Button
+                      size="sm"
+                      disabled={savingPins || !settingsPinValidation?.valid}
+                      onClick={() => void handleSavePins()}
+                    >
+                      <RiCheckLine className="mr-1.5 size-4" />
+                      {savingPins ? "Saving..." : "Save Wiring Changes"}
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {wiringDiagramOpen && settingsWiringPlan && (
                 <ProjectBoardWiringDiagram
                   boardSpec={detail.boardSpec}
                   wiringPlan={settingsWiringPlan}
@@ -1450,7 +1662,7 @@ export function AttendlyWorkspacePage({
             </section>
           )}
 
-          {/* 4.3 Firmware & Updates: OTA management for this project's reader */}
+          {/* 4.4 Firmware & Updates: OTA management for this project's reader */}
           <section
             className="space-y-3 rounded-2xl border border-border bg-card p-5"
             data-testid="attendly-firmware-updates"
@@ -1561,60 +1773,110 @@ export function AttendlyWorkspacePage({
             )}
           </section>
 
-          {/* 4.4 Reader actions: install, setup, repair, diagnose (Attendly
-              presentation of the shared ControllerSetupModal). */}
+          {/* 4.5 Diagnostics: device health and recent problems, all from
+              data the workspace already fetched — no extra page or request. */}
           <section
             className="space-y-3 rounded-2xl border border-border bg-card p-5"
-            data-testid="attendly-reader-actions"
+            data-testid="attendly-diagnostics"
           >
-            <div className="flex items-center gap-2">
-              <RiToolsLine className="size-4 text-teal-600 dark:text-teal-400" />
-              <h2 className="text-sm font-semibold text-foreground">Setup, Repair &amp; Recovery</h2>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              Guided flows for the assigned reader. Repairs preserve this project&apos;s identity,
-              users, RFID cards and attendance history.
-            </p>
-            {canManage && (
-              <div className="grid gap-2 sm:grid-cols-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    setSetupModalView("setup");
-                    setSetupModalOpen(true);
-                  }}
-                >
-                  <RiRfidLine className="mr-1.5 size-4" />
-                  Setup Reader
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    setSetupModalView("recover");
-                    setSetupModalOpen(true);
-                  }}
-                >
-                  <RiWifiLine className="mr-1.5 size-4" />
-                  Repair Connection
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    setSetupModalView("diagnostics");
-                    setSetupModalOpen(true);
-                  }}
-                >
-                  <RiShieldCheckLine className="mr-1.5 size-4" />
-                  Recovery &amp; Diagnostics
-                </Button>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <RiAlertLine className="size-4 text-teal-600 dark:text-teal-400" />
+                <h2 className="text-sm font-semibold text-foreground">Diagnostics</h2>
               </div>
-            )}
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" onClick={() => void loadWorkspace()}>
+                  <RiRefreshLine className="mr-1.5 size-3.5" />
+                  Refresh
+                </Button>
+                {canManage && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSetupModalView("diagnostics");
+                      setSetupModalOpen(true);
+                    }}
+                  >
+                    <RiShieldCheckLine className="mr-1.5 size-4" />
+                    Open Recovery Console
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid gap-3 text-xs sm:grid-cols-3">
+              <div className="rounded-xl border border-border/70 bg-muted/30 p-3.5">
+                <div className="text-muted-foreground">Hardware Test</div>
+                <div className="mt-0.5 font-semibold text-foreground">
+                  {detail.project.hardware_test_status === "passed"
+                    ? "Passed"
+                    : detail.project.hardware_test_status === "failed"
+                      ? "Failed"
+                      : detail.project.hardware_test_status === "pending"
+                        ? "Pending"
+                        : "Not run"}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  {detail.project.hardware_tested_at
+                    ? `Last run ${formatServerTimestamp(detail.project.hardware_tested_at)}`
+                    : "RC522, buzzer and display self-test"}
+                </div>
+              </div>
+              <div className="rounded-xl border border-border/70 bg-muted/30 p-3.5">
+                <div className="text-muted-foreground">Reader Health</div>
+                <div className="mt-0.5 font-semibold text-foreground">{boardHealth.label}</div>
+                <div className="text-[11px] text-muted-foreground">{boardHealth.detail}</div>
+              </div>
+              <div className="rounded-xl border border-border/70 bg-muted/30 p-3.5">
+                <div className="text-muted-foreground">Reported Firmware</div>
+                <div className="mt-0.5 font-mono font-semibold text-foreground">
+                  {detail.board?.firmware_version ?? "Not reported"}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  {detail.board?.reported_firmware_family ?? "Family not reported"}
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-border/70 bg-muted/30 p-3.5">
+              <div className="text-xs font-medium text-foreground">
+                Recent Warnings &amp; Errors
+              </div>
+              {detail.events.filter((e) => e.severity !== "info").length === 0 ? (
+                <p className="text-[11px] text-muted-foreground">
+                  No warnings or errors recorded for this project.
+                </p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {detail.events
+                    .filter((e) => e.severity !== "info")
+                    .slice(0, 8)
+                    .map((ev) => (
+                      <li
+                        key={ev.id}
+                        className="flex flex-wrap items-start justify-between gap-2 text-[11px]"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <Badge
+                            variant={ev.severity === "error" ? "destructive" : "warning"}
+                            size="sm"
+                          >
+                            {ev.severity}
+                          </Badge>
+                          <span className="text-foreground">{ev.summary}</span>
+                        </span>
+                        <span className="shrink-0 text-muted-foreground">
+                          {formatServerTimestamp(ev.created_at)}
+                        </span>
+                      </li>
+                    ))}
+                </ul>
+              )}
+            </div>
           </section>
 
-          {/* 4.5 Attendance Data */}
+          {/* 4.6 Attendance Data */}
           <section className="space-y-3 rounded-2xl border border-amber-500/30 bg-card p-5">
             <div className="flex items-center gap-2">
               <RiAlertLine className="size-4 text-amber-500" />
@@ -1640,7 +1902,7 @@ export function AttendlyWorkspacePage({
             )}
           </section>
 
-          {/* 4.6 Project Management */}
+          {/* 4.7 Project Management */}
           <section className="space-y-4 rounded-2xl border border-destructive/30 bg-card p-5">
             <h2 className="text-sm font-semibold text-foreground">Project Management</h2>
 
@@ -1740,38 +2002,28 @@ export function AttendlyWorkspacePage({
         </DialogContent>
       </Dialog>
 
-      {/* Register / Replace RFID Card Dialog */}
+      {/* Live Card Enrollment Dialog — the single RFID registration workflow:
+          start a server session → the board buzzes on tap → "Card Detected"
+          with the UID → associate a user → Save or Cancel. */}
       <Dialog
-        open={Boolean(cardTargetUser)}
+        open={enrollmentDialogOpen}
         onOpenChange={(open) => {
-          if (!open) {
-            // Closing the modal must also cancel a live session, or the reader
-            // keeps its enrollment window open and the next tap becomes a
-            // surprise enrollment the operator never asked for.
-            if (isPollingPhase(enrollment.phase)) {
-              void handleCancelEnrollment();
-            } else {
-              setEnrollment(INITIAL_ENROLLMENT_STATE);
-            }
-            setCardTargetUser(null);
-            setManualCardUid("");
-            setCardLabel("");
-          }
+          // Closing the modal must also cancel a live session, or the reader
+          // keeps its enrollment window open and the next tap becomes a
+          // surprise enrollment the operator never asked for.
+          if (!open) closeEnrollmentDialog();
         }}
       >
         <DialogContent className="max-w-md">
           <DialogHeader>
-            <DialogTitle>
-              {cardTargetUser?.activeCard ? "Replace RFID Card" : "Register RFID Card"}
-            </DialogTitle>
+            <DialogTitle>Live Card Enrollment</DialogTitle>
             <DialogDescription>
-              {cardTargetUser?.activeCard
-                ? `The current card stays active until a replacement is confirmed. Reading for ${cardTargetUser.full_name}.`
-                : `Assign an RFID card to ${cardTargetUser?.full_name}. Duplicate card assignments are blocked automatically.`}
+              Start a session, tap the card on the reader, confirm the detected UID and assign
+              it to a user. Cards that are already registered are refused automatically.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
-            {cardTargetUser && isPollingPhase(enrollment.phase) ? (
+            {(enrollment.phase === "starting" || isPollingPhase(enrollment.phase)) && (
               <div
                 className="space-y-3 rounded-xl border border-border/70 bg-muted/30 p-3.5"
                 data-testid="attendly-enrollment-status"
@@ -1794,208 +2046,204 @@ export function AttendlyWorkspacePage({
                     <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
                       Detected card
                     </div>
-                    <div className="font-mono text-sm text-foreground">
+                    <div
+                      className="font-mono text-sm text-foreground"
+                      data-testid="attendly-detected-uid"
+                    >
                       {enrollment.detectedCardUid}
                     </div>
                   </div>
                 ) : null}
 
-                <ol className="space-y-1 text-[11px] text-muted-foreground">
+                <ol className="space-y-2">
                   {(
                     [
-                      ["waiting", "Waiting for the card tap"],
-                      ["detected", "Card detected"],
-                      ["validating", "Validating with the server"],
-                      ["saving", "Saving the assignment"],
+                      {
+                        key: "start",
+                        label: "Enrollment started on the reader",
+                        done: ["waiting", "detected", "validating", "saving"].includes(
+                          enrollment.phase
+                        ),
+                      },
+                      {
+                        key: "tap",
+                        label: "Tap the card — the server answers Card Detected",
+                        done: ["detected", "validating", "saving"].includes(enrollment.phase),
+                      },
+                      {
+                        key: "save",
+                        label: "Confirm the user and Save Card",
+                        done: ["saving"].includes(enrollment.phase),
+                      },
                     ] as const
-                  ).map(([phase, label]) => {
-                    const order = ["waiting", "detected", "validating", "saving"];
-                    const currentIndex = order.indexOf(
-                      enrollment.phase === "starting" ? "waiting" : enrollment.phase
-                    );
-                    const index = order.indexOf(phase);
-                    const done = index < currentIndex;
-                    const active = index === currentIndex;
-                    return (
-                      <li
-                        key={phase}
-                        className={cn(
-                          "flex items-center gap-1.5",
-                          done && "text-emerald-600",
-                          active && "font-medium text-foreground"
-                        )}
+                  ).map((step) => (
+                    <li key={step.key} className="flex items-center gap-2 text-[11px]">
+                      <RiCheckboxCircleLine
+                        className={`size-3.5 ${step.done ? "text-success" : "text-muted-foreground"}`}
+                      />
+                      <span
+                        className={
+                          step.done
+                            ? "text-success"
+                            : step.key === "tap" && enrollment.phase === "waiting"
+                              ? "text-foreground"
+                              : "text-muted-foreground"
+                        }
                       >
-                        {done ? (
-                          <RiCheckLine className="size-3" />
-                        ) : active ? (
-                          <RiLoader4Line className="size-3 animate-spin" />
-                        ) : (
-                          <span className="size-3" />
-                        )}
-                        {label}
-                      </li>
-                    );
-                  })}
+                        {step.label}
+                      </span>
+                    </li>
+                  ))}
                 </ol>
 
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="w-full"
-                  onClick={() => void handleCancelEnrollment()}
-                >
-                  Cancel Enrollment
-                </Button>
+                {enrollment.phase === "detected" ? (
+                  <div
+                    className="space-y-2 rounded-xl border border-border/60 bg-background/60 p-3"
+                    data-testid="attendly-enrollment-associate"
+                  >
+                    <label
+                      htmlFor="enroll-associate-user"
+                      className="text-xs font-medium text-foreground"
+                    >
+                      Assign this card to
+                    </label>
+                    <select
+                      id="enroll-associate-user"
+                      data-testid="attendly-associate-select"
+                      className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-xs shadow-xs ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      value={associationEmployeeId}
+                      onChange={(e) => setAssociationEmployeeId(e.target.value)}
+                    >
+                      <option value="">Choose a user…</option>
+                      {employees
+                        .filter((emp) => emp.status === "active")
+                        .map((emp) => (
+                          <option key={emp.id} value={emp.id}>
+                            {emp.full_name} ({emp.employee_code})
+                          </option>
+                        ))}
+                    </select>
+                    <Input
+                      value={cardLabel}
+                      onChange={(e) => setCardLabel(e.target.value)}
+                      placeholder="Card label (optional)"
+                      maxLength={64}
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void handleCancelEnrollment()}
+                        data-testid="attendly-cancel-enrollment"
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        size="sm"
+                        disabled={!associationEmployeeId || savingAssociation}
+                        onClick={() => void handleSaveAssociation()}
+                        data-testid="attendly-save-card"
+                      >
+                        {savingAssociation ? "Saving..." : "Save Card"}
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-full"
+                    onClick={() => void handleCancelEnrollment()}
+                    data-testid="attendly-cancel-enrollment"
+                  >
+                    Cancel Enrollment
+                  </Button>
+                )}
               </div>
-            ) : null}
+            )}
 
-            {enrollment.phase === "success" && enrollment.savedCard ? (
+            {enrollment.phase === "success" && (
               <div
-                className="space-y-2 rounded-xl border border-emerald-500/40 bg-emerald-500/5 p-3.5"
+                className="space-y-2 rounded-xl border border-success/40 bg-success/5 p-4"
                 data-testid="attendly-enrollment-success"
               >
-                <div className="flex items-center gap-1.5 text-sm font-medium text-emerald-700 dark:text-emerald-400">
-                  <RiShieldCheckLine className="size-4" />
-                  {phasePresentation("success").label}
+                <div className="flex items-center gap-2">
+                  <RiCheckboxCircleLine className="size-4 text-success" />
+                  <span className="text-sm font-medium text-foreground">
+                    Card saved and assigned
+                  </span>
                 </div>
-                <p className="text-[11px] text-muted-foreground">{enrollment.message}</p>
-                <div className="rounded-lg border border-border/60 bg-background/60 px-2.5 py-2">
-                  <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
-                    Assigned card
-                  </div>
-                  <div className="font-mono text-sm">{enrollment.savedCard.cardUid}</div>
-                  {enrollment.savedCard.cardLabel ? (
-                    <div className="text-[11px] text-muted-foreground">
-                      {enrollment.savedCard.cardLabel}
-                    </div>
-                  ) : null}
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="w-full"
-                  onClick={() => {
-                    setEnrollment(INITIAL_ENROLLMENT_STATE);
-                    setCardTargetUser(null);
-                    setManualCardUid("");
-                    setCardLabel("");
-                  }}
-                >
+                <p className="text-[11px] text-muted-foreground">
+                  Card {enrollment.savedCard?.cardUid ?? ""} is assigned to{" "}
+                  {employees.find((emp) => emp.id === associationEmployeeId)?.full_name ??
+                    "the selected user"}
+                  . The reader will enroll future taps normally.
+                </p>
+                <Button size="sm" className="w-full" onClick={closeEnrollmentDialog}>
                   Done
                 </Button>
               </div>
-            ) : null}
+            )}
 
             {enrollment.phase !== "idle" &&
-            enrollment.phase !== "success" &&
-            !isPollingPhase(enrollment.phase) ? (
-              <div
-                className={cn(
-                  "space-y-2 rounded-xl border p-3.5",
-                  enrollment.phase === "conflict" ||
-                    enrollment.phase === "timeout" ||
-                    enrollment.phase === "already_registered"
-                    ? "border-amber-500/40 bg-amber-500/5"
-                    : enrollment.phase === "cancelled"
-                      ? "border-border/70 bg-muted/30"
-                      : "border-destructive/40 bg-destructive/5"
+              enrollment.phase !== "success" &&
+              !isPollingPhase(enrollment.phase) &&
+              enrollment.phase !== "starting" && (
+                <div className="space-y-2 rounded-xl border border-border/70 bg-muted/30 p-3.5">
+                  <div className="text-xs font-medium text-foreground">
+                    {phasePresentation(enrollment.phase).label}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">{enrollment.message}</p>
+                  {enrollment.needsNewSession ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="w-full"
+                      onClick={() => {
+                        setEnrollment(INITIAL_ENROLLMENT_STATE);
+                        void handleStartLiveEnrollment();
+                      }}
+                    >
+                      Start a New Enrollment
+                    </Button>
+                  ) : enrollment.canRetry ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="w-full"
+                      onClick={() => {
+                        setEnrollment(INITIAL_ENROLLMENT_STATE);
+                        void handleStartLiveEnrollment();
+                      }}
+                    >
+                      Try Again
+                    </Button>
+                  ) : null}
+                </div>
+              )}
+
+            {enrollment.phase === "idle" && (
+              <div className="space-y-2 rounded-xl border border-border/70 bg-muted/30 p-3.5">
+                <Button
+                  size="sm"
+                  className="w-full"
+                  disabled={!boardOnline}
+                  onClick={() => void handleStartLiveEnrollment()}
+                  data-testid="attendly-start-live-enrollment"
+                >
+                  <RiRfidLine className="mr-1.5 size-4" />
+                  Start Live Card Enrollment
+                </Button>
+                {!boardOnline && (
+                  <p className="text-[11px] text-muted-foreground">
+                    The reader must be online to start live enrollment.
+                  </p>
                 )}
-                data-testid="attendly-enrollment-terminal"
-                data-phase={enrollment.phase}
-              >
-                <div className="flex items-center gap-1.5 text-sm font-medium">
-                  <RiAlertLine className="size-4" />
-                  {phasePresentation(enrollment.phase).label}
-                </div>
-                <p className="text-[11px] text-muted-foreground">{enrollment.message}</p>
-                {enrollment.needsNewSession && cardTargetUser ? (
-                  <Button
-                    size="sm"
-                    className="w-full"
-                    onClick={() => {
-                      setEnrollment(INITIAL_ENROLLMENT_STATE);
-                      void handleStartLiveEnrollment(cardTargetUser);
-                    }}
-                  >
-                    <RiRefreshLine className="mr-1.5 size-4" />
-                    Start a New Enrollment
-                  </Button>
-                ) : enrollment.canRetry && cardTargetUser ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="w-full"
-                    onClick={() => {
-                      setEnrollment(INITIAL_ENROLLMENT_STATE);
-                      void handleStartLiveEnrollment(cardTargetUser);
-                    }}
-                  >
-                    Try Again
-                  </Button>
-                ) : null}
               </div>
-            ) : null}
-
-            {cardTargetUser && !isPollingPhase(enrollment.phase) && enrollment.phase !== "success" ? (
-              <div className="space-y-3">
-                <div className="rounded-xl border border-border/70 bg-muted/30 p-3.5 space-y-2">
-                  <div className="text-xs font-medium text-foreground">
-                    Option 1: Live Tap on ESP32 Reader
-                  </div>
-                  <Button
-                    size="sm"
-                    className="w-full"
-                    disabled={!boardOnline}
-                    onClick={() => void handleStartLiveEnrollment(cardTargetUser)}
-                  >
-                    <RiRfidLine className="mr-1.5 size-4" />
-                    Start Live Card Enrollment
-                  </Button>
-                  {!boardOnline && (
-                    <p className="text-[11px] text-muted-foreground">
-                      Board must be online for live tap enrollment.
-                    </p>
-                  )}
-                </div>
-
-                <div className="space-y-2">
-                  <div className="text-xs font-medium text-foreground">
-                    Option 2: Enter RFID Card UID Manually
-                  </div>
-                  <Input
-                    value={manualCardUid}
-                    onChange={(e) => setManualCardUid(e.target.value)}
-                    placeholder="e.g. A1B2C3D4"
-                  />
-                  <Input
-                    value={cardLabel}
-                    onChange={(e) => setCardLabel(e.target.value)}
-                    placeholder="Card label (optional)"
-                  />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="w-full"
-                    disabled={enrollingCard || !manualCardUid.trim()}
-                    onClick={() => void handleRegisterManualCard()}
-                  >
-                    {enrollingCard ? "Registering..." : "Save Card UID Manually"}
-                  </Button>
-                </div>
-              </div>
-            ) : null}
+            )}
           </div>
           <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                if (isPollingPhase(enrollment.phase)) {
-                  void handleCancelEnrollment();
-                }
-                setEnrollment(INITIAL_ENROLLMENT_STATE);
-                setCardTargetUser(null);
-              }}
-            >
+            <Button variant="ghost" onClick={closeEnrollmentDialog}>
               Close
             </Button>
           </DialogFooter>

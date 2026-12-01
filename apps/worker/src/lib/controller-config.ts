@@ -109,6 +109,12 @@ export interface ConsolidatedControllerConfigSnapshot {
     slug: string;
     displayType: string;
     scanDebounceMs: number;
+    /**
+     * Attendance policy version. Part of the structural hash so saving a new
+     * policy version is a config change: the snapshot publish prompts the
+     * board to re-fetch its offline bootstrap (policy + active users).
+     */
+    policyVersion: number;
     pins: Record<string, number | null>;
   };
 }
@@ -518,17 +524,20 @@ export async function buildConsolidatedControllerConfig(
         template_slug: string;
         display_type: string;
         pin_config: Record<string, number | null> | null;
-        settings: { scanDebounceSeconds?: number } | null;
+        settings: { scanDebounceSeconds?: number; policyVersion?: number } | null;
       };
       const debounceSec =
         typeof p.settings?.scanDebounceSeconds === "number" && p.settings.scanDebounceSeconds >= 2
           ? p.settings.scanDebounceSeconds
           : 10;
+      const rawPolicyVersion =
+        typeof p.settings?.policyVersion === "number" ? p.settings.policyVersion : 1;
       projectConfigBlock = {
         projectId: p.id,
         slug: p.template_slug || "attendly",
         displayType: p.display_type || "none",
         scanDebounceMs: Math.min(60_000, Math.max(1_000, Math.round(debounceSec * 1000))),
+        policyVersion: Math.max(1, Math.round(rawPolicyVersion)),
         pins: normalizeProjectPinConfig(p.pin_config),
       };
     }

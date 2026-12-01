@@ -56,3 +56,14 @@ CONFIG_HTTPD_MAX_URI_LEN=512
 
 # Main Task Stack
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# Memory: PSRAM remains optional (boards without PSRAM are unaffected — these
+# options only take effect where a board overlay enables CONFIG_SPIRAM). On
+# PSRAM boards, allow plain malloc() to place large allocations — most
+# importantly the offline-attendance queue's flash mirror (64-256 KiB) — in
+# PSRAM when internal SRAM is tight, so the offline queue keeps working on
+# 16 MB targets instead of failing its allocation. Small allocations stay in
+# internal SRAM for speed; DMA-capable drivers keep using heap_caps internally.
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768

@@ -90,6 +90,12 @@ export type ServerEnrollmentStatus =
 export interface EnrollmentServerRow {
   id: string;
   status: ServerEnrollmentStatus;
+  /**
+   * The user bound to this session. `null` on the association-first flow: the
+   * tap has been detected but nothing may be saved until the operator picks
+   * the user in the dialog.
+   */
+  employee_id?: string | null;
   detected_card_uid: string | null;
   registered_card_id: string | null;
   error_message: string | null;
@@ -191,6 +197,19 @@ export function reduceEnrollment(
       // write is in flight: "Saving". Otherwise "Validating" - the server is
       // holding the card it read while it checks ownership.
       const uidLine = detectedUid ? `Card ${formatUid(detectedUid)} detected. ` : "Card detected. ";
+      // Association-first sessions carry an explicit `employee_id: null`: hold
+      // on "detected" (Card Detected + the Save/Cancel step) until the operator
+      // assigns the card. A session that already carries a user — or a payload
+      // from before this field existed — proceeds on its own.
+      if (row.employee_id === null && !options.requestInFlight) {
+        return {
+          ...base,
+          phase: "detected",
+          message: `${uidLine}Confirm the card and assign it to a user.`,
+          canRetry: false,
+          needsNewSession: false,
+        };
+      }
       return {
         ...base,
         phase: options.requestInFlight ? "saving" : "validating",

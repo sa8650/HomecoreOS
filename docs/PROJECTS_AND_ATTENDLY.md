@@ -13,7 +13,7 @@ Projects & Attendly use the existing HomecoreOS stack. The implementation is not
 | Layer | Implementation |
 |---|---|
 | **Shared Catalog & Pin Engine** | `packages/shared/src/projects/` (`ATTENDLY_PROJECT_TEMPLATE`, `evaluateBoardForProjectTemplate`, `resolveDefaultProjectPinMap`, `validateProjectPinConfig`, `buildProjectBoardWiringPlan`, `evaluateAttendanceScan`) |
-| **PostgreSQL Schema** | `database/migrations/0013_projects_and_attendly.sql` (`project_templates`, `projects`, `project_board_assignments`, `project_employees`, `project_rfid_cards`, `project_rfid_enrollments`, `project_attendance_events`, `project_attendance_records`, `project_events`, plus `firmware_releases.firmware_family` & `board_instances.board_purpose`) |
+| **PostgreSQL Schema** | `database/migrations/0013_projects_and_attendly.sql` (`project_templates`, `projects`, `project_board_assignments`, `project_employees`, `project_rfid_cards`, `project_rfid_enrollments`, `project_attendance_events`, `project_attendance_records`, `project_events`, plus `firmware_releases.firmware_family` & `board_instances.board_purpose`), extended by `0017_attendly_offline_and_policy.sql` (offline provenance, enrollment lifecycle columns, policy versions) and `0018_attendly_enrollment_association.sql` (nullable enrollment `employee_id` for association-first live enrollment) |
 | **Dedicated ESP-IDF Firmware** | `firmware/access/` (`HomecoreOS-Access`, family slug `homecoreos-access`), CI build matrix `.github/workflows/build-access-firmware.yml` |
 | **Cloudflare Worker API** | `apps/worker/src/routes/projects.ts`, `apps/worker/src/lib/project-scan-processor.ts`, and `apps/worker/src/routes/device-api.ts` |
 | **Real-Time Browser Sync** | Existing EMQX Serverless account channel (`entity: "project"` events & snapshots over MQTT WebSocket) |
@@ -68,6 +68,7 @@ Smart-home controller/node boards and dedicated project terminals never share fi
          "slug": "attendly",
          "displayType": "ssd1306_oled",
          "scanDebounceMs": 4000,
+         "policyVersion": 3,
          "pins": {
            "rc522_sck": 18,
            "rc522_mosi": 23,
@@ -81,12 +82,29 @@ Smart-home controller/node boards and dedicated project terminals never share fi
        }
      }
      ```
+   - The Worker publishes a snapshot whenever the project's configuration changes — an attendance-policy save, a card activation/deactivation/deletion, an employee archive, or the save step of live enrollment. `policyVersion` is part of the structural hash, so a policy save always yields a new snapshot. The firmware treats `config/snapshot` (and the `sync_config` system command) as a cue to re-fetch the offline bootstrap immediately: policy and authorization changes reach flash in seconds instead of waiting for the 10-minute refresh (§7).
 2. **Card Tap Flow**:
    - `HomecoreOS-Access` reads ISO14443A UIDs over SPI (`rc522_driver.c`), normalizes uppercase hex, applies local debounce, and sends the scan event over authenticated HTTPS to `POST /api/device/project/scan`, where it is processed once by the Worker. There is **no** MQTT `${prefix}/project/event` copy: the Worker has no consumer for it, and a second delivery path could only create duplicate attendance records. A read indication is not attendance confirmation.
-   - If an **Enrollment Session** is active (`project_rfid_enrollments.status = 'awaiting_scan'`), the Worker attempts to bind the UID or flags a duplicate-card conflict.
+   - **Enrollment is association-first.** While an Enrollment Session is active (`project_rfid_enrollments.status = 'awaiting_scan'`), the tap only *detects*: the Worker rejects a UID that is already registered in the project (session → `conflict`, answer `rejected_conflict` / "Card Already Registered — Use Another Card"), otherwise stores the UID (`status = 'detected'`, `detected_card_uid`) and answers `card_detected` ("Card Detected / Confirm in App"). A repeat of the same UID is deduplicated; a *different* UID while one is held answers `duplicate_debounced` ("Card Held / Save or Cancel") and keeps the first UID. **Detection writes no card row, no management event and no attendance row.** The dashboard shows the detected UID, the operator picks the user, and `POST /attendly/enrollments/:sessionId/save` re-validates (session live, user active, UID still unregistered), writes the card (via `replace_project_rfid_card()` when it replaces the user's current card), completes the session with the idempotent management event `enroll-save-<sessionId>`, and pushes a config snapshot so the board's offline authorization cache refreshes. Cancel and timeout close the session without writing anything; sessions expire after 90 s and only one live session exists per board. Enrollment needs a paired, reachable board (the start endpoint answers `409` otherwise) and can never complete offline.
    - Otherwise, `evaluateAttendanceScan` classifies the tap (`check_in`, `late_check_in`, `check_out`, `duplicate_debounced`, `rejected_unregistered`, `rejected_inactive_card`) in the project's IANA timezone, updates `project_attendance_records`, publishes immediate buzzer/OLED feedback (`${prefix}/cmd/project`), and broadcasts a live `project` sync event to open browser tabs.
-3. **Offline behavior (no offline queue)**:
-   - `POST /api/device/project/scan` is the single authoritative, idempotent attendance-processing operation (idempotency key: `(project_id, event_id)`). When Wi-Fi or MQTT is unavailable, the firmware indicates an error and does **not** record or queue the scan — there is no 64-scan offline queue and no deferred flush. A card must be scanned again after connectivity is restored.
+3. **Offline behavior (queue, server decides, confirmed deletion)**:
+   - When the link is up, `POST /api/device/project/scan` is the single authoritative, idempotent attendance-processing operation (idempotency key: `(project_id, event_id)`). When it is down, the firmware queues the tap in the flash-backed offline queue (§7): every event carries a unique ID, queued events are deleted **only** after the server's explicit per-event confirmation, and the authorization cache is never deleted by attendance sync. Attendance decisions (Check-in / Check-out / Duplicate) are always made server-side — the firmware only authorizes the card and stores the event.
+
+### Settings layout (Attendly → Settings)
+
+Settings is grouped into clear sections:
+
+| Section | Contents |
+| --- | --- |
+| **Board & Hardware** | Assigned reader identity, live health, and the guided Setup Reader / Repair Connection / Recovery & Diagnostics flows plus Replace Board |
+| **Wiring & Pins** | GPIO editor; the full schematic stays collapsed behind **View Wiring Diagram** / **Hide Wiring Diagram** (inline expand, no separate page) |
+| **Attendance Policy** | the policy editor described in §6a |
+| **RFID & Users** | the registered-card table (UID, label, owner, status, last scan, deactivate/reactivate) and the single **Start Live Card Enrollment** workflow |
+| **Firmware & Updates** | OTA releases, installed/available versions, USB install |
+| **Diagnostics** | hardware-test result, reader health, reported firmware, recent warnings & errors, and a link to the recovery console |
+| Attendance Data, Project Management | unchanged operational sections |
+
+There is exactly one way to register a card: live enrollment (start → tap → Card Detected → associate a user → Save/Cancel). Manual UID typing and the per-user Register/Replace buttons were removed; card management (deactivate/reactivate) and attendance history are unchanged.
 
 ---
 

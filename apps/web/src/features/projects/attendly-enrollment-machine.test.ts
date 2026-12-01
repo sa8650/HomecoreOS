@@ -76,6 +76,33 @@ describe("enrollment state machine", () => {
     expect(detected.message).toContain("04:A1:B2:C3");
   });
 
+  it("holds an association-pending tap on detected until a user is bound", () => {
+    const waiting = state({ phase: "waiting", sessionId: row().id });
+    const detected = reduceEnrollment(
+      waiting,
+      payload({
+        status: "detected",
+        employee_id: null,
+        detected_card_uid: "04:A1:B2:C3",
+      })
+    );
+    // Explicit null = association pending: show Card Detected with the
+    // Save/Cancel step instead of claiming a validation is running.
+    expect(detected.phase).toBe("detected");
+    expect(detected.detectedCardUid).toBe("04:A1:B2:C3");
+
+    // Once the session carries a user, it proceeds like the legacy flow.
+    const bound = reduceEnrollment(
+      state({ phase: "detected", sessionId: row().id, detectedCardUid: "04:A1:B2:C3" }),
+      payload({
+        status: "detected",
+        employee_id: "emp-1",
+        detected_card_uid: "04:A1:B2:C3",
+      })
+    );
+    expect(bound.phase).toBe("validating");
+  });
+
   it("reaches Success only when the server returns the saved card", () => {
     const detected = state({
       phase: "validating",
