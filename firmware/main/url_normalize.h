@@ -35,6 +35,16 @@ extern "C" {
  */
 bool hc_normalize_backend_url(const char *raw, char *out, size_t out_cap);
 
+/**
+ * True when attendance may be submitted to this backend URL.
+ *
+ * HTTPS is required; plain HTTP is accepted only for loopback
+ * (localhost / 127.0.0.0/8 / [::1]), where the traffic never leaves the
+ * machine. A false answer means the board keeps every tap in the offline
+ * queue instead of sending it in the clear.
+ */
+bool hc_backend_url_is_secure(const char *url);
+
 #ifdef __cplusplus
 }
 #endif

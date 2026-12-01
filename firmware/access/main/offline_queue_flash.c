@@ -44,31 +44,63 @@ static offline_flash_state_t s_state;
 /* The log mutates the region in RAM, but the region *is* the flash mapping, and
  * ESP32 flash is not writable through the mapping. The shim therefore keeps a
  * RAM mirror, performs the log operation against it, and then writes back only
- * the sectors the operation touched. */
-static void write_back_touched(hc_offline_log_t *log, uint32_t slot_index) {
-    if (!s_state.partition) {
-        return;
+ * the sectors the operation touched.
+ *
+ * All esp_partition_* offsets are *partition-relative* (ESP-IDF rejects an
+ * offset past the partition with ESP_ERR_INVALID_ARG — passing the absolute
+ * flash address here is what made every queue write fail on the 4 MB table).
+ * Bounds are checked against partition->size before every erase/write, and the
+ * trailing partial sector (region_bytes is not sector-aligned) is written with
+ * its real length instead of being skipped entirely. */
+static esp_err_t write_back_sector(size_t sector_start, size_t write_len) {
+    if (!s_state.partition || write_len == 0u) {
+        return ESP_ERR_INVALID_STATE;
     }
-    const size_t offset = (size_t)(slot_index + 1u) * HC_OFFLINE_RECORD_BYTES;
-    const size_t sector_start = (offset / OFFLINE_SECTOR_BYTES) * OFFLINE_SECTOR_BYTES;
-    if (sector_start + OFFLINE_SECTOR_BYTES > s_state.region_bytes) {
-        return;
+    const size_t partition_size = s_state.partition->size;
+    if (sector_start >= partition_size ||
+        sector_start + OFFLINE_SECTOR_BYTES > partition_size ||
+        sector_start + write_len > partition_size ||
+        sector_start + write_len > s_state.region_bytes) {
+        ESP_LOGE(TAG, "write-back out of bounds (sector %u len %u partition %u region %u)",
+                 (unsigned)sector_start, (unsigned)write_len, (unsigned)partition_size,
+                 (unsigned)s_state.region_bytes);
+        return ESP_ERR_INVALID_SIZE;
     }
 
-    const esp_err_t erase = esp_partition_erase_range(
-        s_state.partition, s_state.partition->address + sector_start, OFFLINE_SECTOR_BYTES);
+    const esp_err_t erase =
+        esp_partition_erase_range(s_state.partition, sector_start, OFFLINE_SECTOR_BYTES);
     if (erase != ESP_OK) {
-        ESP_LOGE(TAG, "erase failed at %u: %s", (unsigned)sector_start,
-                 esp_err_to_name(erase));
-        return;
+        ESP_LOGE(TAG, "erase failed at %u: %s", (unsigned)sector_start, esp_err_to_name(erase));
+        return erase;
     }
-    const esp_err_t write = esp_partition_write(
-        s_state.partition, s_state.partition->address + sector_start,
-        log->region + sector_start, OFFLINE_SECTOR_BYTES);
+    const esp_err_t write = esp_partition_write(s_state.partition, sector_start,
+                                                s_state.log.region + sector_start, write_len);
     if (write != ESP_OK) {
-        ESP_LOGE(TAG, "write failed at %u: %s", (unsigned)sector_start,
-                 esp_err_to_name(write));
+        ESP_LOGE(TAG, "write failed at %u: %s", (unsigned)sector_start, esp_err_to_name(write));
+        return write;
     }
+    return ESP_OK;
+}
+
+/** Writes back the sector holding record `slot_index` (its region offset). */
+static esp_err_t write_back_slot(uint32_t slot_index) {
+    const size_t offset = (size_t)(slot_index + 1u) * HC_OFFLINE_RECORD_BYTES;
+    const size_t sector_start = (offset / OFFLINE_SECTOR_BYTES) * OFFLINE_SECTOR_BYTES;
+    size_t write_len = OFFLINE_SECTOR_BYTES;
+    if (sector_start + write_len > s_state.region_bytes) {
+        /* Final partial sector: erase the full sector (always inside the
+         * partition — partition sizes are sector-aligned) but only write the
+         * bytes the region actually owns. */
+        write_len = s_state.region_bytes - sector_start;
+    }
+    return write_back_sector(sector_start, write_len);
+}
+
+/** Writes back sector 0, which holds the slot-0 header (durable dropped count). */
+static esp_err_t write_back_header(void) {
+    const size_t write_len =
+        s_state.region_bytes < OFFLINE_SECTOR_BYTES ? s_state.region_bytes : OFFLINE_SECTOR_BYTES;
+    return write_back_sector(0u, write_len);
 }
 
 bool hc_offline_flash_init(void) {
@@ -105,7 +137,15 @@ bool hc_offline_flash_init(void) {
         return false;
     }
 
-    const esp_err_t read = esp_partition_read(part, part->address, region, alloc_bytes);
+    if (alloc_bytes > part->size) {
+        free(region);
+        s_state.unavailable_reason = "The offline queue region exceeds its partition.";
+        ESP_LOGE(TAG, "%s", s_state.unavailable_reason);
+        return false;
+    }
+    /* Partition-relative offset 0: esp_partition_read rejects absolute flash
+     * addresses (the boot log's ESP_ERR_INVALID_ARG on 'attendq'). */
+    const esp_err_t read = esp_partition_read(part, 0, region, alloc_bytes);
     if (read != ESP_OK) {
         ESP_LOGE(TAG, "Could not read the offline queue: %s", esp_err_to_name(read));
         free(region);
@@ -169,14 +209,57 @@ hc_offline_append_result_t hc_offline_flash_enqueue(const char *event_id,
     record.offline = true;
     record.policy_version = policy_version;
 
-    const uint32_t slot_before = s_state.log.head;
+    /* The append assigns `next_sequence` to the new record; capture it so the
+     * slot search can disambiguate a duplicate event id elsewhere in the ring. */
+    const uint32_t new_seq = s_state.log.next_sequence;
     const hc_offline_append_result_t result = hc_offline_log_append(&s_state.log, &record);
-    if (result == HC_OFFLINE_APPEND_OK || result == HC_OFFLINE_APPEND_OVERWROTE_OLDEST) {
-        write_back_touched(&s_state.log, slot_before);
-        if (result == HC_OFFLINE_APPEND_OVERWROTE_OLDEST) {
-            ESP_LOGW(TAG, "Offline queue full: the oldest unsynced record was replaced. "
-                          "Sync as soon as the uplink recovers.");
+    if (result != HC_OFFLINE_APPEND_OK && result != HC_OFFLINE_APPEND_OVERWROTE_OLDEST) {
+        return result;
+    }
+
+    /* Locate the slot the append actually used: the ring scans from `head` for
+     * the first free/synced slot, so it is not necessarily `head` itself. */
+    uint32_t slot = 0u;
+    bool located = false;
+    for (uint32_t i = 0; i < s_state.log.capacity; i++) {
+        const uint8_t *candidate = s_state.log.region +
+                                   (size_t)(i + 1u) * HC_OFFLINE_RECORD_BYTES;
+        if (strncmp((const char *)(candidate + 48u), event_id, HC_OFFLINE_EVENT_ID_MAX) != 0) {
+            continue;
         }
+        /* Sequence lives little-endian at offset 8, low bit 31 = synced mark. */
+        const uint32_t seq = (uint32_t)candidate[8] | ((uint32_t)candidate[9] << 8) |
+                             ((uint32_t)candidate[10] << 16) | ((uint32_t)candidate[11] << 24);
+        if ((seq & ~HC_OFFLINE_SYNCED_MARK) == new_seq) {
+            slot = i;
+            located = true;
+            break;
+        }
+    }
+    if (!located) {
+        ESP_LOGE(TAG, "enqueue: slot for %s (seq %u) not found after append", event_id,
+                 (unsigned)new_seq);
+        return HC_OFFLINE_APPEND_FLASH_ERROR;
+    }
+
+    esp_err_t err = write_back_slot(slot);
+    if (err == ESP_OK && result == HC_OFFLINE_APPEND_OVERWROTE_OLDEST) {
+        /* The overwrite also bumped the durable dropped count in sector 0. */
+        const size_t slot_sector =
+            (((size_t)(slot + 1u) * HC_OFFLINE_RECORD_BYTES) / OFFLINE_SECTOR_BYTES) *
+            OFFLINE_SECTOR_BYTES;
+        if (slot_sector != 0u) {
+            err = write_back_header();
+        }
+    }
+    if (err != ESP_OK) {
+        /* The record exists in RAM but not on flash: report failure rather
+         * than claim persistence that did not happen. */
+        return HC_OFFLINE_APPEND_FLASH_ERROR;
+    }
+    if (result == HC_OFFLINE_APPEND_OVERWROTE_OLDEST) {
+        ESP_LOGW(TAG, "Offline queue full: the oldest unsynced record was replaced. "
+                      "Sync as soon as the uplink recovers.");
     }
     return result;
 }
@@ -209,17 +292,16 @@ bool hc_offline_flash_mark_synced(const char *event_id) {
     if (!s_state.available || !event_id) {
         return false;
     }
-    /* Find the slot first so the write-back touches the right sector. */
-    hc_offline_record_t found;
-    if (!hc_offline_log_find(&s_state.log, event_id, &found)) {
-        return false;
-    }
+    /* Find the slot first so the write-back touches the right sector. The
+     * event id is NUL-terminated and the slot field is NUL-padded, so this
+     * must be a bounded string compare — a raw memcmp reads past the end of
+     * `event_id` and silently fails to match. */
     uint32_t slot = 0u;
     bool located = false;
     for (uint32_t i = 0; i < s_state.log.capacity; i++) {
         const uint8_t *candidate = s_state.log.region +
                                    (size_t)(i + 1u) * HC_OFFLINE_RECORD_BYTES;
-        if (memcmp(candidate + 48u, event_id, HC_OFFLINE_EVENT_ID_MAX) == 0) {
+        if (strncmp((const char *)(candidate + 48u), event_id, HC_OFFLINE_EVENT_ID_MAX) == 0) {
             slot = i;
             located = true;
             break;
@@ -230,10 +312,17 @@ bool hc_offline_flash_mark_synced(const char *event_id) {
     }
 
     const bool marked = hc_offline_log_mark_synced(&s_state.log, event_id);
-    if (marked) {
-        write_back_touched(&s_state.log, slot);
+    if (!marked) {
+        return false;
     }
-    return marked;
+    if (write_back_slot(slot) != ESP_OK) {
+        /* RAM says synced but flash does not: the record would reappear after
+         * a reboot and be re-uploaded (idempotent server-side). Report the
+         * failure so the caller never counts it as durably retired. */
+        ESP_LOGE(TAG, "mark_synced: flash write-back failed for %s", event_id);
+        return false;
+    }
+    return true;
 }
 
 bool hc_offline_flash_nearly_full(uint32_t threshold_percent) {

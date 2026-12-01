@@ -34,6 +34,33 @@ static bool is_scheme_like(const char *p) {
     return true;
 }
 
+bool hc_backend_url_is_secure(const char *url) {
+    if (!url) return false;
+    if (is_https(url)) return true;
+    if (!is_http(url)) return false;
+
+    /* Plain HTTP is tolerated only for loopback, where the traffic never
+     * leaves the machine (local development against `wrangler dev`).
+     * Attendance submission everywhere else requires TLS. */
+    const char *host = url + 7; /* past "http://" */
+    if (*host == '[') {
+        /* IPv6 literal: only [::1] is loopback. */
+        const char *close = strchr(host, ']');
+        if (!close) return false;
+        return (close - host) == 4 && strncmp(host, "[::1]", 5) == 0;
+    }
+    size_t len = 0;
+    while (host[len] && host[len] != '/' && host[len] != ':' && host[len] != '?' &&
+           host[len] != '#') {
+        len++;
+    }
+    if (len == 0) return false;
+    if (len == 9 && strncmp(host, "localhost", 9) == 0) return true;
+    /* 127.0.0.0/8 */
+    if (len > 4 && strncmp(host, "127.", 4) == 0) return true;
+    return false;
+}
+
 bool hc_normalize_backend_url(const char *raw, char *out, size_t out_cap) {
     if (!out || out_cap == 0) return false;
     out[0] = '\0';

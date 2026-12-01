@@ -37,6 +37,29 @@ static void test_url_normalization(void) {
     expect_url("///", NULL);
 }
 
+static void test_https_only_attendance(void) {
+    /* HTTPS everywhere: fine. */
+    assert(hc_backend_url_is_secure("https://homecoreos.app"));
+    assert(hc_backend_url_is_secure("https://192.168.1.5:8787"));
+    /* Loopback over plain HTTP stays usable for local development: the
+     * traffic never leaves the machine. */
+    assert(hc_backend_url_is_secure("http://localhost:8787"));
+    assert(hc_backend_url_is_secure("http://127.0.0.1:8787"));
+    assert(hc_backend_url_is_secure("http://127.1.2.3"));
+    assert(hc_backend_url_is_secure("http://[::1]:8787"));
+    /* Any other plaintext backend must not receive attendance. */
+    assert(!hc_backend_url_is_secure("http://192.168.1.5:8787"));
+    assert(!hc_backend_url_is_secure("http://example.com"));
+    assert(!hc_backend_url_is_secure("http://128.0.0.1"));
+    assert(!hc_backend_url_is_secure("http://localhost.evil.com"));
+    assert(!hc_backend_url_is_secure("http://"));
+    assert(!hc_backend_url_is_secure(""));
+    assert(!hc_backend_url_is_secure(NULL));
+    /* Other schemes are never acceptable for submission. */
+    assert(!hc_backend_url_is_secure("ftp://example.com"));
+    assert(!hc_backend_url_is_secure("homecoreos.app"));
+}
+
 static hc_access_progress_input_t base_input(void) {
     hc_access_progress_input_t in;
     memset(&in, 0, sizeof(in));
@@ -135,6 +158,7 @@ static void test_progress_stages(void) {
 
 int main(void) {
     test_url_normalization();
+    test_https_only_attendance();
     test_progress_stages();
     printf("access_progress and url_normalize tests passed\n");
     return 0;

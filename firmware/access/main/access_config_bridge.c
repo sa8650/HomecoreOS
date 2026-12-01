@@ -1,5 +1,6 @@
 #include "access_config_bridge.h"
 #include "esp_err.h"
+#include <stdlib.h>
 #include <string.h>
 #include "access_buzzer.h"
 #include "attendance_policy.h"
@@ -202,8 +203,22 @@ static bool apply_bootstrap_locked(const char *json, int64_t synced_at_unix,
         policy.policy_version = (uint32_t)version_j->valueint;
     }
 
-    hc_access_cached_card_t cards[HC_ACCESS_MAX_CACHED_CARDS];
-    memset(cards, 0, sizeof(cards));
+    /* Heap, not stack: 128 entries x 56 B = ~7 KiB, which overflows the main
+     * task's 8 KiB stack during a boot-time NVS restore (the observed crash:
+     * "Restored offline authorisation cache from flash" then a stack overflow
+     * in task main). On allocation failure the previous cache is left intact
+     * rather than replaced with an empty one. */
+    hc_access_cached_card_t *cards =
+        (hc_access_cached_card_t *)malloc(sizeof(hc_access_cached_card_t) *
+                                          HC_ACCESS_MAX_CACHED_CARDS);
+    if (!cards) {
+        cJSON_Delete(root);
+        ESP_LOGE(TAG,
+                 "Offline cache apply: out of memory for the card buffer; "
+                 "keeping the previously cached authorisation");
+        return false;
+    }
+    memset(cards, 0, sizeof(hc_access_cached_card_t) * HC_ACCESS_MAX_CACHED_CARDS);
     uint32_t count = 0;
     if (cJSON_IsArray(cards_json)) {
         cJSON *card = NULL;
@@ -230,6 +245,7 @@ static bool apply_bootstrap_locked(const char *json, int64_t synced_at_unix,
 
     hc_access_set_offline_cache(&s_rt, cards, count, synced_at_unix, policy.policy_version,
                                 max_hours);
+    free(cards); /* s_rt copied the entries; the temporary buffer is done. */
     s_rt.offline.policy = policy;
     if (cJSON_IsString(tz_j) && tz_j->valuestring) {
         hc_copy_str(s_rt.offline.timezone, sizeof(s_rt.offline.timezone), tz_j->valuestring);

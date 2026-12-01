@@ -85,11 +85,20 @@ export type ControllerSetupView =
   | "flash"
   | "setup"
   | "recover"
+  | "diagnostics"
   | "setup_ble"
   | "setup_wifi"
   | "recover_ble"
   | "recover_wifi"
   | "recover_usb";
+
+/**
+ * Which product's language the flow speaks. `myBoards` is the generic
+ * controller page; `attendly` is the Attendly reader presentation (branded
+ * entry actions, no My Boards references — Attendly projects never appear in
+ * the My Boards trash).
+ */
+export type ControllerSetupPresentation = "myBoards" | "attendly";
 
 /** The screen a "Back" button returns to from a leaf flow. */
 function parentViewOf(view: ControllerSetupView): ControllerSetupView {
@@ -261,6 +270,8 @@ export function ControllerSetupModal({
   lockBoardSelection = false,
   projectId,
   boardInstanceId,
+  presentation = "myBoards",
+  boardState,
   onFlashCompleted,
   onSuccess,
 }: {
@@ -283,6 +294,20 @@ export function ControllerSetupModal({
   lockBoardSelection?: boolean;
   projectId?: string;
   boardInstanceId?: string;
+  /**
+   * Attendly presents flash/setup/repair/recovery with reader-specific copy
+   * and no My Boards references (Attendly projects never land in that trash).
+   */
+  presentation?: ControllerSetupPresentation;
+  /** Live board signals for the Attendly Recovery & Diagnostics screen. */
+  boardState?: {
+    pairingStatus: string | null;
+    wifiConnected: boolean | null;
+    mqttConnected: boolean | null;
+    firmwareVersion: string | null;
+    lastHeartbeatAt: string | null;
+    boardModel: string | null;
+  } | null;
   onFlashCompleted?: (info: { version: string; chipDetected: string | null }) => void;
   onSuccess?: (message: string) => void;
 }) {
@@ -947,22 +972,45 @@ export function ControllerSetupModal({
 
   // The prototype language: one dialog, one header, one 3-px progress rail,
   // a scrolling body and a grey footer bar with the actions.
+  const attendly = presentation === "attendly";
   const flowTitle =
     view === "entry"
-      ? "Board"
+      ? attendly
+        ? "Reader"
+        : "Board"
       : view === "flash"
-        ? "Flash Board"
+        ? attendly
+          ? "Install / Reinstall Firmware"
+          : "Flash Board"
         : view === "setup"
-          ? "Setup Board"
+          ? attendly
+            ? "Setup Reader"
+            : "Setup Board"
           : view === "recover"
-            ? "Repair / Recover Board"
-            : view === "setup_ble"
-              ? "Setup with BLE"
-              : view === "setup_wifi"
-                ? "Setup with Wi-Fi"
-                : view === "recover_ble"
-                  ? "Repair / Recover with BLE"
-                  : view === "recover_usb" ? "Repair / Recover with USB" : "Repair / Recover with Wi-Fi";
+            ? attendly
+              ? "Repair Connection"
+              : "Repair / Recover Board"
+            : view === "diagnostics"
+              ? "Recovery & Diagnostics"
+              : view === "setup_ble"
+                ? attendly
+                  ? "Setup Reader with BLE"
+                  : "Setup with BLE"
+                : view === "setup_wifi"
+                  ? attendly
+                    ? "Setup Reader with Wi-Fi"
+                    : "Setup with Wi-Fi"
+                  : view === "recover_ble"
+                    ? attendly
+                      ? "Repair with BLE"
+                      : "Repair / Recover with BLE"
+                    : view === "recover_usb"
+                      ? attendly
+                        ? "Repair with USB"
+                        : "Repair / Recover with USB"
+                      : attendly
+                        ? "Repair with Wi-Fi"
+                        : "Repair / Recover with Wi-Fi";
   /**
    * The accessible name of the dialog. It changes with the visible step, so
    * assistive tech announces "Flash Board over USB" once the flasher opens
@@ -970,37 +1018,67 @@ export function ControllerSetupModal({
    */
   const flowA11yTitle =
     view === "entry"
-      ? "Board Actions"
+      ? attendly
+        ? "Reader Actions"
+        : "Board Actions"
       : view === "flash"
-        ? "Flash Board over USB"
+        ? attendly
+          ? "Install or Reinstall Reader Firmware over USB"
+          : "Flash Board over USB"
         : view === "setup"
-          ? "Setup Board"
+          ? attendly
+            ? "Setup Reader"
+            : "Setup Board"
           : view === "recover"
-            ? "Repair / Recover Board"
-            : view === "setup_ble"
-              ? "Setup with BLE"
-              : view === "setup_wifi"
-                ? "Setup with Wi-Fi"
-                : view === "recover_ble"
-                  ? "Repair / Recover with BLE"
-                  : view === "recover_usb" ? "Repair / Recover with USB" : "Repair / Recover with Wi-Fi";
+            ? attendly
+              ? "Repair Connection"
+              : "Repair / Recover Board"
+            : view === "diagnostics"
+              ? "Recovery and Diagnostics"
+              : view === "setup_ble"
+                ? attendly
+                  ? "Setup Reader with BLE"
+                  : "Setup with BLE"
+                : view === "setup_wifi"
+                  ? attendly
+                    ? "Setup Reader with Wi-Fi"
+                    : "Setup with Wi-Fi"
+                  : view === "recover_ble"
+                    ? attendly
+                      ? "Repair with BLE"
+                      : "Repair / Recover with BLE"
+                    : view === "recover_usb"
+                      ? attendly
+                        ? "Repair with USB"
+                        : "Repair / Recover with USB"
+                      : attendly
+                        ? "Repair with Wi-Fi"
+                        : "Repair / Recover with Wi-Fi";
 
   const flowSubtitle =
     view === "entry"
-      ? "What would you like to do?"
+      ? attendly
+        ? "Install, set up, repair or diagnose the Attendly reader."
+        : "What would you like to do?"
       : view === "flash"
         ? "Choose the board, then its firmware."
         : view === "setup"
-          ? "Bluetooth or Wi-Fi."
+          ? attendly
+            ? "Bluetooth or the reader's local page."
+            : "Bluetooth or Wi-Fi."
           : view === "recover"
-            ? "Offline, deleted or re-pairing."
-            : view === "setup_wifi"
-              ? "Pairing code, then the board's local page."
-              : view === "recover_wifi"
-                ? "Recovery code, then the board's local page."
-                : view === "setup_ble"
-                  ? "Discover, pair and send Wi-Fi."
-                  : "";
+            ? attendly
+              ? "Reconnect a reader that dropped off the network."
+              : "Offline, deleted or re-pairing."
+            : view === "diagnostics"
+              ? "Reader state, connection health and how to recover."
+              : view === "setup_wifi"
+                ? "Pairing code, then the board's local page."
+                : view === "recover_wifi"
+                  ? "Recovery code, then the board's local page."
+                  : view === "setup_ble"
+                    ? "Discover, pair and send Wi-Fi."
+                    : "";
   /** Lifted by the flasher for the header rail and the footer bar. */
   const [flashState, setFlashState] = useState<UsbFlashWizardState>({
     step: 0,
@@ -1074,26 +1152,133 @@ export function ControllerSetupModal({
         {view === "entry" && (
           <>
             <div className="grid gap-2">
-              <ActionCard
-                kind="usb"
-                title="Flash Board"
-                description="New hardware over USB."
-                onClick={() => openChildView("flash")}
-              />
-              <ActionCard
-                kind="bluetooth"
-                title="Setup Board"
-                description="Bluetooth or Wi-Fi."
-                onClick={() => openChildView("setup")}
-              />
-              <ActionCard
-                kind="recovery"
-                title="Repair / Recover Board"
-                description="Offline · deleted · re-pairing."
-                onClick={() => openChildView("recover")}
-              />
+              {attendly ? (
+                /* Attendly reader actions: install, set up, repair, diagnose —
+                 * four explicit steps instead of the generic board picker. */
+                <>
+                  <ActionCard
+                    kind="usb"
+                    title="A · Install / Reinstall Firmware"
+                    description="Write HomecoreOS-Access over USB."
+                    onClick={() => openChildView("flash")}
+                  />
+                  <ActionCard
+                    kind="bluetooth"
+                    title="B · Setup Reader"
+                    description="Bluetooth pairing or the reader's local page."
+                    onClick={() => openChildView("setup")}
+                  />
+                  <ActionCard
+                    kind="wifi"
+                    title="C · Repair Connection"
+                    description="Fix Wi-Fi or MQTT on a reader that dropped off."
+                    onClick={() => openChildView("recover")}
+                  />
+                  <ActionCard
+                    kind="recovery"
+                    title="D · Recovery & Diagnostics"
+                    description="Reader state, detection and guided recovery."
+                    onClick={() => openChildView("diagnostics")}
+                  />
+                </>
+              ) : (
+                <>
+                  <ActionCard
+                    kind="usb"
+                    title="Flash Board"
+                    description="New hardware over USB."
+                    onClick={() => openChildView("flash")}
+                  />
+                  <ActionCard
+                    kind="bluetooth"
+                    title="Setup Board"
+                    description="Bluetooth or Wi-Fi."
+                    onClick={() => openChildView("setup")}
+                  />
+                  <ActionCard
+                    kind="recovery"
+                    title="Repair / Recover Board"
+                    description="Offline · deleted · re-pairing."
+                    onClick={() => openChildView("recover")}
+                  />
+                </>
+              )}
             </div>
           </>
+        )}
+
+        {view === "diagnostics" && (
+          <div className="space-y-3" data-testid="attendly-diagnostics">
+            {/* State: what the account last saw for this reader. Every field
+                degrades to "Not reported" — nothing is invented offline. */}
+            <div className="grid gap-2 rounded-[10px] border bg-muted/30 p-3 text-xs sm:grid-cols-2">
+              <div>
+                <div className="text-muted-foreground">Reader</div>
+                <div className="font-semibold text-foreground">
+                  {boardState?.boardModel ?? "Not reported"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Pairing</div>
+                <div className="font-semibold text-foreground">
+                  {boardState?.pairingStatus ?? "Not reported"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Wi-Fi</div>
+                <div className="font-semibold text-foreground">
+                  {boardState?.wifiConnected == null
+                    ? "Not reported"
+                    : boardState.wifiConnected
+                      ? "Connected"
+                      : "Disconnected"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">MQTT</div>
+                <div className="font-semibold text-foreground">
+                  {boardState?.mqttConnected == null
+                    ? "Not reported"
+                    : boardState.mqttConnected
+                      ? "Connected"
+                      : "Disconnected"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Firmware</div>
+                <div className="font-mono font-semibold text-foreground">
+                  {boardState?.firmwareVersion ?? "Not reported"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Last Heartbeat</div>
+                <div className="font-mono text-foreground">
+                  {boardState?.lastHeartbeatAt ?? "Not reported"}
+                </div>
+              </div>
+            </div>
+
+            <p className="text-[13px] text-muted-foreground">
+              Detection identifies the reader over Bluetooth, Wi-Fi or USB, then runs the
+              recovery with live progress. If something fails, the panel reports the reason and
+              the next action — your project, users and attendance history are never touched.
+            </p>
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              <ActionCard
+                kind="recovery"
+                title="Start Recovery & Diagnostics"
+                description="Detect the reader, then repair step by step."
+                onClick={() => openChildView("recover")}
+              />
+              <ActionCard
+                kind="usb"
+                title="Reinstall Firmware Instead"
+                description="When recovery cannot reach the reader."
+                onClick={() => openChildView("flash")}
+              />
+            </div>
+          </div>
         )}
 
         {(view === "setup" || view === "recover") && (
@@ -1153,7 +1338,9 @@ export function ControllerSetupModal({
             {view === "recover" && <details className="text-xs text-muted-foreground"><summary className="cursor-pointer py-2">Previous recovery sessions</summary><RecoveryHistory /></details>}
             {view === "recover" && (
               <p className="rounded-[8px] border bg-muted/40 px-3 py-2 text-[11.5px] leading-relaxed text-muted-foreground">
-                Ordinary repairs preserve pairing and device assignments. Account re-pairing requires explicit authorization. Restore deleted boards from My Boards trash first.
+                {attendly
+                  ? "Ordinary repairs preserve the reader's pairing and this project's assignments. Account re-pairing requires explicit authorization. A replaced reader is staged from Replace Board first."
+                  : "Ordinary repairs preserve pairing and device assignments. Account re-pairing requires explicit authorization. Restore deleted boards from My Boards trash first."}
               </p>
             )}
           </>
@@ -1197,6 +1384,7 @@ export function ControllerSetupModal({
             target={targetController}
             profiles={boardsForSlugLookup}
             canManage={canManage}
+            presentation={presentation}
             onFlash={() => openChildView("flash")}
           />
         )}

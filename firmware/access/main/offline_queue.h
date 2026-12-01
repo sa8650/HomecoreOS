@@ -59,6 +59,12 @@ typedef enum {
     /** The region is unusable (too small, unaligned, or not attached). */
     HC_OFFLINE_APPEND_NO_SPACE,
     HC_OFFLINE_APPEND_INVALID_ARG,
+    /**
+     * The record is in the RAM mirror but the flash write-back failed, so it
+     * would not survive a reboot. Reported as a failure: the caller must never
+     * claim persistence that did not happen.
+     */
+    HC_OFFLINE_APPEND_FLASH_ERROR,
 } hc_offline_append_result_t;
 
 /** One queued attendance tap. Deliberately fixed-size: no pointers, no JSON. */

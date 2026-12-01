@@ -19,7 +19,16 @@ const EMPTY_PROFILES: BoardProfileItem[] = [];
 const suffix = (uid: string | null | undefined) => uid?.replace(/[^a-f0-9]/gi, "").slice(-4).toUpperCase();
 
 /** Discovery chooses the account record, never the other way round. */
-export function matchRecoveryBoard(controllers: ControllerItem[], uid: string | null, target?: ControllerItem | null) {
+export function matchRecoveryBoard(
+  controllers: ControllerItem[],
+  uid: string | null,
+  target?: ControllerItem | null,
+  /**
+   * Attendly readers are never in the My Boards trash, so the unmatched-board
+   * advice must not send the operator there.
+   */
+  presentation: "myBoards" | "attendly" = "myBoards"
+) {
   const detected = suffix(uid);
   if (!detected || detected.length !== 4) throw new Error("The board did not provide a verifiable identity. No changes were made.");
   if (target) {
@@ -27,20 +36,30 @@ export function matchRecoveryBoard(controllers: ControllerItem[], uid: string | 
     return target;
   }
   const matches = controllers.filter((board) => !board.deleted_at && suffix(board.hardware_uid) === detected);
-  if (matches.length !== 1) throw new Error(matches.length ? "More than one controller matches this identity. Open Repair / Recover from the intended controller’s details." : "This board could not be matched to your account. Restore it from My Boards trash if deleted, or use Setup Board for a new installation.");
+  if (matches.length !== 1) {
+    throw new Error(
+      matches.length
+        ? "More than one controller matches this identity. Open Repair / Recover from the intended controller’s details."
+        : presentation === "attendly"
+          ? "This reader could not be matched to your account. Check it is the board assigned in Board & Hardware, or use Setup Reader for a new installation."
+          : "This board could not be matched to your account. Restore it from My Boards trash if deleted, or use Setup Board for a new installation."
+    );
+  }
   return matches[0];
 }
 
-export function UnifiedRecoveryPanel({ kind, controllers, target, profiles = EMPTY_PROFILES, canManage, onFlash }: {
+export function UnifiedRecoveryPanel({ kind, controllers, target, profiles = EMPTY_PROFILES, canManage, presentation = "myBoards", onFlash }: {
   kind: RecoveryTransportKind;
   controllers: ControllerItem[];
   profiles?: BoardProfileItem[];
   target?: ControllerItem | null;
   canManage: boolean;
+  /** Attendly readers use reader-specific unmatched-board advice. */
+  presentation?: "myBoards" | "attendly";
   onFlash: () => void;
 }) {
-  const accountInputs = useRef({ controllers, target, profiles });
-  accountInputs.current = { controllers, target, profiles };
+  const accountInputs = useRef({ controllers, target, profiles, presentation });
+  accountInputs.current = { controllers, target, profiles, presentation };
   // The Wi-Fi transport speaks to the board's local page, which needs the
   // recovery code the website generated. The holder is created before the code
   // exists and filled in right before a re-pairing repair runs.
@@ -55,8 +74,8 @@ export function UnifiedRecoveryPanel({ kind, controllers, target, profiles = EMP
     boardInstanceId: "",
     backendUrl: window.location.origin,
     resolveBoard: (hello) => {
-      const { controllers, target } = accountInputs.current;
-      const board = matchRecoveryBoard(controllers, hello.uidSuffix, target);
+      const { controllers, target, presentation } = accountInputs.current;
+      const board = matchRecoveryBoard(controllers, hello.uidSuffix, target, presentation);
       setMatched(board);
       setSsid(board.wifi_ssid ?? "");
       return { id: board.id, hardwareUid: board.hardware_uid, model: board.board_model };
@@ -78,7 +97,7 @@ export function UnifiedRecoveryPanel({ kind, controllers, target, profiles = EMP
     createTransport: (transport) => transport === "usb" ? createUsbRecoveryTransport({})
       : transport === "wifi" ? createWifiRecoveryTransport({ codeState: wifiCodeState.current })
         : createBleRecoveryTransport({ createClient: () => new HomecoreBleClient(),
-          setupPinForDevice: (info) => matchRecoveryBoard(accountInputs.current.controllers, info.mac_suffix ?? null, accountInputs.current.target).ble_setup_pin ?? undefined,
+          setupPinForDevice: (info) => matchRecoveryBoard(accountInputs.current.controllers, info.mac_suffix ?? null, accountInputs.current.target, accountInputs.current.presentation).ble_setup_pin ?? undefined,
           support: isWebBluetoothSupported() }),
   }), []);
   const [state, setState] = useState(controller.getState);

@@ -23,6 +23,7 @@ import {
 } from "@remixicon/react";
 import {
   buildProjectBoardWiringPlan,
+  compareFirmwareVersions,
   normalizeProjectPinConfig,
   validateProjectPinAssignments,
   type ProjectPinConfig,
@@ -103,6 +104,109 @@ function formatServerTimestamp(iso: string | null | undefined): string {
   return d.toLocaleString();
 }
 
+type BoardHealthLevel = "green" | "orange" | "red" | "grey";
+
+export interface AttendlyBoardHealth {
+  level: BoardHealthLevel;
+  label: string;
+  detail: string;
+}
+
+/**
+ * A heartbeat older than this counts as stale — the same 180 s window the
+ * Worker's monitoring uses (DEFAULT_OFFLINE_TIMEOUT_SECONDS).
+ */
+export const BOARD_HEARTBEAT_STALE_MS = 180_000;
+
+function formatAge(iso: string, now: number): string {
+  const ageMs = Math.max(0, now - new Date(iso).getTime());
+  const s = Math.round(ageMs / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  return `${Math.round(m / 60)}h ago`;
+}
+
+/**
+ * Attendly Settings → Board & Hardware health.
+ *
+ * Derived ONLY from pairing_status, mqtt_connected and heartbeat freshness —
+ * never from the board's `status` column alone, which can lag reality. When a
+ * signal has never been reported the card says so ("Not Reported") instead of
+ * inventing a state; there is deliberately no default-to-green path.
+ */
+export function deriveAttendlyBoardHealth(
+  board: { pairing_status: string | null; mqtt_connected: boolean; last_heartbeat_at: string | null } | null | undefined,
+  now: number = Date.now()
+): AttendlyBoardHealth {
+  if (!board) {
+    return {
+      level: "grey",
+      label: "No Board",
+      detail: "No board is assigned to this project.",
+    };
+  }
+  const pairing = (board.pairing_status ?? "").trim();
+  if (!pairing) {
+    return {
+      level: "grey",
+      label: "Not Reported",
+      detail: "This board has never reported a pairing state.",
+    };
+  }
+  if (pairing === "revoked") {
+    return {
+      level: "red",
+      label: "Pairing Revoked",
+      detail: "This board's pairing was revoked. Re-pair it to restore attendance.",
+    };
+  }
+  if (pairing !== "paired") {
+    return {
+      level: "orange",
+      label: "Pairing Incomplete",
+      detail: `Pairing status: ${pairing}. Finish setup to bring the reader online.`,
+    };
+  }
+  const hbMs = board.last_heartbeat_at ? Date.parse(board.last_heartbeat_at) : NaN;
+  if (!Number.isFinite(hbMs)) {
+    return {
+      level: "grey",
+      label: "Not Reported",
+      detail: "Paired, but this board has never sent a heartbeat.",
+    };
+  }
+  if (now - hbMs > BOARD_HEARTBEAT_STALE_MS) {
+    return {
+      level: "orange",
+      label: "Offline",
+      detail: `Last heartbeat ${formatAge(board.last_heartbeat_at!, now)} (stale after ${BOARD_HEARTBEAT_STALE_MS / 1000}s).`,
+    };
+  }
+  if (!board.mqtt_connected) {
+    return {
+      level: "orange",
+      label: "MQTT Disconnected",
+      detail: "Heartbeat is fresh, but the board's MQTT session is down.",
+    };
+  }
+  return {
+    level: "green",
+    label: "Online",
+    detail: `Heartbeat ${formatAge(board.last_heartbeat_at!, now)}, MQTT connected.`,
+  };
+}
+
+const BOARD_HEALTH_BADGE: Record<
+  BoardHealthLevel,
+  { variant: "success" | "warning" | "destructive" | "outline"; dot: string }
+> = {
+  green: { variant: "success", dot: "bg-emerald-500" },
+  orange: { variant: "warning", dot: "bg-amber-500" },
+  red: { variant: "destructive", dot: "bg-red-500" },
+  grey: { variant: "outline", dot: "bg-muted-foreground" },
+};
+
 export function AttendlyWorkspacePage({
   projectId,
   canManage,
@@ -115,6 +219,8 @@ export function AttendlyWorkspacePage({
   const [cards, setCards] = useState<AttendlyCardRow[]>([]);
   const [scanEvents, setScanEvents] = useState<AttendlyScanEventRow[]>([]);
   const [accessReleases, setAccessReleases] = useState<FirmwareReleaseItem[]>([]);
+  const [releasesState, setReleasesState] = useState<"loading" | "ready" | "error">("loading");
+  const [otaBusyReleaseId, setOtaBusyReleaseId] = useState<string | null>(null);
   const [controllers, setControllers] = useState<ControllerItem[]>([]);
   const [homes, setHomes] = useState<HomeItem[]>([]);
   const [catalogBoards, setCatalogBoards] = useState<BoardProfileItem[]>([]);
@@ -158,7 +264,9 @@ export function AttendlyWorkspacePage({
   const [savingPins, setSavingPins] = useState(false);
   const [replaceBoardOpen, setReplaceBoardOpen] = useState(false);
   const [setupModalOpen, setSetupModalOpen] = useState(false);
-  const [setupModalView, setSetupModalView] = useState<"flash" | "recover">("flash");
+  const [setupModalView, setSetupModalView] = useState<
+    "entry" | "flash" | "setup" | "recover" | "diagnostics"
+  >("flash");
   const [renameValue, setRenameValue] = useState("");
   const [renaming, setRenaming] = useState(false);
   const [resetLogOpen, setResetLogOpen] = useState(false);
@@ -200,13 +308,16 @@ export function AttendlyWorkspacePage({
 
   useLiveSync(loadWorkspace, { kinds: ["project", "board"] });
 
-  // Load firmware/board lists when entering Settings
+  // Load firmware/board lists when entering Settings. The releases query is
+  // family-scoped server-side (`firmwareFamily=homecoreos-access`) so an
+  // Attendly reader can never be offered a smart-home image.
   useEffect(() => {
     if (section !== "settings") return;
+    setReleasesState("loading");
     void Promise.all([
-      apiFetch<{ releases: FirmwareReleaseItem[] }>("/api/firmware/releases").catch(() => ({
-        releases: [] as FirmwareReleaseItem[],
-      })),
+      apiFetch<{ releases: FirmwareReleaseItem[] }>(
+        "/api/firmware/releases?firmwareFamily=homecoreos-access"
+      ),
       apiFetch<{ controllers: ControllerItem[] }>("/api/board-instances").catch(() => ({
         controllers: [] as ControllerItem[],
       })),
@@ -216,15 +327,44 @@ export function AttendlyWorkspacePage({
       apiFetch<{ boards: BoardProfileItem[] }>("/api/board-library/catalog").catch(() => ({
         boards: [] as BoardProfileItem[],
       })),
-    ]).then(([fwRes, ctrlRes, homeRes, catRes]) => {
-      setAccessReleases(
-        (fwRes.releases ?? []).filter((r) => r.firmware_family === "homecoreos-access")
-      );
-      setControllers(ctrlRes.controllers ?? []);
-      setHomes(homeRes.homes ?? []);
-      setCatalogBoards(catRes.boards ?? []);
-    });
+    ])
+      .then(([fwRes, ctrlRes, homeRes, catRes]) => {
+        setAccessReleases(
+          (fwRes.releases ?? []).filter((r) => r.firmware_family === "homecoreos-access")
+        );
+        setReleasesState("ready");
+        setControllers(ctrlRes.controllers ?? []);
+        setHomes(homeRes.homes ?? []);
+        setCatalogBoards(catRes.boards ?? []);
+      })
+      .catch(() => {
+        // Distinguish "no releases published" from "could not reach the API":
+        // an error must not masquerade as an empty catalog.
+        setReleasesState("error");
+      });
   }, [section]);
+
+  /** Starts an OTA for this project's reader via the project-scoped endpoint. */
+  async function handleStartProjectOta(releaseId: string) {
+    setOtaBusyReleaseId(releaseId);
+    try {
+      await apiFetch(`/api/projects/${projectId}/firmware/ota`, {
+        method: "POST",
+        body: JSON.stringify({ releaseId }),
+      });
+      toast.success(
+        "Firmware update started. The reader will restart and report the new version automatically."
+      );
+      invalidateApiCache("/api/firmware", "/api/projects");
+      await loadWorkspace();
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not start the firmware update."
+      );
+    } finally {
+      setOtaBusyReleaseId(null);
+    }
+  }
 
   // Filtered users
   const filteredEmployees = useMemo(() => {
@@ -698,6 +838,9 @@ export function AttendlyWorkspacePage({
   }
 
   const boardOnline = detail.board?.status === "online";
+  // Board & Hardware health is derived from pairing + MQTT + heartbeat freshness,
+  // never from `status` alone (see deriveAttendlyBoardHealth).
+  const boardHealth = deriveAttendlyBoardHealth(detail.board);
 
   const NAV_ITEMS: Array<{ key: WorkspaceSection; label: string; icon: ReactNode }> = [
     { key: "overview", label: "Overview", icon: <RiRfidLine className="size-4" /> },
@@ -1127,14 +1270,17 @@ export function AttendlyWorkspacePage({
       {/* SECTION 4: SETTINGS */}
       {section === "settings" && (
         <div className="space-y-6" data-testid="attendly-section-settings">
-          {/* 4.1 Board */}
-          <section className="space-y-3 rounded-2xl border border-border bg-card p-5">
+          {/* 4.1 Board & Hardware: identity + derived health (never `status` alone) */}
+          <section
+            className="space-y-3 rounded-2xl border border-border bg-card p-5"
+            data-testid="attendly-board-hardware"
+          >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-sm font-semibold text-foreground">Board</h2>
+                <h2 className="text-sm font-semibold text-foreground">Board &amp; Hardware</h2>
                 <p className="text-xs text-muted-foreground">
-                  Assigned ESP32 terminal. Replacing a broken board preserves all users, RFID
-                  cards, and attendance history.
+                  Assigned ESP32 terminal and its live health. Replacing a broken board preserves
+                  all users, RFID cards, and attendance history.
                 </p>
               </div>
               {canManage && (
@@ -1144,24 +1290,88 @@ export function AttendlyWorkspacePage({
                 </Button>
               )}
             </div>
+
+            {/* Health: pairing + MQTT + fresh heartbeat. Never credentials, never
+                invented values — missing signals render as "Not Reported". */}
+            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border/70 bg-muted/30 p-4">
+              <Badge variant={BOARD_HEALTH_BADGE[boardHealth.level].variant} size="sm">
+                <span
+                  className={cn(
+                    "mr-1.5 inline-block size-1.5 rounded-full",
+                    BOARD_HEALTH_BADGE[boardHealth.level].dot
+                  )}
+                />
+                {boardHealth.label}
+              </Badge>
+              <span className="text-xs text-muted-foreground" data-testid="attendly-board-health-detail">
+                {boardHealth.detail}
+              </span>
+            </div>
+
             <div className="grid gap-3 rounded-xl border border-border/70 bg-muted/30 p-4 text-xs sm:grid-cols-3">
               <div>
                 <div className="text-muted-foreground">Assigned Board</div>
                 <div className="font-semibold text-foreground">
-                  {detail.board?.board_model ?? "Unassigned"}
+                  {detail.board?.board_model ?? "No board assigned"}
                 </div>
-              </div>
-              <div>
-                <div className="text-muted-foreground">Connection Status</div>
-                <Badge variant={boardOnline ? "success" : "outline"} size="sm">
-                  {boardOnline ? "Online" : "Offline"}
-                </Badge>
+                <div className="text-muted-foreground">{detail.board?.name ?? "—"}</div>
               </div>
               <div>
                 <div className="text-muted-foreground">Chip / IP</div>
                 <div className="font-mono text-foreground">
-                  {detail.board?.chip_variant ?? "—"} · {detail.board?.local_ip ?? "—"}
+                  {detail.board?.chip_variant ?? "Not reported"} ·{" "}
+                  {detail.board?.local_ip ?? "Not reported"}
                 </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Pairing</div>
+                <div className="font-semibold text-foreground">
+                  {detail.board?.pairing_status ?? "Not reported"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Wi-Fi</div>
+                <div className="font-semibold text-foreground">
+                  {detail.board
+                    ? detail.board.wifi_connected
+                      ? "Connected"
+                      : "Disconnected"
+                    : "Not reported"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">MQTT</div>
+                <div className="font-semibold text-foreground">
+                  {detail.board
+                    ? detail.board.mqtt_connected
+                      ? "Connected"
+                      : "Disconnected"
+                    : "Not reported"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Last Heartbeat</div>
+                <div className="font-mono text-foreground">
+                  {detail.board?.last_heartbeat_at
+                    ? formatServerTimestamp(detail.board.last_heartbeat_at)
+                    : "Not reported"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Firmware</div>
+                <div className="font-mono font-semibold text-foreground">
+                  {detail.board?.firmware_version ?? "Not reported"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Reported Family</div>
+                <div className="font-mono text-foreground">
+                  {detail.board?.reported_firmware_family ?? "Not reported"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Board ID</div>
+                <div className="font-mono text-foreground">{detail.board?.id ?? "—"}</div>
               </div>
             </div>
           </section>
@@ -1240,27 +1450,16 @@ export function AttendlyWorkspacePage({
             </section>
           )}
 
-          {/* 4.3 Firmware & 4.4 Recovery and Repair */}
-          <div className="grid gap-4 md:grid-cols-2">
-            <section className="space-y-3 rounded-2xl border border-border bg-card p-5">
+          {/* 4.3 Firmware & Updates: OTA management for this project's reader */}
+          <section
+            className="space-y-3 rounded-2xl border border-border bg-card p-5"
+            data-testid="attendly-firmware-updates"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <RiHardDrive2Line className="size-4 text-teal-600 dark:text-teal-400" />
-                <h2 className="text-sm font-semibold text-foreground">Firmware</h2>
+                <h2 className="text-sm font-semibold text-foreground">Firmware &amp; Updates</h2>
               </div>
-              <p className="text-xs text-muted-foreground">
-                Current version:{" "}
-                <span className="font-mono font-semibold text-foreground">
-                  HomecoreOS-Access{" "}
-                  {detail.board?.firmware_version ??
-                    detail.project.installed_firmware_version ??
-                    "Unknown"}
-                </span>
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {accessReleases.length > 0
-                  ? `${accessReleases.length} compatible HomecoreOS-Access release(s) available.`
-                  : "Use the HomecoreOS USB flasher to update HomecoreOS-Access."}
-              </p>
               {canManage && (
                 <Button
                   size="sm"
@@ -1271,21 +1470,124 @@ export function AttendlyWorkspacePage({
                   }}
                 >
                   <RiUsbLine className="mr-1.5 size-4" />
-                  Update Firmware via USB
+                  Install / Reinstall via USB
                 </Button>
               )}
-            </section>
+            </div>
 
-            <section className="space-y-3 rounded-2xl border border-border bg-card p-5">
-              <div className="flex items-center gap-2">
-                <RiToolsLine className="size-4 text-teal-600 dark:text-teal-400" />
-                <h2 className="text-sm font-semibold text-foreground">Recovery and Repair</h2>
+            <p className="text-xs text-muted-foreground">
+              Current version:{" "}
+              <span className="font-mono font-semibold text-foreground" data-testid="attendly-current-firmware">
+                HomecoreOS-Access{" "}
+                {detail.board?.firmware_version ??
+                  detail.project.installed_firmware_version ??
+                  "Unknown"}
+              </span>{" "}
+              · Target:{" "}
+              <span className="font-mono text-foreground">
+                {detail.board?.firmware_version ?? "—"}
+              </span>
+            </p>
+
+            {/* Loading / error / empty are three distinct states: an API failure
+                must never look like "no updates published". */}
+            {releasesState === "loading" ? (
+              <div className="flex items-center gap-2 rounded-xl border border-border/70 bg-muted/30 p-4 text-xs text-muted-foreground">
+                <RiLoader4Line className="size-4 animate-spin" />
+                Checking for HomecoreOS-Access releases...
               </div>
-              <p className="text-xs text-muted-foreground">
-                Repair Wi-Fi credentials or recover an offline board using the HomecoreOS
-                BLE/Wi-Fi/USB recovery system. Your project identity, users, and logs are preserved.
+            ) : releasesState === "error" ? (
+              <StatusAlert tone="danger" title="Could not load firmware releases">
+                The firmware service did not respond. USB installation still works — try again in
+                a moment.
+              </StatusAlert>
+            ) : accessReleases.length === 0 ? (
+              <div className="rounded-xl border border-border/70 bg-muted/30 p-4 text-xs text-muted-foreground">
+                No HomecoreOS-Access releases are published yet. Use{" "}
+                <span className="font-medium text-foreground">Install / Reinstall via USB</span>{" "}
+                with a local image instead.
+              </div>
+            ) : (
+              <div className="divide-y divide-border/70 rounded-xl border border-border">
+                {accessReleases.slice(0, 5).map((rel) => {
+                  const current =
+                    detail.board?.firmware_version ??
+                    detail.project.installed_firmware_version ??
+                    null;
+                  const isCurrent = current != null && rel.version === current;
+                  const newer =
+                    current == null ||
+                    compareFirmwareVersions(rel.version, current) > 0;
+                  return (
+                    <div
+                      key={rel.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-semibold text-foreground">
+                            v{rel.version}
+                          </span>
+                          <Badge variant="outline" size="sm">
+                            {rel.channel}
+                          </Badge>
+                          {isCurrent && (
+                            <Badge variant="success" size="sm">
+                              Installed
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="truncate text-muted-foreground">{rel.name}</div>
+                      </div>
+                      {canManage && newer && !isCurrent && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={otaBusyReleaseId === rel.id || !boardOnline}
+                          onClick={() => void handleStartProjectOta(rel.id)}
+                        >
+                          {otaBusyReleaseId === rel.id ? "Starting..." : "Update Over Air"}
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {canManage && !boardOnline && accessReleases.length > 0 && (
+              <p className="text-[11px] text-muted-foreground">
+                The reader must be online to receive an over-the-air update.
               </p>
-              {canManage && (
+            )}
+          </section>
+
+          {/* 4.4 Reader actions: install, setup, repair, diagnose (Attendly
+              presentation of the shared ControllerSetupModal). */}
+          <section
+            className="space-y-3 rounded-2xl border border-border bg-card p-5"
+            data-testid="attendly-reader-actions"
+          >
+            <div className="flex items-center gap-2">
+              <RiToolsLine className="size-4 text-teal-600 dark:text-teal-400" />
+              <h2 className="text-sm font-semibold text-foreground">Setup, Repair &amp; Recovery</h2>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Guided flows for the assigned reader. Repairs preserve this project&apos;s identity,
+              users, RFID cards and attendance history.
+            </p>
+            {canManage && (
+              <div className="grid gap-2 sm:grid-cols-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setSetupModalView("setup");
+                    setSetupModalOpen(true);
+                  }}
+                >
+                  <RiRfidLine className="mr-1.5 size-4" />
+                  Setup Reader
+                </Button>
                 <Button
                   size="sm"
                   variant="outline"
@@ -1294,12 +1596,23 @@ export function AttendlyWorkspacePage({
                     setSetupModalOpen(true);
                   }}
                 >
-                  <RiShieldCheckLine className="mr-1.5 size-4" />
-                  Open Recovery &amp; Repair
+                  <RiWifiLine className="mr-1.5 size-4" />
+                  Repair Connection
                 </Button>
-              )}
-            </section>
-          </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setSetupModalView("diagnostics");
+                    setSetupModalOpen(true);
+                  }}
+                >
+                  <RiShieldCheckLine className="mr-1.5 size-4" />
+                  Recovery &amp; Diagnostics
+                </Button>
+              </div>
+            )}
+          </section>
 
           {/* 4.5 Attendance Data */}
           <section className="space-y-3 rounded-2xl border border-amber-500/30 bg-card p-5">
@@ -1810,6 +2123,15 @@ export function AttendlyWorkspacePage({
         lockBoardSelection
         projectId={projectId}
         boardInstanceId={detail.project.board_instance_id ?? undefined}
+        presentation="attendly"
+        boardState={{
+          pairingStatus: detail.board?.pairing_status ?? null,
+          wifiConnected: detail.board?.wifi_connected ?? null,
+          mqttConnected: detail.board?.mqtt_connected ?? null,
+          firmwareVersion: detail.board?.firmware_version ?? null,
+          lastHeartbeatAt: detail.board?.last_heartbeat_at ?? null,
+          boardModel: detail.board?.board_model ?? null,
+        }}
         onSuccess={() => void loadWorkspace()}
       />
     </div>

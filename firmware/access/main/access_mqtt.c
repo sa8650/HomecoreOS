@@ -259,6 +259,12 @@ static void handle_ota_command(const char *data, int len) {
     cJSON *rel_j = cJSON_GetObjectItem(root, "release_id");
     cJSON *hist_j = cJSON_GetObjectItem(root, "history_id");
     cJSON *ver_j = cJSON_GetObjectItem(root, "target_version");
+    /* The Worker's OTA payload historically carried the target version as
+     * `version` (the smart-home firmware reads that key). Accept both so the
+     * boot-time version check is never vacuous. */
+    if (!cJSON_IsString(ver_j)) {
+        ver_j = cJSON_GetObjectItem(root, "version");
+    }
     if (cJSON_IsString(rel_j) && cJSON_IsString(hist_j)) {
         hc_ota_start_async(
             s_cfg,
