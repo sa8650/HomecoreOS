@@ -311,6 +311,8 @@ export type AttendlyBuzzerTone =
   | "success_late"
   | "success_out"
   | "enrolled"
+  /** Short read-blip: the reader saw a *new* card during live enrollment. */
+  | "detected"
   | "warn_duplicate"
   | "error_rejected";
 

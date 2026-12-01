@@ -667,6 +667,10 @@ hc_buzzer_pattern_t hc_access_tone_from_name(const char *name, bool accepted) {
         if (strcmp(name, "success_late") == 0) return HC_BUZZER_SUCCESS_LATE;
         if (strcmp(name, "success_out") == 0) return HC_BUZZER_SUCCESS_OUT;
         if (strcmp(name, "enrolled") == 0) return HC_BUZZER_ENROLLED;
+        /* Live-enrollment detection: a short read-blip that deliberately does
+         * NOT end enrollment mode — only the "enrolled" tone (sent after Save
+         * Card) or cancel/timeout does that. */
+        if (strcmp(name, "detected") == 0) return HC_BUZZER_SCAN_READ;
         if (strcmp(name, "warn_duplicate") == 0) return HC_BUZZER_WARN_DUPLICATE;
         if (strcmp(name, "error_rejected") == 0) return HC_BUZZER_ERROR_REJECTED;
         if (strcmp(name, "offline") == 0) return HC_BUZZER_OFFLINE_ERR;

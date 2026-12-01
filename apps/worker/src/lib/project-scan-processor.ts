@@ -549,8 +549,32 @@ async function routeEnrollmentScan(params: {
   }
 
   // --- Session is live: this tap is card management, never attendance. ---
-  const employeeId = String(session.employee_id);
   const sessionId = String(session.id);
+
+  /* Association-pending session (started without a pre-selected user): the
+   * tap only *detects* the card. The dashboard shows "Card Detected", the
+   * operator associates the UID with a user and clicks Save Card. Nothing is
+   * registered until that save, and repeat reads of the same physical card
+   * must never change the detected UID or submit twice. */
+  if (!session.employee_id) {
+    return routeAssociationPendingTap({
+      db,
+      env,
+      deps,
+      accountId,
+      projectId,
+      boardInstanceId,
+      cred,
+      input,
+      normalizedUid,
+      cardTech,
+      nowIso,
+      receivedAt: params.receivedAt,
+      session: { ...session, id: sessionId },
+    });
+  }
+
+  const employeeId = String(session.employee_id);
   const replaceCardId = session.replace_card_id ? String(session.replace_card_id) : null;
   const cardLabel = (session.card_label as string | null) ?? null;
 
@@ -983,14 +1007,563 @@ async function routeEnrollmentScan(params: {
   return { status: 200, body: successResp as unknown as Record<string, unknown> };
 }
 
+/**
+ * Detect-only tap handling for a live enrollment session that was started
+ * *without* a pre-selected user (the final live-enrollment workflow).
+ *
+ * Contract:
+ *   - first tap on a new UID  → session moves to `detected`, the board is
+ *     answered "Card Detected", and the dashboard offers the user picker with
+ *     Save Card / Cancel — nothing is registered yet;
+ *   - first tap on a UID that already exists in this project → session ends
+ *     `conflict` with "Card Already Registered" (no duplicate registration or
+ *     reassignment through this workflow);
+ *   - repeat reads while `detected` → the same answer as the first tap, for
+ *     the same UID, and a gentle "save or cancel" refusal for a different one.
+ *     No second submission is ever created;
+ *   - an enrollment tap is *never* written to the attendance queue.
+ */
+async function routeAssociationPendingTap(params: {
+  db: DbClient;
+  env: WorkerBindings;
+  deps: { emqxFetch?: CustomFetch };
+  accountId: string;
+  projectId: string;
+  boardInstanceId: string;
+  cred: { topic_prefix: string; status: string };
+  input: DeviceProjectScanInput;
+  normalizedUid: string;
+  cardTech: AttendlyCardTech;
+  nowIso: string;
+  receivedAt: string;
+  session: EnrolmentSessionRow;
+}): Promise<{ status: number; body: Record<string, unknown> }> {
+  const {
+    db,
+    env,
+    deps,
+    accountId,
+    projectId,
+    boardInstanceId,
+    cred,
+    input,
+    normalizedUid,
+    cardTech,
+    nowIso,
+    receivedAt,
+  } = params;
+  const session = params.session;
+  const sessionId = session.id;
+
+  const answer = async (resp: ProjectScanResponsePayload): Promise<{
+    status: number;
+    body: Record<string, unknown>;
+  }> => {
+    await publishProjectBoardScanResult(
+      env,
+      deps,
+      accountId,
+      boardInstanceId,
+      cred.topic_prefix,
+      resp
+    );
+    return { status: 200, body: resp as unknown as Record<string, unknown> };
+  };
+
+  // --- Repeat read while the session already holds a detected UID ----------
+  if (session.status === "detected" && session.detected_card_uid) {
+    const sameUid = session.detected_card_uid === normalizedUid;
+    return answer({
+      ok: true,
+      projectId,
+      eventId: input.eventId,
+      cardUid: normalizedUid,
+      accepted: sameUid,
+      eventType: sameUid ? "card_detected" : "duplicate_debounced",
+      rejectionReason: sameUid
+        ? null
+        : "Another card is already detected for this enrollment; save or cancel it first.",
+      buzzerTone: sameUid ? "detected" : "warn_duplicate",
+      displayLine1: sameUid ? "Card Detected" : "Card Held",
+      displayLine2: sameUid ? "Confirm in App" : "Save or Cancel",
+      serverTimestamp: nowIso,
+    });
+  }
+
+  // --- First tap: claim detection (compare-and-set on awaiting_scan) ------
+  const { data: claimedRows } = await db
+    .from("project_rfid_enrollments")
+    .update({
+      status: "detected",
+      detected_card_uid: normalizedUid,
+      detected_at: nowIso,
+    })
+    .eq("id", sessionId)
+    .eq("status", "awaiting_scan")
+    .select("id");
+
+  if (!claimedRows || (claimedRows as unknown[]).length === 0) {
+    // Another delivery claimed detection (or ended the session) between our
+    // read and the write. Re-read once and answer from the stored truth.
+    const { data: rerunRow } = await db
+      .from("project_rfid_enrollments")
+      .select("*")
+      .eq("id", sessionId)
+      .maybeSingle();
+    const rerun = (rerunRow as EnrolmentSessionRow | null) ?? null;
+    if (rerun && rerun.status === "detected" && rerun.detected_card_uid) {
+      return routeAssociationPendingTap({ ...params, session: rerun });
+    }
+    return enrollmentAlreadyResolved(rerun, normalizedUid, input, projectId, nowIso);
+  }
+
+  // --- Is the UID already registered in this project? ---------------------
+  const { data: uidRows } = await db
+    .from("project_rfid_cards")
+    .select("id,employee_id,status,card_uid")
+    .eq("project_id", projectId)
+    .eq("card_uid", normalizedUid)
+    .is("deleted_at", null)
+    .order("updated_at", { ascending: false });
+
+  const registered = ((uidRows ?? []) as Array<{
+    id: string;
+    employee_id: string | null;
+    status: string;
+    card_uid: string;
+  }>)[0];
+
+  if (registered) {
+    let ownerText = "";
+    if (registered.employee_id) {
+      const { data: owner } = await db
+        .from("project_employees")
+        .select("full_name")
+        .eq("id", registered.employee_id)
+        .maybeSingle();
+      if (owner) ownerText = ` to ${(owner as { full_name: string }).full_name}`;
+    }
+    const reason = `Card ${normalizedUid} is already registered${ownerText}. Live enrollment cannot register or reassign it.`;
+
+    const conflictResp: ProjectScanResponsePayload = {
+      ok: true,
+      projectId,
+      eventId: input.eventId,
+      cardUid: normalizedUid,
+      accepted: false,
+      eventType: "rejected_conflict",
+      cardId: registered.id,
+      rejectionReason: reason,
+      buzzerTone: "error_rejected",
+      displayLine1: "Card Already Registered",
+      displayLine2: "Use Another Card",
+      serverTimestamp: nowIso,
+    };
+
+    // Compare-and-set: only a session that is still `detected` may end in
+    // conflict, so a save that raced us cannot be overwritten after the fact.
+    const { data: conflictRows } = await db
+      .from("project_rfid_enrollments")
+      .update({
+        status: "conflict",
+        detected_card_uid: normalizedUid,
+        scanned_card_uid: normalizedUid,
+        error_message: reason,
+        failure_reason: reason,
+        completed_at: nowIso,
+      })
+      .eq("id", sessionId)
+      .eq("status", "detected")
+      .select("id");
+    if (!conflictRows || (conflictRows as unknown[]).length === 0) {
+      const { data: finalRow } = await db
+        .from("project_rfid_enrollments")
+        .select("*")
+        .eq("id", sessionId)
+        .maybeSingle();
+      return enrollmentAlreadyResolved(
+        (finalRow as EnrolmentSessionRow | null) ?? null,
+        normalizedUid,
+        input,
+        projectId,
+        nowIso
+      );
+    }
+
+    await recordManagementEvent({
+      db,
+      accountId,
+      projectId,
+      boardInstanceId,
+      eventId: input.eventId,
+      cardUid: normalizedUid,
+      cardTech,
+      eventType: "rejected_conflict",
+      employeeId: registered.employee_id,
+      cardId: registered.id,
+      response: conflictResp,
+      receivedAt,
+      clientRecordedAt: input.clientRecordedAt ?? null,
+    });
+    await publishEnrollmentUpdate(env, deps, accountId, projectId, sessionId, "conflict", {
+      scannedCardUid: normalizedUid,
+      errorMessage: reason,
+    });
+    return answer(conflictResp);
+  }
+
+  // --- New card: hold it in `detected` and wait for the operator ----------
+  await publishEnrollmentUpdate(env, deps, accountId, projectId, sessionId, "detected", {
+    scannedCardUid: normalizedUid,
+  });
+  return answer({
+    ok: true,
+    projectId,
+    eventId: input.eventId,
+    cardUid: normalizedUid,
+    accepted: true,
+    eventType: "card_detected",
+    rejectionReason: null,
+    buzzerTone: "detected",
+    displayLine1: "Card Detected",
+    displayLine2: "Confirm in App",
+    serverTimestamp: nowIso,
+  });
+}
+
+/**
+ * Saves the association between the UID a live-enrollment session *detected*
+ * and an Attendly user — the "Save Card" step of the final live workflow.
+ *
+ * Everything is validated again at save time (session still live, user still
+ * active, UID still unregistered), the card write happens *before* the session
+ * is completed so a failed write leaves the session retryable, and the session
+ * completion is a compare-and-set so two concurrent saves cannot both win.
+ * Returns the committed session + card row so the dashboard reaches Success
+ * only from the real server response.
+ */
+export async function completeEnrollmentAssociation(params: {
+  db: DbClient;
+  env: WorkerBindings;
+  deps: { emqxFetch?: CustomFetch };
+  accountId: string;
+  projectId: string;
+  session: EnrolmentSessionRow;
+  employeeId: string;
+  cardLabel?: string | null;
+  nowIso: string;
+  requestedBy: string | null;
+}): Promise<{ status: number; body: Record<string, unknown> }> {
+  const { db, env, deps, accountId, projectId, session, employeeId, nowIso } = params;
+  const sessionId = session.id;
+  const boardInstanceId = String(session.board_instance_id ?? "");
+  const normalizedUid = String(session.detected_card_uid ?? "").trim();
+
+  if (session.status === "completed") {
+    // A save that already committed must replay, not conflict: the UID
+    // re-check below would otherwise see the very card this session created
+    // and answer 409 to a double-click that changed nothing.
+    const { data: doneCard } = await db
+      .from("project_rfid_cards")
+      .select("*")
+      .eq("id", session.registered_card_id ?? "")
+      .eq("project_id", projectId)
+      .is("deleted_at", null)
+      .maybeSingle();
+    if (doneCard) {
+      return {
+        status: 200,
+        body: { ok: true, idempotentReplay: true, enrollment: session, card: doneCard },
+      };
+    }
+    return {
+      status: 409,
+      body: { error: "This enrollment already saved a card." },
+    };
+  }
+
+  if (session.status !== "detected" || !normalizedUid) {
+    return {
+      status: 409,
+      body: { error: "This enrollment session is not waiting for a card association." },
+    };
+  }
+
+  const { data: empRow } = await db
+    .from("project_employees")
+    .select("id,full_name,employee_code,status,deleted_at")
+    .eq("id", employeeId)
+    .eq("project_id", projectId)
+    .maybeSingle();
+  const emp = empRow as {
+    id: string;
+    full_name: string;
+    employee_code: string;
+    status: string;
+    deleted_at: string | null;
+  } | null;
+  if (!emp || emp.deleted_at !== null || emp.status !== "active") {
+    return {
+      status: 409,
+      body: { error: "That user is no longer active. Nothing was saved." },
+    };
+  }
+
+  // Re-check UID uniqueness at save time: registration may have happened via
+  // another session between detection and this click.
+  const { data: uidRows } = await db
+    .from("project_rfid_cards")
+    .select("id,employee_id,status,card_uid")
+    .eq("project_id", projectId)
+    .eq("card_uid", normalizedUid)
+    .is("deleted_at", null)
+    .order("updated_at", { ascending: false });
+  const alreadyRegistered = ((uidRows ?? []) as Array<{
+    id: string;
+    employee_id: string | null;
+    status: string;
+    card_uid: string;
+  }>)[0];
+  if (alreadyRegistered) {
+    return {
+      status: 409,
+      body: {
+        error: `Card ${normalizedUid} is already registered. Live enrollment cannot register or reassign it.`,
+        reason: "already_registered",
+        cardId: alreadyRegistered.id,
+      },
+    };
+  }
+
+  const { data: activeRows } = await db
+    .from("project_rfid_cards")
+    .select("id,card_uid,status")
+    .eq("project_id", projectId)
+    .eq("employee_id", employeeId)
+    .eq("status", "active")
+    .is("deleted_at", null);
+  const activeCard = ((activeRows ?? []) as Array<{
+    id: string;
+    card_uid: string;
+    status: string;
+  }>)[0] ?? null;
+
+  const label = params.cardLabel?.trim() || `${emp.full_name} Badge`;
+  let registeredCardId: string;
+  let managementEventType: "enrolled" | "card_replaced";
+  let savedCard: Record<string, unknown> | null = null;
+
+  if (activeCard && activeCard.card_uid === normalizedUid) {
+    // The user's current badge is the one just tapped: a confirmation, not a
+    // second row (the DB allows only one active card per employee anyway).
+    registeredCardId = String(activeCard.id);
+    managementEventType = "enrolled";
+    const { data: touched, error: touchError } = await db
+      .from("project_rfid_cards")
+      .update({
+        card_label: label,
+        last_scanned_at: nowIso,
+        registered_via_board_id: boardInstanceId || null,
+      })
+      .eq("id", registeredCardId)
+      .select("*")
+      .single();
+    if (touchError || !touched) {
+      return {
+        status: 500,
+        body: { error: "Could not update the card record. The existing card is unchanged." },
+      };
+    }
+    savedCard = touched as Record<string, unknown>;
+  } else if (activeCard) {
+    // Atomic replacement: park the old card and insert the new one in one
+    // transaction so the user is never left cardless by a partial failure.
+    const { data: replacedRow, error: replaceError } = await db.rpc(
+      "replace_project_rfid_card",
+      {
+        p_account_id: accountId,
+        p_project_id: projectId,
+        p_employee_id: emp.id,
+        p_old_card_id: activeCard.id,
+        p_new_card_uid: normalizedUid,
+        p_card_label: label,
+        p_card_tech: "iso14443a_uid",
+        p_board_instance_id: boardInstanceId || null,
+        p_created_by: params.requestedBy,
+      }
+    );
+    const replacedCard = Array.isArray(replacedRow)
+      ? (replacedRow[0] as Record<string, unknown> | undefined)
+      : ((replacedRow as Record<string, unknown> | null) ?? undefined);
+    if (replaceError || !replacedCard) {
+      return {
+        status: 500,
+        body: {
+          error:
+            replaceError?.message ??
+            "Failed to replace the RFID card. The old card is unchanged.",
+        },
+      };
+    }
+    registeredCardId = String((replacedCard as { id: string }).id);
+    managementEventType = "card_replaced";
+    savedCard = replacedCard;
+  } else {
+    const { data: newCard, error: cardErr } = await db
+      .from("project_rfid_cards")
+      .insert({
+        account_id: accountId,
+        project_id: projectId,
+        employee_id: emp.id,
+        card_uid: normalizedUid,
+        card_label: label,
+        card_tech: "iso14443a_uid",
+        status: "active",
+        registered_via_board_id: boardInstanceId || null,
+        last_scanned_at: nowIso,
+        created_by: params.requestedBy,
+      })
+      .select("*")
+      .single();
+    if (cardErr || !newCard) {
+      return {
+        status: 500,
+        body: {
+          error: cardErr?.message ?? "Failed to save the RFID card assignment.",
+        },
+      };
+    }
+    registeredCardId = String((newCard as { id: string }).id);
+    managementEventType = "enrolled";
+    savedCard = newCard as Record<string, unknown>;
+  }
+
+  // Complete the session (compare-and-set). A session the expiry poll just
+  // marked `failed` may still complete here — the card *was* saved — but a
+  // session that already ended some other way must not be rewritten.
+  const { data: completedRows } = await db
+    .from("project_rfid_enrollments")
+    .update({
+      status: "completed",
+      registered_card_id: registeredCardId,
+      completed_at: nowIso,
+    })
+    .eq("id", sessionId)
+    .in("status", ["detected", "failed"])
+    .select("*")
+    .maybeSingle();
+
+  if (!completedRows) {
+    const { data: finalRow } = await db
+      .from("project_rfid_enrollments")
+      .select("*")
+      .eq("id", sessionId)
+      .maybeSingle();
+    const final = (finalRow as EnrolmentSessionRow | null) ?? null;
+    if (final?.status === "completed" && final.registered_card_id) {
+      // A concurrent save already committed: answer idempotently with its card
+      // so a double-click converges instead of erroring.
+      const { data: cardRow } = await db
+        .from("project_rfid_cards")
+        .select("*")
+        .eq("id", String(final.registered_card_id))
+        .maybeSingle();
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          enrollment: final,
+          card: cardRow ?? savedCard,
+          idempotentReplay: true,
+        },
+      };
+    }
+    return {
+      status: 409,
+      body: { error: "The enrollment session ended before the card was saved." },
+    };
+  }
+  const enrollment = completedRows as Record<string, unknown>;
+
+  const successResp: ProjectScanResponsePayload = {
+    ok: true,
+    projectId,
+    eventId: `enroll-save-${sessionId}`,
+    cardUid: normalizedUid,
+    accepted: true,
+    eventType: managementEventType,
+    employeeId: emp.id,
+    employeeName: emp.full_name,
+    cardId: registeredCardId,
+    rejectionReason: null,
+    buzzerTone: "enrolled",
+    displayLine1: managementEventType === "card_replaced" ? "Card Replaced" : "Card Registered",
+    displayLine2: emp.full_name.slice(0, 16),
+    serverTimestamp: nowIso,
+  };
+
+  await Promise.all([
+    recordManagementEvent({
+      db,
+      accountId,
+      projectId,
+      boardInstanceId,
+      eventId: successResp.eventId,
+      cardUid: normalizedUid,
+      cardTech: "iso14443a_uid",
+      eventType: managementEventType,
+      employeeId: emp.id,
+      cardId: registeredCardId,
+      response: successResp,
+      receivedAt: nowIso,
+      clientRecordedAt: null,
+    }),
+    db.from("projects").update({ last_activity_at: nowIso }).eq("id", projectId),
+    db.from("project_events").insert({
+      account_id: accountId,
+      project_id: projectId,
+      board_instance_id: boardInstanceId || null,
+      actor_user_id: params.requestedBy,
+      category: "rfid",
+      action:
+        managementEventType === "card_replaced" ? "rfid.card_replaced" : "rfid.card_enrolled",
+      severity: "info",
+      summary:
+        managementEventType === "card_replaced"
+          ? `Replaced card with ${normalizedUid} for ${emp.full_name} (${emp.employee_code}).`
+          : `Registered RFID card ${normalizedUid} to ${emp.full_name} (${emp.employee_code}).`,
+      metadata: {
+        employeeId: emp.id,
+        cardId: registeredCardId,
+        cardUid: normalizedUid,
+        enrollmentSessionId: sessionId,
+      },
+    }),
+  ]);
+
+  await publishEnrollmentUpdate(env, deps, accountId, projectId, sessionId, "completed", {
+    scannedCardUid: normalizedUid,
+    registeredCardId,
+    employeeId: emp.id,
+  });
+
+  return {
+    status: 200,
+    body: { ok: true, enrollment, card: savedCard },
+  };
+}
+
 interface EnrolmentSessionRow extends Record<string, unknown> {
   id: string;
-  employee_id: string;
+  /** NULL = association-pending live enrollment (detect first, save later). */
+  employee_id: string | null;
   replace_card_id: string | null;
   card_label: string | null;
   requested_by: string | null;
   status: string;
   scanned_card_uid: string | null;
+  /** UID held by a `detected` session while the operator picks the user. */
+  detected_card_uid: string | null;
   registered_card_id: string | null;
   error_message: string | null;
 }

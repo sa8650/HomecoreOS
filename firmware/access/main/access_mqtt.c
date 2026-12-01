@@ -20,6 +20,7 @@ static homecore_config_t *s_cfg = NULL;
 static bool s_mqtt_connected = false;
 static bool s_mqtt_link_down = false;
 static bool s_sync_requested = false;
+static bool s_bootstrap_request = false;
 static bool s_hw_test_requested = false;
 static char s_hw_test_req_id[48] = {0};
 static char s_last_mqtt_error[128] = {0};
@@ -43,6 +44,12 @@ const char *hc_mqtt_get_last_error(void) {
 bool hc_mqtt_consume_sync_request(void) {
     bool val = s_sync_requested;
     s_sync_requested = false;
+    return val;
+}
+
+bool hc_mqtt_consume_bootstrap_request(void) {
+    bool val = s_bootstrap_request;
+    s_bootstrap_request = false;
     return val;
 }
 
@@ -230,6 +237,7 @@ static void handle_system_command(const char *data, int len) {
         return;
     } else if (strcmp(act, "sync_config") == 0) {
         s_sync_requested = true;
+        s_bootstrap_request = true;
     } else if (strcmp(act, "reconnect") == 0) {
         esp_mqtt_client_disconnect(s_client);
     } else if (strcmp(act, "reset") == 0) {
@@ -292,6 +300,12 @@ static void handle_config_snapshot(const char *data, int len) {
             hc_nvs_save_config(s_cfg);
         }
         hc_mqtt_publish_config_ack(s_cfg->config_revision, s_cfg->config_hash);
+        /* The Worker publishes a snapshot exactly when the project's
+         * configuration changed — including an attendance-policy save. Ask the
+         * main loop to re-fetch the offline bootstrap (policy + active users)
+         * right now so the new rules reach flash within seconds, not at the
+         * next 10-minute refresh. */
+        s_bootstrap_request = true;
     }
     free(copy);
 }

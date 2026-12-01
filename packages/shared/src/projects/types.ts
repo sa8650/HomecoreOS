@@ -305,11 +305,17 @@ export type AttendlyCardTech =
 export type AttendlyDailyStatus = "present" | "late" | "checked_out" | "absent";
 
 /**
- * Every row the Attendance Log can contain.
+ * Every row the Attendance Log can contain, plus the response-only markers a
+ * scan reply may carry.
  *
  * Card-management events (`enrolled`, `card_replaced`, `card_activated`,
  * `card_deactivated`) are audit entries only: they are never produced by an
  * attendance decision and never mutate an attendance record.
+ *
+ * `card_detected` is **response-only**: live enrollment answers the reader's
+ * tap with it while the session waits for the operator to associate the UID
+ * with a user. Nothing is registered at that point, so it is never written to
+ * `project_attendance_events` (whose CHECK constraint deliberately omits it).
  */
 export type AttendlyScanEventType =
   | "check_in"
@@ -319,6 +325,7 @@ export type AttendlyScanEventType =
   | "card_replaced"
   | "card_activated"
   | "card_deactivated"
+  | "card_detected"
   | "duplicate_debounced"
   | "rejected_unregistered"
   | "rejected_inactive_card"
