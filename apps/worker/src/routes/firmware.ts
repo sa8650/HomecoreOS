@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import type { Context } from "hono";
 import { z } from "zod";
 import {
   isNewerFirmwareVersion,
@@ -81,6 +82,263 @@ interface ReleaseRow {
   release_notes: string;
   manifest: unknown;
   published_at: string | null;
+}
+
+
+/**
+ * Starts an OTA update for a board instance: validates online state, release
+ * family (purpose -> family gate), hardware compatibility and MQTT delivery,
+ * records history and publishes the command. Shared by the generic
+ * `/ota/start` route and the project-scoped Attendly endpoint so both enforce
+ * exactly the same rules.
+ */
+export async function startOtaForBoard(
+  c: Context<AppEnv>,
+  boardInstanceId: string,
+  releaseId: string
+): Promise<Response> {
+  const auth = c.get("userAuth")!;
+  const db = c.get("db");
+  const deps = c.get("deps") ?? {};
+
+  const { data: ctrl } = await db
+    .from("board_instances")
+    .select("*")
+    .eq("id", boardInstanceId)
+    .eq("account_id", auth.accountId)
+    .is("deleted_at", null)
+    .is("permanently_deleted_at", null)
+    .maybeSingle();
+
+  if (!ctrl) return c.json({ error: "Controller not found." }, 404);
+  const ctrlRow = ctrl as ControllerCompatRow;
+
+  if (ctrlRow.status !== "online") {
+    return c.json(
+      { error: "Controller must be online to receive an OTA firmware update." },
+      409
+    );
+  }
+
+  const { data: rel } = await db
+    .from("firmware_releases")
+    .select("*")
+    .eq("id", releaseId)
+    .eq("status", "published")
+    .is("deleted_at", null)
+    .maybeSingle();
+
+  if (!rel) return c.json({ error: "Published firmware release not found." }, 404);
+  const release = rel as ReleaseRow;
+
+  if (!release.ota_available) {
+    return c.json({ error: "Selected release does not include an OTA image." }, 400);
+  }
+
+  const expectedFamily =
+    ctrlRow.board_purpose === "project" ? "homecoreos-access" : "homecoreos";
+  const releaseFamily = (release.firmware_family ?? "homecoreos").toLowerCase();
+  if (releaseFamily !== expectedFamily) {
+    return c.json(
+      {
+        error:
+          expectedFamily === "homecoreos-access"
+            ? "Project boards require dedicated HomecoreOS-Access firmware and cannot run standard smart-device firmware."
+            : "Smart-home boards require standard HomecoreOS firmware and cannot run HomecoreOS-Access project firmware.",
+      },
+      400
+    );
+  }
+
+  // Resolve full board profile & validate release compatibility strictly
+  const compatBoard = await resolveControllerCompatBoard(db, ctrlRow);
+  const { data: relFiles } = await db
+    .from("firmware_files")
+    .select("flash_size")
+    .eq("release_id", release.id);
+  const compat = checkControllerReleaseCompatibility({
+    board: compatBoard,
+    release: {
+      ...release,
+      files: (relFiles ?? []) as Array<{ flash_size?: string | null }>,
+    },
+    requirePublished: true,
+  });
+
+  if (!compat.compatible) {
+    return c.json(
+      {
+        error:
+          compat.reasons[0] ??
+          "Selected firmware release is not compatible with this controller board.",
+      },
+      400
+    );
+  }
+
+  const { data: otaFile } = await db
+    .from("firmware_files")
+    .select("id,sha256,size_bytes,file_name")
+    .eq("release_id", release.id)
+    .eq("file_type", "ota_app")
+    .maybeSingle();
+
+  if (!otaFile) {
+    return c.json({ error: "OTA binary artifact missing for release." }, 400);
+  }
+
+  const isNode =
+    (ctrlRow as { board_role?: string | null }).board_role === "node";
+  const assignedControllerId = isNode
+    ? ((ctrlRow as { assigned_controller_id?: string | null }).assigned_controller_id ?? null)
+    : null;
+  const mqttConnected = Boolean(
+    (ctrlRow as { mqtt_connected?: boolean }).mqtt_connected
+  );
+
+  const { data: cred } = await db
+    .from("mqtt_credentials_metadata")
+    .select("topic_prefix,status")
+    .eq("board_instance_id", ctrlRow.id)
+    .eq("account_id", auth.accountId)
+    .eq("status", "active")
+    .maybeSingle();
+
+  // A Node normally runs no MQTT session of its own: it is linked to its
+  // Controller over ESP-NOW. In that case the EMQX instruction travels to the
+  // Controller, which relays it to the Node; the Node then opens a short Wi-Fi
+  // window to download the firmware over HTTPS.
+  let relayPrefix: string | null = null;
+  if (isNode && (!cred || !mqttConnected)) {
+    if (!assignedControllerId) {
+      return c.json(
+        {
+          error:
+            "This Node has no assigned Controller and no active MQTT session, so the update cannot be delivered.",
+        },
+        409
+      );
+    }
+    const { data: parentCred } = await db
+      .from("mqtt_credentials_metadata")
+      .select("topic_prefix,status")
+      .eq("board_instance_id", assignedControllerId)
+      .eq("account_id", auth.accountId)
+      .eq("status", "active")
+      .maybeSingle();
+    if (!parentCred) {
+      return c.json(
+        {
+          error:
+            "The Node's Controller has no active MQTT session, so the update cannot be relayed.",
+        },
+        409
+      );
+    }
+    relayPrefix = (parentCred as { topic_prefix: string }).topic_prefix;
+  } else if (!cred) {
+    return c.json({ error: "Controller has no active MQTT session." }, 409);
+  }
+
+  if (!isEmqxConfigured(c.env ?? {})) {
+    return c.json({ error: "EMQX Serverless is not configured." }, 503);
+  }
+
+  // Clear any lingering uncompleted OTA jobs on this controller before starting a new attempt
+  await db
+    .from("firmware_update_history")
+    .update({
+      status: "failed",
+      error_message: "Superseded by a new OTA update attempt.",
+      completed_at: new Date().toISOString(),
+    })
+    .eq("account_id", auth.accountId)
+    .eq("board_instance_id", ctrlRow.id)
+    .in("status", ["pending", "downloading", "flashing", "verifying", "rebooting"]);
+
+  const { data: historyRow } = await db
+    .from("firmware_update_history")
+    .insert({
+      account_id: auth.accountId,
+      board_instance_id: ctrlRow.id,
+      release_id: release.id,
+      update_type: "ota",
+      previous_version: ctrlRow.firmware_version,
+      target_version: release.version,
+      status: "pending",
+      progress_percent: 0,
+    })
+    .select("*")
+    .single();
+
+  const origin = new URL(c.req.url).origin;
+  const otaUrl = `${origin}/api/device/firmware/ota/${release.id}`;
+  const f = otaFile as { sha256: string; size_bytes: number };
+
+  const emqx = new EmqxClient(c.env!, deps.emqxFetch);
+  const otaPayload = {
+    history_id: (historyRow as { id: string }).id,
+    release_id: release.id,
+    // Both keys: Access firmware reads `target_version` for its boot-time
+    // version check; the smart-home firmware reads `version`.
+    version: release.version,
+    target_version: release.version,
+    ota_url: otaUrl,
+    sha256: f.sha256,
+    size_bytes: f.size_bytes,
+    board_role: isNode ? ("node" as const) : ("controller" as const),
+    // Nodes coordinate a temporary Wi-Fi/EMQX window for the download.
+    wifi_window: isNode,
+  };
+
+  if (relayPrefix) {
+    await emqx.publish({
+      topic: `${relayPrefix}/cmd/system`,
+      payload: {
+        action: "ota_relay",
+        node_id: ctrlRow.id,
+        ota: otaPayload,
+        requested_at: new Date().toISOString(),
+      },
+      qos: 1,
+    });
+  } else {
+    await emqx.publish({
+      topic: `${(cred as { topic_prefix: string }).topic_prefix}/ota/cmd`,
+      payload: otaPayload,
+      qos: 1,
+    });
+  }
+
+  await recordActivity(db, {
+    accountId: auth.accountId,
+    actorUserId: auth.userId,
+    boardInstanceId: ctrlRow.id,
+    category: "firmware",
+    action: "firmware.ota_started",
+    summary: `Started OTA update to v${release.version} for ${isNode ? "Node" : "Controller"} "${ctrlRow.name}"`,
+  });
+
+  await publishRealtimeEvents(c.env ?? {}, c.get("deps") ?? {}, auth.accountId, [
+    makeRealtimeEvent(
+      "board",
+      "updated",
+      ctrlRow.id,
+      {
+        ota: {
+          historyId: (historyRow as { id: string }).id,
+          status: "pending",
+          progressPercent: 5,
+          errorMessage: null,
+          targetVersion: release.version,
+          terminal: false,
+        },
+      },
+      "accepted"
+    ),
+  ]);
+
+  return c.json({ update: historyRow }, 201);
 }
 
 export function createFirmwareRoutes() {
@@ -211,7 +469,7 @@ export function createFirmwareRoutes() {
       db
         .from("board_instances")
         .select(
-          "id,name,status,board_role,assigned_controller_id,board_profile_id,custom_board_profile_id,board_model,firmware_version,chip_variant"
+          "id,name,status,board_role,board_purpose,assigned_controller_id,board_profile_id,custom_board_profile_id,board_model,firmware_version,chip_variant"
         )
         .eq("account_id", auth.accountId)
         .is("deleted_at", null)
@@ -359,8 +617,20 @@ export function createFirmwareRoutes() {
           ? customById.get(ctrl.custom_board_profile_id) ?? null
           : null;
 
+      // Purpose → firmware family: a project/Attendly board may only ever be
+      // offered HomecoreOS-Access releases, a smart-home board only standard
+      // HomecoreOS releases. Without this the chip-level compatibility check
+      // alone would happily offer a cross-family image.
+      const expectedFamily =
+        ((ctrl as { board_purpose?: string | null }).board_purpose ?? "smart_home") ===
+        "project"
+          ? "homecoreos-access"
+          : "homecoreos";
+
       const compatibleNewer = otaReleases
         .filter((rel) => {
+          const relFamily = (rel.firmware_family ?? "homecoreos").toLowerCase();
+          if (relFamily !== expectedFamily) return false;
           const relFiles = otaFilesByRelease.get(rel.id);
           if (!relFiles || relFiles.length === 0) return false;
           const compat = checkControllerReleaseCompatibility({
@@ -510,246 +780,7 @@ export function createFirmwareRoutes() {
       if (!parsed.success) {
         return c.json({ error: "boardInstanceId and releaseId are required." }, 400);
       }
-
-      const auth = c.get("userAuth")!;
-      const db = c.get("db");
-      const deps = c.get("deps") ?? {};
-
-      const { data: ctrl } = await db
-        .from("board_instances")
-        .select("*")
-        .eq("id", parsed.data.boardInstanceId)
-        .eq("account_id", auth.accountId)
-        .is("deleted_at", null)
-        .is("permanently_deleted_at", null)
-        .maybeSingle();
-
-      if (!ctrl) return c.json({ error: "Controller not found." }, 404);
-      const ctrlRow = ctrl as ControllerCompatRow;
-
-      if (ctrlRow.status !== "online") {
-        return c.json(
-          { error: "Controller must be online to receive an OTA firmware update." },
-          409
-        );
-      }
-
-      const { data: rel } = await db
-        .from("firmware_releases")
-        .select("*")
-        .eq("id", parsed.data.releaseId)
-        .eq("status", "published")
-        .is("deleted_at", null)
-        .maybeSingle();
-
-      if (!rel) return c.json({ error: "Published firmware release not found." }, 404);
-      const release = rel as ReleaseRow;
-
-      if (!release.ota_available) {
-        return c.json({ error: "Selected release does not include an OTA image." }, 400);
-      }
-
-      const expectedFamily =
-        ctrlRow.board_purpose === "project" ? "homecoreos-access" : "homecoreos";
-      const releaseFamily = (release.firmware_family ?? "homecoreos").toLowerCase();
-      if (releaseFamily !== expectedFamily) {
-        return c.json(
-          {
-            error:
-              expectedFamily === "homecoreos-access"
-                ? "Project boards require dedicated HomecoreOS-Access firmware and cannot run standard smart-device firmware."
-                : "Smart-home boards require standard HomecoreOS firmware and cannot run HomecoreOS-Access project firmware.",
-          },
-          400
-        );
-      }
-
-      // Resolve full board profile & validate release compatibility strictly
-      const compatBoard = await resolveControllerCompatBoard(db, ctrlRow);
-      const { data: relFiles } = await db
-        .from("firmware_files")
-        .select("flash_size")
-        .eq("release_id", release.id);
-      const compat = checkControllerReleaseCompatibility({
-        board: compatBoard,
-        release: {
-          ...release,
-          files: (relFiles ?? []) as Array<{ flash_size?: string | null }>,
-        },
-        requirePublished: true,
-      });
-
-      if (!compat.compatible) {
-        return c.json(
-          {
-            error:
-              compat.reasons[0] ??
-              "Selected firmware release is not compatible with this controller board.",
-          },
-          400
-        );
-      }
-
-      const { data: otaFile } = await db
-        .from("firmware_files")
-        .select("id,sha256,size_bytes,file_name")
-        .eq("release_id", release.id)
-        .eq("file_type", "ota_app")
-        .maybeSingle();
-
-      if (!otaFile) {
-        return c.json({ error: "OTA binary artifact missing for release." }, 400);
-      }
-
-      const isNode =
-        (ctrlRow as { board_role?: string | null }).board_role === "node";
-      const assignedControllerId = isNode
-        ? ((ctrlRow as { assigned_controller_id?: string | null }).assigned_controller_id ?? null)
-        : null;
-      const mqttConnected = Boolean(
-        (ctrlRow as { mqtt_connected?: boolean }).mqtt_connected
-      );
-
-      const { data: cred } = await db
-        .from("mqtt_credentials_metadata")
-        .select("topic_prefix,status")
-        .eq("board_instance_id", ctrlRow.id)
-        .eq("account_id", auth.accountId)
-        .eq("status", "active")
-        .maybeSingle();
-
-      // A Node normally runs no MQTT session of its own: it is linked to its
-      // Controller over ESP-NOW. In that case the EMQX instruction travels to the
-      // Controller, which relays it to the Node; the Node then opens a short Wi-Fi
-      // window to download the firmware over HTTPS.
-      let relayPrefix: string | null = null;
-      if (isNode && (!cred || !mqttConnected)) {
-        if (!assignedControllerId) {
-          return c.json(
-            {
-              error:
-                "This Node has no assigned Controller and no active MQTT session, so the update cannot be delivered.",
-            },
-            409
-          );
-        }
-        const { data: parentCred } = await db
-          .from("mqtt_credentials_metadata")
-          .select("topic_prefix,status")
-          .eq("board_instance_id", assignedControllerId)
-          .eq("account_id", auth.accountId)
-          .eq("status", "active")
-          .maybeSingle();
-        if (!parentCred) {
-          return c.json(
-            {
-              error:
-                "The Node's Controller has no active MQTT session, so the update cannot be relayed.",
-            },
-            409
-          );
-        }
-        relayPrefix = (parentCred as { topic_prefix: string }).topic_prefix;
-      } else if (!cred) {
-        return c.json({ error: "Controller has no active MQTT session." }, 409);
-      }
-
-      if (!isEmqxConfigured(c.env ?? {})) {
-        return c.json({ error: "EMQX Serverless is not configured." }, 503);
-      }
-
-      // Clear any lingering uncompleted OTA jobs on this controller before starting a new attempt
-      await db
-        .from("firmware_update_history")
-        .update({
-          status: "failed",
-          error_message: "Superseded by a new OTA update attempt.",
-          completed_at: new Date().toISOString(),
-        })
-        .eq("account_id", auth.accountId)
-        .eq("board_instance_id", ctrlRow.id)
-        .in("status", ["pending", "downloading", "flashing", "verifying", "rebooting"]);
-
-      const { data: historyRow } = await db
-        .from("firmware_update_history")
-        .insert({
-          account_id: auth.accountId,
-          board_instance_id: ctrlRow.id,
-          release_id: release.id,
-          update_type: "ota",
-          previous_version: ctrlRow.firmware_version,
-          target_version: release.version,
-          status: "pending",
-          progress_percent: 0,
-        })
-        .select("*")
-        .single();
-
-      const origin = new URL(c.req.url).origin;
-      const otaUrl = `${origin}/api/device/firmware/ota/${release.id}`;
-      const f = otaFile as { sha256: string; size_bytes: number };
-
-      const emqx = new EmqxClient(c.env!, deps.emqxFetch);
-      const otaPayload = {
-        history_id: (historyRow as { id: string }).id,
-        release_id: release.id,
-        version: release.version,
-        ota_url: otaUrl,
-        sha256: f.sha256,
-        size_bytes: f.size_bytes,
-        board_role: isNode ? ("node" as const) : ("controller" as const),
-        // Nodes coordinate a temporary Wi-Fi/EMQX window for the download.
-        wifi_window: isNode,
-      };
-
-      if (relayPrefix) {
-        await emqx.publish({
-          topic: `${relayPrefix}/cmd/system`,
-          payload: {
-            action: "ota_relay",
-            node_id: ctrlRow.id,
-            ota: otaPayload,
-            requested_at: new Date().toISOString(),
-          },
-          qos: 1,
-        });
-      } else {
-        await emqx.publish({
-          topic: `${(cred as { topic_prefix: string }).topic_prefix}/ota/cmd`,
-          payload: otaPayload,
-          qos: 1,
-        });
-      }
-
-      await recordActivity(db, {
-        accountId: auth.accountId,
-        actorUserId: auth.userId,
-        boardInstanceId: ctrlRow.id,
-        category: "firmware",
-        action: "firmware.ota_started",
-        summary: `Started OTA update to v${release.version} for ${isNode ? "Node" : "Controller"} "${ctrlRow.name}"`,
-      });
-
-      await publishRealtimeEvents(c.env ?? {}, c.get("deps") ?? {}, auth.accountId, [
-        makeRealtimeEvent(
-          "board",
-          "updated",
-          ctrlRow.id,
-          {
-            ota: {
-              historyId: (historyRow as { id: string }).id,
-              status: "pending",
-              progressPercent: 5,
-              errorMessage: null,
-              targetVersion: release.version,
-              terminal: false,
-            },
-          },
-          "accepted"
-        ),
-      ]);
-
-      return c.json({ update: historyRow }, 201);
+      return startOtaForBoard(c, parsed.data.boardInstanceId, parsed.data.releaseId);
     }
   );
 

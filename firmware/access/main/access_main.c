@@ -24,6 +24,7 @@
 #include "recovery_console.h"
 #include "recovery_logic.h"
 #include "runtime_health.h"
+#include "url_normalize.h"
 
 #if !HC_BOARD_HAS_WIFI || !HC_BOARD_HAS_MQTT
 #error "HomecoreOS-Access requires a board profile with native Wi-Fi and direct MQTT support."
@@ -484,6 +485,18 @@ static void fetch_offline_bootstrap(void) {
  */
 static void sync_offline_queue(void) {
     if (!s_offline_ready || !s_config.paired || !hc_wifi_is_connected()) return;
+    /* HTTPS-only attendance submission: a plaintext backend never receives the
+     * queued batch either. Records stay on flash until the URL is fixed. */
+    if (!hc_backend_url_is_secure(s_config.backend_url)) {
+        static bool s_insecure_logged = false;
+        if (!s_insecure_logged) {
+            s_insecure_logged = true;
+            ESP_LOGW(TAG,
+                     "Backend URL is not HTTPS; queued attendance stays on flash "
+                     "until the URL is corrected");
+        }
+        return;
+    }
     const uint32_t now_ms = monotonic_ms();
     if (!time_reached(now_ms, s_offline_sync_next_ms)) return;
 
@@ -594,6 +607,24 @@ static void sync_offline_queue(void) {
     }
 }
 
+/**
+ * Logs the main task's remaining stack and the free heap.
+ *
+ * The 8 KiB main-task stack overflowed once during the boot-time offline-cache
+ * restore (the `cards[128]` buffer); every stage that allocates meaningfully
+ * records its headroom here so a regression shows up in the log before it
+ * shows up as a crash.
+ */
+static void log_stack_and_heap(const char *stage) {
+    /* uxTaskGetStackHighWaterMark returns *words*; convert to bytes so the
+     * number is comparable with CONFIG_ESP_MAIN_TASK_STACK_SIZE (8192). */
+    const UBaseType_t words = uxTaskGetStackHighWaterMark(NULL);
+    ESP_LOGI(TAG, "Headroom after %s: main task stack %u B free of %u B, heap %u B free",
+             stage, (unsigned)(words * sizeof(StackType_t)),
+             (unsigned)CONFIG_ESP_MAIN_TASK_STACK_SIZE,
+             (unsigned)esp_get_free_heap_size());
+}
+
 /** Refreshes the clock view the offline policy engine needs. */
 static void refresh_offline_clock_view(void) {
     hc_access_runtime_t *rt = hc_access_runtime_ptr();
@@ -639,7 +670,10 @@ static void refresh_offline_clock_view(void) {
         static char cached_json[HC_OFFLINE_CACHE_JSON_MAX];
         if (hc_nvs_load_offline_cache(cached_json, sizeof(cached_json)) == ESP_OK &&
             cached_json[0] != '\0') {
+            /* The bridge logs "Restored offline authorisation cache from flash"
+             * on success; record the stack/heap headroom either way. */
             s_offline_cache_restored = hc_access_restore_bootstrap_state(cached_json);
+            log_stack_and_heap("offline cache restore");
         }
     }
 }
@@ -672,6 +706,15 @@ static void enqueue_offline_decision(const hc_access_scan_decision_t *dec) {
         if (queued == HC_OFFLINE_APPEND_OVERWROTE_OLDEST) {
             ESP_LOGW(TAG, "Offline queue full: the oldest unsynced tap was replaced");
         }
+    } else if (queued == HC_OFFLINE_APPEND_FLASH_ERROR) {
+        /* The tap is in the RAM mirror only: it would be lost on a reboot, so
+         * the operator must see that it was NOT durably queued. */
+        ESP_LOGE(TAG,
+                 "Offline queue flash write failed for tap %s (%s); record held in RAM only "
+                 "and will not survive a reboot",
+                 dec->event_id, dec->formatted_uid);
+        hc_access_display_render_if_changed(dec->line1[0] != '\0' ? dec->line1 : "Queue Error",
+                                            "Not Persisted");
     } else {
         ESP_LOGE(TAG, "Offline queue rejected the tap (%d)", (int)queued);
         /* `dec->line1` is an inline array, so it is never NULL; an unset label
@@ -683,6 +726,17 @@ static void enqueue_offline_decision(const hc_access_scan_decision_t *dec) {
 }
 
 static void dispatch_scan_event_to_cloud(const hc_access_scan_decision_t *dec) {
+    /* HTTPS-only attendance submission: never put a scan event on the wire in
+     * the clear. The decision layer normally avoids this path when the backend
+     * URL is not secure; this guard makes the submission function itself
+     * refuse, so a future caller cannot bypass the rule. */
+    if (!hc_backend_url_is_secure(s_config.backend_url)) {
+        ESP_LOGW(TAG,
+                 "Refusing to submit scan event %s: backend URL is not HTTPS; "
+                 "the tap stays in the offline queue",
+                 dec->event_id);
+        return;
+    }
     cJSON *ev = cJSON_CreateObject();
     if (!ev) return;
 
@@ -708,6 +762,8 @@ static void dispatch_scan_event_to_cloud(const hc_access_scan_decision_t *dec) {
     // the board over MQTT as a fallback; the firmware deduplicates that
     // echo by event_id in hc_access_on_backend_result.)
     char *resp_buf = NULL;
+    ESP_LOGI(TAG, "Scan event POST /api/device/project/scan: event=%s uid=%s enroll=%d",
+             dec->event_id, dec->formatted_uid, dec->is_enrollment_scan ? 1 : 0);
     esp_err_t http_err = hc_http_post_authenticated_json(
         &s_config,
         "/api/device/project/scan",
@@ -715,6 +771,7 @@ static void dispatch_scan_event_to_cloud(const hc_access_scan_decision_t *dec) {
         &resp_buf
     );
     cJSON_free(payload);
+    ESP_LOGI(TAG, "Scan event response: %s", esp_err_to_name(http_err));
 
     cJSON *resp = (http_err == ESP_OK && resp_buf) ? cJSON_Parse(resp_buf) : NULL;
     note_backend_result(http_err);
@@ -723,6 +780,9 @@ static void dispatch_scan_event_to_cloud(const hc_access_scan_decision_t *dec) {
         cJSON *tone_j = cJSON_GetObjectItem(resp, "buzzerTone");
         cJSON *l1_j = cJSON_GetObjectItem(resp, "displayLine1");
         cJSON *l2_j = cJSON_GetObjectItem(resp, "displayLine2");
+        ESP_LOGI(TAG, "Backend verdict for %s: accepted=%s",
+                 dec->event_id,
+                 (cJSON_IsBool(acc_j) && cJSON_IsTrue(acc_j)) ? "true" : "false");
 
         hc_buzzer_pattern_t buzz = HC_BUZZER_NONE;
         bool matched = false;
@@ -936,6 +996,9 @@ void app_main(void) {
     }
     hc_ble_prov_set_mode(s_prov_state.mode);
     apply_interface_plan();
+    ESP_LOGI(TAG, "RFID reader at boot: %s (version=0x%02X)",
+             hc_access_is_rc522_ready() ? "ready" : "NOT READY",
+             hc_access_get_rc522_version());
 
     hc_ota_process_boot_validation(&s_config);
 
@@ -947,6 +1010,7 @@ void app_main(void) {
     /* The heartbeat reports this loop's remaining stack; it is the task whose
      * overflow would take the reader down. */
     hc_runtime_health_bind_task();
+    log_stack_and_heap("boot");
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(500));
@@ -1083,6 +1147,11 @@ void app_main(void) {
                 hc_access_scan_decision_t dec;
                 const bool wifi_ok = hc_wifi_is_connected();
                 const bool mqtt_ok = hc_mqtt_is_connected();
+                /* HTTPS-only attendance: a backend URL without TLS counts as
+                 * unreachable, so taps are decided locally and queued instead
+                 * of being submitted in the clear. */
+                const bool cloud_ok = wifi_ok && mqtt_ok &&
+                                      hc_backend_url_is_secure(s_config.backend_url);
                 hc_access_lock();
                 hc_access_on_raw_uid(
                     hc_access_runtime_ptr(),
@@ -1091,10 +1160,27 @@ void app_main(void) {
                     now_ms,
                     s_config.paired,
                     wifi_ok,
-                    wifi_ok && mqtt_ok,
+                    cloud_ok,
                     &dec
                 );
                 hc_access_unlock();
+
+                /* Diagnostics: every physical tap is traceable from the raw
+                 * UID through normalisation, debounce, and the final routing
+                 * decision (attendance vs enrollment vs queue-vs-reject). */
+                const char *route;
+                switch (dec.action) {
+                    case HC_ACCESS_SCAN_QUEUE_OFFLINE:    route = "queue_offline"; break;
+                    case HC_ACCESS_SCAN_SEND_TO_BACKEND:  route = "send_to_backend"; break;
+                    case HC_ACCESS_SCAN_OFFLINE_REJECT:   route = "offline_reject"; break;
+                    case HC_ACCESS_SCAN_UNCONFIGURED_REJECT: route = "unconfigured_reject"; break;
+                    case HC_ACCESS_SCAN_INVALID_UID:       route = "invalid_uid"; break;
+                    default:                              route = "ignore_debounce"; break;
+                }
+                ESP_LOGI(TAG,
+                         "RFID tap: raw %u byte(s), uid=%s, route=%s, enroll=%d, event=%s",
+                         (unsigned)uid_len, dec.formatted_uid, route,
+                         dec.is_enrollment_scan ? 1 : 0, dec.event_id);
 
                 if (dec.immediate_buzzer != HC_BUZZER_NONE) {
                     hc_access_buzzer_play(dec.immediate_buzzer);

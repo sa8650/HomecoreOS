@@ -214,3 +214,20 @@ jobs:
           name: homecoreos-access-${{ matrix.board_slug }}-v${{ needs.prepare-matrix.outputs.version }}
           path: access-firmware-dist/${{ matrix.board_slug }}/
           if-no-files-found: error
+
+      # Per-board diagnostics: the linker map, the ELF (for addr2line on a
+      # crash backtrace), the exact sdkconfig that produced the image and the
+      # full build log. `if: always()` so a failed matrix row still ships what
+      # it has — that is precisely when these files matter.
+      - name: Upload HomecoreOS-Access diagnostics (${{ matrix.board_slug }})
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: homecoreos-access-${{ matrix.board_slug }}-diagnostics
+          path: |
+            firmware/access/build/homecoreos-access.elf
+            firmware/access/build/homecoreos-access.map
+            firmware/access/sdkconfig
+            firmware/access/build.log
+          if-no-files-found: warn
+          retention-days: 30

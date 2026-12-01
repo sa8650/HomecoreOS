@@ -32,6 +32,7 @@ import type { DbClient } from "../lib/db";
 import { EmqxClient, buildControllerTopicPrefix, isEmqxConfigured } from "../lib/emqx";
 import { makeRealtimeEvent, publishRealtimeEvents } from "../lib/realtime";
 import { requireStaffRole, requireUserSession } from "../middleware/auth";
+import { startOtaForBoard } from "./firmware";
 import type { AppEnv } from "../types/context";
 
 const SEEDED_ATTENDLY_TEMPLATE_ID = "a11e0d11-7e00-4a11-8001-000000000001";
@@ -2096,6 +2097,51 @@ export function createProjectRoutes(): Hono<AppEnv> {
       ]);
 
       return c.json({ project: updated });
+    }
+  );
+
+  /**
+   * POST /api/projects/:projectId/firmware/ota
+   * Project-scoped OTA start for Attendly Settings → Firmware & Updates.
+   * Resolves the project's assigned board and delegates to the shared
+   * `startOtaForBoard` helper, so the online/family/compatibility gates are
+   * identical to the generic `/api/firmware/ota/start` route. The project's
+   * board purpose ("project") forces the homecoreos-access family inside the
+   * helper — a smart-home image can never be pushed to an Attendly reader.
+   */
+  app.post(
+    "/:projectId/firmware/ota",
+    requireStaffRole("owner", "administrator"),
+    async (c) => {
+      const body = await c.req.json().catch(() => null);
+      const parsed = z.object({ releaseId: z.string().uuid() }).safeParse(body);
+      if (!parsed.success) {
+        return c.json({ error: "releaseId is required." }, 400);
+      }
+
+      const auth = c.get("userAuth")!;
+      const db = c.get("db");
+      const projectId = c.req.param("projectId");
+
+      const { data: project } = await db
+        .from("projects")
+        .select("id,board_instance_id")
+        .eq("id", projectId)
+        .eq("account_id", auth.accountId)
+        .is("deleted_at", null)
+        .maybeSingle();
+
+      if (!project) return c.json({ error: "Project not found." }, 404);
+      const boardInstanceId = (project as { board_instance_id: string | null })
+        .board_instance_id;
+      if (!boardInstanceId) {
+        return c.json(
+          { error: "This project has no board assigned, so no update can be sent." },
+          409
+        );
+      }
+
+      return startOtaForBoard(c, boardInstanceId, parsed.data.releaseId);
     }
   );
 
