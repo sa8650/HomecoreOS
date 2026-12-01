@@ -497,8 +497,13 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
     await user.click(screen.getByTestId("workspace-nav-settings"));
 
     await waitFor(() => expect(screen.getByTestId("attendly-policy-editor")).toBeInTheDocument());
+    // Compact by default: the form and its version badge live behind Edit.
+    expect(screen.queryByTestId("attendly-policy-fields")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("attendly-policy-save")).not.toBeInTheDocument();
+    await user.click(screen.getByTestId("attendly-policy-edit"));
     expect(screen.getByText("v3")).toBeInTheDocument();
     expect(screen.getByTestId("attendly-policy-save")).toBeInTheDocument();
+    expect(screen.getByTestId("attendly-policy-cancel")).toBeInTheDocument();
   });
 });
 
@@ -548,6 +553,7 @@ describe("Attendly policy editor validation", () => {
 
     render(<AttendlyPolicyEditor projectId="proj-1" canManage />);
     await waitFor(() => expect(screen.getByTestId("attendly-policy-editor")).toBeInTheDocument());
+    await user.click(screen.getByTestId("attendly-policy-edit"));
 
     // Only Monday is a working day; remove it.
     await user.click(screen.getByTestId("policy-day-1"));
@@ -560,6 +566,7 @@ describe("Attendly policy editor validation", () => {
 
   it("is read-only for a user who cannot manage the project", async () => {
     const { AttendlyPolicyEditor } = await import("./AttendlyPolicyEditor");
+    const user = userEvent.setup();
     globalThis.fetch = vi.fn(async () =>
       jsonResponse({
         policy: {
@@ -594,7 +601,197 @@ describe("Attendly policy editor validation", () => {
 
     render(<AttendlyPolicyEditor projectId="proj-1" canManage={false} />);
     await waitFor(() => expect(screen.getByTestId("attendly-policy-editor")).toBeInTheDocument());
-    // The save control must not be offered at all.
+    // A read-only user still gets the compact heading with a View control…
+    await user.click(screen.getByTestId("attendly-policy-edit"));
+    expect(screen.getByTestId("attendly-policy-fields")).toBeInTheDocument();
+    // …but the save control must not be offered at all.
     expect(screen.queryByTestId("attendly-policy-save")).not.toBeInTheDocument();
+    expect(screen.getByTestId("attendly-policy-cancel")).toBeInTheDocument();
+  });
+});
+
+describe("Attendly policy compact editor", () => {
+  const TEST_POLICY = {
+    attendanceMode: "check_in_out",
+    checkInOpenTime: "07:00",
+    checkInCloseTime: "17:00",
+    workStartTime: "09:00",
+    workEndTime: "17:00",
+    lateGraceMinutes: 15,
+    allowLateCheckIn: true,
+    allowAfterHoursCheckIn: false,
+    checkOutOpenTime: "07:00",
+    checkOutCloseTime: "23:59",
+    earlyDepartureGraceMinutes: 0,
+    allowEarlyCheckout: true,
+    allowLateCheckout: true,
+    minCheckoutIntervalMinutes: 5,
+    scanDebounceSeconds: 10,
+    repeatCheckInPolicy: "ignore",
+    allowRepeatCheckInAfterCheckout: false,
+    workingDays: [1, 2, 3, 4, 5],
+    enforceWorkingDays: false,
+    rejectedScanBehavior: "reject",
+    timezone: "UTC",
+  };
+
+  const PUBLISHED_SYNC = {
+    assigned: true,
+    attempted: true,
+    published: true,
+    queuedForReconnect: false,
+    skippedReason: null,
+    error: null,
+  };
+
+  /** Scripted policy API: GET / PUT / POST …/policy/sync with call logging. */
+  function stubPolicyFetch(
+    opts: {
+      saveBoardSync?: Record<string, unknown>;
+      syncResult?: Record<string, unknown>;
+    } = {}
+  ) {
+    const calls: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      calls.push(`${method} ${url}`);
+      if (url.endsWith("/attendly/policy/sync") && method === "POST") {
+        return jsonResponse({
+          boardSync: opts.syncResult ?? PUBLISHED_SYNC,
+        });
+      }
+      if (url.endsWith("/attendly/policy") && method === "PUT") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse({
+          ok: true,
+          policy: body,
+          version: 4,
+          fingerprint: "cafebabe",
+          changed: true,
+          timezone: "UTC",
+          boardSync: opts.saveBoardSync ?? PUBLISHED_SYNC,
+        });
+      }
+      if (url.endsWith("/attendly/policy") && method === "GET") {
+        return jsonResponse({
+          policy: TEST_POLICY,
+          version: 3,
+          fingerprint: "deadbeef",
+          timezone: "UTC",
+          history: [],
+          boardSync: {
+            assigned: true,
+            online: true,
+            pendingConfigSync: false,
+            lastPublishedAt: "2026-12-01T10:00:00Z",
+          },
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+    return calls;
+  }
+
+  async function openEditor(canManage = true) {
+    const { AttendlyPolicyEditor } = await import("./AttendlyPolicyEditor");
+    render(<AttendlyPolicyEditor projectId="proj-1" canManage={canManage} />);
+    await waitFor(() =>
+      expect(screen.getByTestId("attendly-policy-editor")).toBeInTheDocument()
+    );
+    return AttendlyPolicyEditor;
+  }
+
+  it("shows only the heading and Edit control until the user opens the form", async () => {
+    stubPolicyFetch();
+    await openEditor();
+
+    expect(screen.getByTestId("attendly-policy-edit")).toBeInTheDocument();
+    expect(screen.queryByTestId("attendly-policy-fields")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("attendly-policy-save")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("attendly-policy-summary")).not.toBeInTheDocument();
+    // No policy field is rendered permanently on the Settings page.
+    expect(screen.queryByText("Check-in opens")).not.toBeInTheDocument();
+    expect(screen.queryByText("Working days")).not.toBeInTheDocument();
+  });
+
+  it("expands every existing field on Edit, and Cancel collapses without saving", async () => {
+    const calls = stubPolicyFetch();
+    const user = userEvent.setup();
+    await openEditor();
+
+    await user.click(screen.getByTestId("attendly-policy-edit"));
+    expect(screen.getByTestId("attendly-policy-fields")).toBeInTheDocument();
+    expect(screen.getByText("Check-in opens")).toBeInTheDocument();
+    expect(screen.getByText("Working days")).toBeInTheDocument();
+    expect(screen.getByTestId("policy-day-1")).toBeInTheDocument();
+    expect(screen.getByTestId("policy-allow-late")).toBeInTheDocument();
+    expect(screen.getByTestId("policy-enforce-working-days")).toBeInTheDocument();
+    expect(screen.getByTestId("attendly-policy-save")).toBeInTheDocument();
+    expect(screen.getByTestId("attendly-policy-cancel")).toBeInTheDocument();
+    // The real reader state is shown while editing.
+    expect(screen.getByTestId("attendly-policy-board-state")).toHaveTextContent(
+      /reader online/i
+    );
+
+    await user.click(screen.getByTestId("attendly-policy-cancel"));
+    expect(screen.queryByTestId("attendly-policy-fields")).not.toBeInTheDocument();
+    expect(calls.filter((c) => c.startsWith("PUT"))).toHaveLength(0);
+  });
+
+  it("saves, collapses to a summary, and shows the reader's sync status", async () => {
+    const calls = stubPolicyFetch();
+    const user = userEvent.setup();
+    await openEditor();
+
+    await user.click(screen.getByTestId("attendly-policy-edit"));
+    await user.click(screen.getByTestId("attendly-policy-save"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("attendly-policy-summary")).toBeInTheDocument()
+    );
+    expect(screen.queryByTestId("attendly-policy-fields")).not.toBeInTheDocument();
+    expect(screen.getByTestId("attendly-policy-summary")).toHaveTextContent("v4");
+    expect(screen.getByTestId("attendly-policy-summary")).toHaveTextContent(
+      "Check-in & check-out"
+    );
+    const sync = await screen.findByTestId("attendly-policy-sync");
+    expect(sync).toHaveAttribute("data-state", "published");
+    expect(calls.filter((c) => c.startsWith("PUT"))).toHaveLength(1);
+  });
+
+  it("warns when the reader sync fails and retry re-pushes successfully", async () => {
+    const calls = stubPolicyFetch({
+      saveBoardSync: {
+        assigned: true,
+        attempted: true,
+        published: false,
+        queuedForReconnect: false,
+        skippedReason: null,
+        error: "MQTT publish failed",
+      },
+      syncResult: PUBLISHED_SYNC,
+    });
+    const user = userEvent.setup();
+    await openEditor();
+
+    await user.click(screen.getByTestId("attendly-policy-edit"));
+    await user.click(screen.getByTestId("attendly-policy-save"));
+
+    const failed = await screen.findByTestId("attendly-policy-sync");
+    expect(failed).toHaveAttribute("data-state", "error");
+    expect(failed).toHaveTextContent(/reader sync failed: mqtt publish failed/i);
+    expect(screen.getByTestId("attendly-policy-sync-retry")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("attendly-policy-sync-retry"));
+    await waitFor(() =>
+      expect(screen.getByTestId("attendly-policy-sync")).toHaveAttribute(
+        "data-state",
+        "published"
+      )
+    );
+    expect(
+      calls.some((c) => c.startsWith("POST") && c.includes("/attendly/policy/sync"))
+    ).toBe(true);
   });
 });

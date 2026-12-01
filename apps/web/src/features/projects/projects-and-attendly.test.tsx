@@ -232,6 +232,9 @@ describe("Projects Navigation, 6-Step Setup Workflow, Pin Reuse & Attendly Works
     expect(screen.getByText("Ready to Flash")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Enter Project/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Continue Setup/i })).toBeInTheDocument();
+    // The 3-dot menu is gone from the My Projects card; rename/delete live in
+    // the project workspace's Project Management section.
+    expect(screen.queryByLabelText(/more actions/i)).not.toBeInTheDocument();
 
     // Switch to Project Library tab, click Attendly card -> opens Project Details Modal
     await user.click(screen.getByTestId("tab-project-library"));

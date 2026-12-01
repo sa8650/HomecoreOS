@@ -1436,4 +1436,209 @@ describe("Attendly association-first live enrollment", () => {
   });
 });
 
+describe("Attendly RFID UID reuse after user deletion", () => {
+  /** Starts an association-first session (no user bound at start). */
+  async function startSession() {
+    const res = await req(
+      `/api/projects/${projectId}/attendly/enrollments`,
+      jsonCookieInit("POST", {})
+    );
+    const body = (await res.json()) as {
+      enrollment?: { id: string };
+      error?: string;
+    };
+    return { status: res.status, body };
+  }
+
+  async function tap(sessionId: string, cardUid: string, eventId: string) {
+    return deviceScan({ eventId, cardUid, enrollmentSessionId: sessionId });
+  }
+
+  async function saveCard(sessionId: string, body: Record<string, unknown>) {
+    const res = await req(
+      `/api/projects/${projectId}/attendly/enrollments/${sessionId}/save`,
+      jsonCookieInit("POST", body)
+    );
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  }
+
+  async function cardsForUid(uid: string) {
+    const rows = await dbHarness.pg.query<{
+      id: string;
+      employee_id: string | null;
+      status: string;
+      deleted_at: string | null;
+    }>(
+      `SELECT id, employee_id, status, deleted_at FROM public.project_rfid_cards
+        WHERE project_id = $1 AND card_uid = $2
+        ORDER BY created_at`,
+      [projectId, uid]
+    );
+    return rows.rows;
+  }
+
+  async function deleteEmployee(id: string): Promise<Response> {
+    return req(`/api/projects/${projectId}/attendly/employees/${id}`, {
+      method: "DELETE",
+      headers: { Cookie: ownerCookie },
+    });
+  }
+
+  it("deactivates a deleted user's card and releases the UID for another user", async () => {
+    const uid = "DB:AD:00:01";
+    const userA = await createEmployee("Reuse Alice", "EMP-RUA");
+    const userB = await createEmployee("Reuse Bob", "EMP-RUB");
+
+    // Seed User A's active card through the legacy manual route.
+    const seeded = await req(
+      `/api/projects/${projectId}/attendly/cards/manual`,
+      jsonCookieInit("POST", { employeeId: userA, cardUid: uid })
+    );
+    expect([200, 201]).toContain(seeded.status);
+    expect(await cardsForUid(uid)).toHaveLength(1);
+
+    // 1. Deleting User A deactivates their card, but keeps the row.
+    const deleted = await deleteEmployee(userA);
+    expect(deleted.status).toBe(200);
+    const afterDelete = await cardsForUid(uid);
+    expect(afterDelete).toHaveLength(1);
+    expect(afterDelete[0].status).toBe("deactivated");
+    expect(afterDelete[0].deleted_at).toBeNull();
+    expect(afterDelete[0].employee_id).toBe(userA);
+
+    // 2. The released UID detects normally (no "already registered" conflict)
+    //    and saves onto User B as a brand-new active card.
+    const started = await startSession();
+    expect(started.status).toBe(201);
+    const sessionId = started.body.enrollment!.id;
+
+    const detected = await tap(sessionId, uid, "reuse-tap-1");
+    expect(detected.status).toBe(200);
+    expect(detected.body).toMatchObject({
+      accepted: true,
+      eventType: "card_detected",
+      buzzerTone: "detected",
+    });
+
+    const saved = await saveCard(sessionId, { employeeId: userB });
+    expect(saved.status).toBe(200);
+
+    // 3. The historical row is preserved; the new registration is a new row.
+    const rows = await cardsForUid(uid);
+    expect(rows).toHaveLength(2);
+    const historical = rows.find((r) => r.employee_id === userA);
+    const fresh = rows.find((r) => r.employee_id === userB);
+    expect(historical?.status).toBe("deactivated");
+    expect(historical?.deleted_at).toBeNull();
+    expect(fresh?.status).toBe("active");
+    expect(fresh?.deleted_at).toBeNull();
+
+    // 4. With the UID active again (for User B), a fresh session must reject it.
+    const second = await startSession();
+    expect(second.status).toBe(201);
+    const rejected = await tap(second.body.enrollment!.id, uid, "reuse-tap-2");
+    expect(rejected.status).toBe(200);
+    expect(rejected.body).toMatchObject({
+      accepted: false,
+      eventType: "rejected_conflict",
+    });
+    const conflictSession = await dbHarness.pg.query<{ status: string }>(
+      `SELECT status FROM public.project_rfid_enrollments WHERE id = $1`,
+      [second.body.enrollment!.id]
+    );
+    expect(conflictSession.rows[0].status).toBe("conflict");
+  });
+
+  it("applies the same active-only rule at final Save Card validation", async () => {
+    const uid = "DB:AD:00:02";
+    const userB = await createEmployee("Reuse Carol", "EMP-RUC");
+    const userC = await createEmployee("Reuse Dave", "EMP-RUD");
+
+    // A session detects the still-free UID…
+    const started = await startSession();
+    expect(started.status).toBe(201);
+    const sessionId = started.body.enrollment!.id;
+    expect((await tap(sessionId, uid, "reuse-save-tap")).status).toBe(200);
+
+    // …then another user takes it (active card) before Save is clicked.
+    const grabbed = await req(
+      `/api/projects/${projectId}/attendly/cards/manual`,
+      jsonCookieInit("POST", { employeeId: userC, cardUid: uid })
+    );
+    expect([200, 201]).toContain(grabbed.status);
+
+    const blocked = await saveCard(sessionId, { employeeId: userB });
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.reason).toBe("already_registered");
+
+    // Deactivating that card (as a deletion would) releases the UID: the very
+    // same Save now succeeds — only ACTIVE cards block the save.
+    const rows = await cardsForUid(uid);
+    const active = rows.find((r) => r.status === "active");
+    expect(active).toBeTruthy();
+    const deactivate = await req(
+      `/api/projects/${projectId}/attendly/cards/${active!.id}`,
+      jsonCookieInit("PATCH", { status: "deactivated" })
+    );
+    expect(deactivate.status).toBe(200);
+
+    const retried = await saveCard(sessionId, { employeeId: userB });
+    expect(retried.status).toBe(200);
+
+    const finalRows = await cardsForUid(uid);
+    expect(finalRows).toHaveLength(2);
+    expect(finalRows.find((r) => r.employee_id === userC)?.status).toBe("deactivated");
+    expect(finalRows.find((r) => r.employee_id === userB)?.status).toBe("active");
+  });
+
+  it("does not report a successful deletion when card deactivation fails", async () => {
+    const uid = "DB:AD:00:03";
+    const userD = await createEmployee("Reuse Erin", "EMP-RUE");
+    const seeded = await req(
+      `/api/projects/${projectId}/attendly/cards/manual`,
+      jsonCookieInit("POST", { employeeId: userD, cardUid: uid })
+    );
+    expect([200, 201]).toContain(seeded.status);
+
+    // Make the card write fail, exactly once, at the database level.
+    await dbHarness.pg.exec(`
+      CREATE FUNCTION public.test_block_card_deactivation() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'simulated card deactivation failure'; END $$;
+      CREATE TRIGGER test_block_card_deactivation BEFORE UPDATE ON public.project_rfid_cards
+      FOR EACH ROW WHEN (OLD.status = 'active' AND NEW.status = 'deactivated')
+      EXECUTE FUNCTION public.test_block_card_deactivation();
+    `);
+    try {
+      const failed = await deleteEmployee(userD);
+      expect(failed.status).toBe(500);
+      const body = (await failed.json()) as { error: string };
+      expect(String(body.error)).toMatch(/simulated card deactivation failure/i);
+
+      // Nothing changed: the employee is still there and the card is active,
+      // so no half-archived user with a live badge exists.
+      const emps = await req(`/api/projects/${projectId}/attendly/employees`, {
+        headers: { Cookie: ownerCookie },
+      });
+      const list = (await emps.json()) as { employees: Array<{ id: string }> };
+      expect(list.employees.some((e) => e.id === userD)).toBe(true);
+      const rows = await cardsForUid(uid);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe("active");
+      expect(rows[0].deleted_at).toBeNull();
+    } finally {
+      await dbHarness.pg.exec(
+        `DROP TRIGGER test_block_card_deactivation ON public.project_rfid_cards;
+         DROP FUNCTION public.test_block_card_deactivation();`
+      );
+    }
+
+    // With the fault cleared, the retry completes and deactivates the card.
+    const retried = await deleteEmployee(userD);
+    expect(retried.status).toBe(200);
+    const rows = await cardsForUid(uid);
+    expect(rows[0].status).toBe("deactivated");
+  });
+});
+
+
 });
