@@ -679,6 +679,183 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
     expect(csvText).toContain("Off-site client installation visit");
   });
 
+  it("serves the Attendance Explorer with server-side search, pagination, date filtering, summary and PDF/CSV export", async () => {
+    // 1. Seed a large roster (60 more employees) — the Explorer must never
+    //    hand the browser more than one page of it. Cleaned up at the end so
+    //    later tests keep seeing the original two-person roster.
+    let exp60Id = "";
+    for (let i = 1; i <= 60; i++) {
+      const code = `EXP-${String(i).padStart(3, "0")}`;
+      const res = await req(`/api/projects/${projectId}/attendly/employees`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: ownerCookie },
+        body: JSON.stringify({
+          employeeCode: code,
+          fullName: `Explorer User ${String(i).padStart(3, "0")}`,
+          department: i === 7 ? "QA-Zebra" : "Operations",
+        }),
+      });
+      expect(res.status).toBe(201);
+      if (i === 60) {
+        exp60Id = ((await res.json()) as { employee: { id: string } }).employee.id;
+      }
+    }
+
+    // 2. Server-side search: exact total, capped page, matching rows only.
+    const searchRes = await req(
+      `/api/projects/${projectId}/attendly/employees/search?q=Explorer%20User&limit=10`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    expect(searchRes.status).toBe(200);
+    const searchBody = (await searchRes.json()) as {
+      employees: Array<{ employee_code: string; full_name: string }>;
+      total: number;
+    };
+    expect(searchBody.total).toBe(60);
+    expect(searchBody.employees).toHaveLength(10);
+    expect(searchBody.employees.every((e) => e.full_name.includes("Explorer User"))).toBe(true);
+
+    // Pagination: the next page is disjoint from the first.
+    const page2Res = await req(
+      `/api/projects/${projectId}/attendly/employees/search?q=Explorer%20User&limit=10&offset=10`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    const page2 = (await page2Res.json()) as {
+      employees: Array<{ employee_code: string }>;
+    };
+    const page1Codes = new Set(searchBody.employees.map((e) => e.employee_code));
+    expect(page2.employees).toHaveLength(10);
+    expect(page2.employees.some((e) => page1Codes.has(e.employee_code))).toBe(false);
+
+    // Department search (and the RFID path below) hits the same query builder.
+    const deptRes = await req(
+      `/api/projects/${projectId}/attendly/employees/search?q=QA-Zebra`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    const deptBody = (await deptRes.json()) as {
+      employees: Array<{ employee_code: string }>;
+      total: number;
+    };
+    expect(deptBody.total).toBe(1);
+    expect(deptBody.employees[0]?.employee_code).toBe("EXP-007");
+
+    // RFID card UID search: a card registered for EXP-060 matches her UID
+    // (Alice already holds the roster's one active card — the table allows a
+    // single active card per employee).
+    await dbHarness.pg.query(
+      `INSERT INTO public.project_rfid_cards (account_id, project_id, employee_id, card_uid, card_label)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [accountId, projectId, exp60Id, "FEEDFACE01", "Explorer RFID"]
+    );
+    const rfidRes = await req(
+      `/api/projects/${projectId}/attendly/employees/search?q=FEEDFACE`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    const rfidBody = (await rfidRes.json()) as {
+      employees: Array<{ employee_code: string }>;
+      total: number;
+    };
+    expect(rfidBody.total).toBe(1);
+    expect(rfidBody.employees[0]?.employee_code).toBe("EXP-060");
+
+    // 3. Explorer: server-side date range + employee page (max 93-day range).
+    const explorerRes = await req(
+      `/api/projects/${projectId}/attendly/explorer?from=2026-11-02&to=2026-11-06&limit=5`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    expect(explorerRes.status).toBe(200);
+    const explorerBody = (await explorerRes.json()) as {
+      rows: Array<{ date: string; employee_id: string; status: string }>;
+      employees: Array<{ id: string }>;
+      totalEmployees: number;
+      from: string;
+      to: string;
+    };
+    expect(explorerBody.totalEmployees).toBeGreaterThanOrEqual(62);
+    expect(explorerBody.employees).toHaveLength(5);
+    expect(explorerBody.from).toBe("2026-11-02");
+    expect(explorerBody.to).toBe("2026-11-06");
+    // Every synthesised row stays inside the requested range and page.
+    const pageIds = new Set(explorerBody.employees.map((e) => e.id));
+    expect(explorerBody.rows.length).toBeGreaterThan(0);
+    for (const row of explorerBody.rows) {
+      expect(row.date >= "2026-11-02" && row.date <= "2026-11-06").toBe(true);
+      expect(pageIds.has(row.employee_id)).toBe(true);
+    }
+
+    // Range over 93 days is refused — nothing large can be pulled by accident.
+    const tooWide = await req(
+      `/api/projects/${projectId}/attendly/explorer?from=2026-01-01&to=2026-12-01`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    expect(tooWide.status).toBe(400);
+
+    // Status filter is applied server-side.
+    const absentRes = await req(
+      `/api/projects/${projectId}/attendly/explorer?from=2026-11-02&to=2026-11-06&status=absent&limit=5`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    const absentBody = (await absentRes.json()) as {
+      rows: Array<{ status: string }>;
+    };
+    expect(absentBody.rows.length).toBeGreaterThan(0);
+    expect(absentBody.rows.every((r) => r.status === "absent")).toBe(true);
+
+    // 4. Individual summary: identification + aggregates for the range only.
+    const summaryRes = await req(
+      `/api/projects/${projectId}/attendly/employees/${aliceId}/summary?from=2026-11-02&to=2026-11-06`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    expect(summaryRes.status).toBe(200);
+    const summaryBody = (await summaryRes.json()) as {
+      employee: { full_name: string; employee_code: string; card_uid: string | null };
+      summary: { presentDays: number; absentDays: number; daysInRange: number };
+      rows: Array<{ date: string; employee_id: string }>;
+    };
+    expect(summaryBody.employee.full_name).toBe("Alice Rahman");
+    // Alice's enrolled card from the enrollment test (normalised UID form).
+    expect(summaryBody.employee.card_uid?.replace(/:/g, "").toLowerCase()).toBe(
+      "04a1b2c3"
+    );
+    expect(summaryBody.summary.daysInRange).toBe(5);
+    expect(summaryBody.rows).toHaveLength(5);
+    expect(summaryBody.rows.every((r) => r.employee_id === aliceId)).toBe(true);
+
+    // 5. Individual export: CSV filtered to one employee, and a real PDF.
+    const indCsvRes = await req(
+      `/api/projects/${projectId}/attendly/reports/export?from=2026-11-02&to=2026-11-06&employeeId=${aliceId}&format=csv`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    expect(indCsvRes.status).toBe(200);
+    const indCsv = await indCsvRes.text();
+    expect(indCsv).toContain("Alice Rahman");
+    expect(indCsv).not.toContain("Explorer User 001");
+
+    const pdfRes = await req(
+      `/api/projects/${projectId}/attendly/reports/export?from=2026-11-02&to=2026-11-06&employeeId=${aliceId}&format=pdf`,
+      { headers: { Cookie: ownerCookie } }
+    );
+    expect(pdfRes.status).toBe(200);
+    expect(pdfRes.headers.get("Content-Type")).toBe("application/pdf");
+    expect(pdfRes.headers.get("Content-Disposition")).toContain(".pdf");
+    const pdfBytes = new Uint8Array(await pdfRes.arrayBuffer());
+    expect(pdfBytes.length).toBeGreaterThan(500);
+    const pdfHead = String.fromCharCode(...pdfBytes.slice(0, 8));
+    expect(pdfHead.startsWith("%PDF-1.4")).toBe(true);
+    const pdfTail = String.fromCharCode(...pdfBytes.slice(-32));
+    expect(pdfTail).toContain("%%EOF");
+
+    // 6. Cleanup: restore the original two-person roster for later tests.
+    await dbHarness.pg.query(
+      `DELETE FROM public.project_rfid_cards WHERE project_id = $1 AND card_uid = $2`,
+      [projectId, "FEEDFACE01"]
+    );
+    await dbHarness.pg.query(
+      `DELETE FROM public.project_employees WHERE project_id = $1 AND employee_code LIKE 'EXP-%'`,
+      [projectId]
+    );
+  });
+
   it("migrates project to a replacement ESP32 board (different model), revokes old board, and preserves all data", async () => {
     // Stage a Seeed Studio XIAO ESP32S3 replacement board (different header & GPIO layout!)
     const startRes = await req(`/api/projects/${projectId}/replace-board/start`, {
@@ -795,6 +972,9 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
       `/api/projects/${projectId}/attendly/overview`,
       `/api/projects/${projectId}/attendly/records`,
       `/api/projects/${projectId}/attendly/reports/export`,
+      `/api/projects/${projectId}/attendly/explorer?from=2026-11-02&to=2026-11-06`,
+      `/api/projects/${projectId}/attendly/employees/search?q=a`,
+      `/api/projects/${projectId}/attendly/employees/${aliceId}/summary?from=2026-11-02&to=2026-11-06`,
     ]) {
       const res = await req(path, { headers: { Cookie: outsiderCookie } });
       expect(res.status).toBe(404);

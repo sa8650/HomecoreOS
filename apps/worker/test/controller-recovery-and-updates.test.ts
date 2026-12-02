@@ -990,7 +990,8 @@ describe("Controller Trash/Restore, Secure Recovery Re-Pairing, Config Sync, and
     expect(finalUpdatesJson.history.find((h) => h.id === histIdC)?.status).toBe("rolled_back");
 
     // Case D (Streaming Range download progress): Range chunks advance OTA history
-    // smoothly through downloading -> flashing without waiting on MQTT or extra polls.
+    // smoothly through downloading and, once the final range has served the
+    // whole image, into verifying — without waiting on MQTT or extra polls.
     const pkg138 = await publishFirmwarePackage(adminCookie, "1.3.8");
     const startD = await req("/api/firmware/ota/start", {
       method: "POST",
@@ -1000,7 +1001,9 @@ describe("Controller Trash/Restore, Secure Recovery Re-Pairing, Config Sync, and
     expect(startD.status).toBe(201);
     const histIdD = ((await startD.json()) as { update: { id: string } }).update.id;
 
-    // Fetch first partial chunk (~15% -> downloading) and final chunk (100% -> flashing 90%)
+    // Fetch first partial chunk (~15% -> downloading) and final chunk
+    // (image fully served -> verifying at 90%, awaiting the device's
+    // install/finish report).
     const firstChunk = await req(`/api/device/firmware/ota/${pkg138.release.id}`, {
       headers: {
         Authorization: `Bearer ${devToken}`,
@@ -1023,7 +1026,7 @@ describe("Controller Trash/Restore, Secure Recovery Re-Pairing, Config Sync, and
       history: Array<{ id: string; status: string; progress_percent: number }>;
     };
     const rowD = afterRangeUpdates.history.find((h) => h.id === histIdD);
-    expect(rowD?.status).toBe("flashing");
+    expect(rowD?.status).toBe("verifying");
     expect(rowD?.progress_percent).toBe(90);
 
     // Case E (Legacy pre-reboot race self-heal): Older firmware (<= 1.3.7) could report

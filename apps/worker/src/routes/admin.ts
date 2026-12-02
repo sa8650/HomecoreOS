@@ -63,6 +63,7 @@ import {
 import type { DbClient } from "../lib/db";
 import { EmqxClient, isEmqxConfigured } from "../lib/emqx";
 import { emitNotification } from "../lib/notifications";
+import { isActiveOtaStatus } from "../lib/ota-status";
 import {
   checkR2Health,
   deleteFirmwareObject,
@@ -1138,9 +1139,7 @@ export function createAdminRoutes() {
         curr.total += 1;
         if (h.status === "succeeded") curr.succeeded += 1;
         else if (h.status === "failed" || h.status === "rolled_back") curr.failed += 1;
-        else if (
-          ["pending", "downloading", "flashing", "verifying", "rebooting"].includes(h.status)
-        ) {
+        else if (isActiveOtaStatus(h.status)) {
           curr.active += 1;
         }
         otaStatsMap.set(h.release_id, curr);

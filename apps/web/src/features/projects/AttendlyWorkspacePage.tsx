@@ -3,6 +3,7 @@ import {
   RiAddLine,
   RiAlertLine,
   RiArrowLeftLine,
+  RiBarChartLine,
   RiCheckboxCircleLine,
   RiCheckLine,
   RiCpuLine,
@@ -30,8 +31,11 @@ import {
 } from "@homecoreos/shared";
 import { toast } from "sonner";
 import { apiFetch, invalidateApiCache } from "@/lib/api";
-import { useLiveSync } from "@/lib/realtime/RealtimeProvider";
+import { useLiveSync, useRealtimeStatus } from "@/lib/realtime/RealtimeProvider";
+import { getRealtimeClient } from "@/lib/realtime/sync-client";
+import { ACTIVE_OTA_STATUSES } from "@/lib/ota-status";
 import { ControllerSetupModal } from "@/components/controllers/ControllerSetupModal";
+import { OtaProgressPipeline } from "@/components/firmware/FirmwareProgressPipeline";
 import { StatusAlert } from "@/components/shared/AppUi";
 import { Badge } from "@/components/reui/badge";
 import { Button } from "@/components/ui/button";
@@ -55,7 +59,13 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { cn } from "cn";
-import type { BoardProfileItem, ControllerItem, FirmwareReleaseItem, HomeItem } from "@/features/types";
+import type {
+  BoardProfileItem,
+  ControllerItem,
+  FirmwareReleaseItem,
+  FirmwareUpdateHistoryItem,
+  HomeItem,
+} from "@/features/types";
 import { ProjectBoardWiringDiagram } from "./ProjectBoardWiringDiagram";
 import {
   ATTENDLY_PIN_FIELDS,
@@ -63,6 +73,7 @@ import {
   type ProjectPinFieldKey,
   type ProjectPinFieldMeta,
 } from "./ProjectPinEditorModal";
+import { AttendlyAttendanceExplorer } from "./AttendlyAttendanceExplorer";
 import { AttendlyPolicyEditor } from "./AttendlyPolicyEditor";
 import { ReplaceBoardDialog } from "./ReplaceBoardDialog";
 import {
@@ -89,7 +100,12 @@ export interface AttendlyWorkspacePageProps {
   onNavigate: (path: string) => void;
 }
 
-type WorkspaceSection = "overview" | "users" | "attendance-log" | "settings";
+type WorkspaceSection =
+  | "overview"
+  | "users"
+  | "attendance-log"
+  | "explorer"
+  | "settings";
 
 function maskCardUid(uid: string | null | undefined, revealed: boolean): string {
   if (!uid) return "—";
@@ -221,6 +237,16 @@ export function AttendlyWorkspacePage({
   const [accessReleases, setAccessReleases] = useState<FirmwareReleaseItem[]>([]);
   const [releasesState, setReleasesState] = useState<"loading" | "ready" | "error">("loading");
   const [otaBusyReleaseId, setOtaBusyReleaseId] = useState<string | null>(null);
+  /**
+   * This reader's OTA jobs, restored from the Worker's history so an update
+   * survives navigation away from Settings and a full page refresh, then kept
+   * live from realtime patches (with a polling fallback while the tab is
+   * offline from the realtime channel).
+   */
+  const [boardOtaHistory, setBoardOtaHistory] = useState<FirmwareUpdateHistoryItem[]>([]);
+  /** The release the operator is about to confirm in the OTA dialog. */
+  const [otaConfirmRelease, setOtaConfirmRelease] = useState<FirmwareReleaseItem | null>(null);
+  const [otaConfirmBusy, setOtaConfirmBusy] = useState(false);
   const [controllers, setControllers] = useState<ControllerItem[]>([]);
   const [homes, setHomes] = useState<HomeItem[]>([]);
   const [catalogBoards, setCatalogBoards] = useState<BoardProfileItem[]>([]);
@@ -279,22 +305,22 @@ export function AttendlyWorkspacePage({
 
   const loadWorkspace = useCallback(async () => {
     try {
-      const [det, ov, empRes, cardRes, recRes] = await Promise.all([
+      const [det, ov, empRes, cardRes] = await Promise.all([
         apiFetch<ProjectDetailResponse>(`/api/projects/${projectId}`),
         apiFetch<AttendlyOverviewResponse>(`/api/projects/${projectId}/attendly/overview`),
         apiFetch<{ employees: AttendlyEmployeeRow[] }>(
           `/api/projects/${projectId}/attendly/employees`
         ),
         apiFetch<{ cards: AttendlyCardRow[] }>(`/api/projects/${projectId}/attendly/cards`),
-        apiFetch<{ events: AttendlyScanEventRow[] }>(
-          `/api/projects/${projectId}/attendly/records`
-        ),
       ]);
       setDetail(det);
       setOverview(ov);
       setEmployees(empRes.employees ?? []);
       setCards(cardRes.cards ?? []);
-      setScanEvents(recRes.events ?? ov.recentScans ?? []);
+      // The log shows the overview's recent scans; full history lives in the
+      // Attendance Explorer (server-side search + pagination), so the bulk
+      // `/attendly/records` synthesis is no longer fetched on every load.
+      setScanEvents(ov.recentScans ?? []);
       setEditPinConfig(normalizeProjectPinConfig(det.project.pin_config, det.template));
       setRenameValue(det.project.name ?? "Attendly");
     } catch (err) {
@@ -346,26 +372,264 @@ export function AttendlyWorkspacePage({
       });
   }, [section]);
 
-  /** Starts an OTA for this project's reader via the project-scoped endpoint. */
-  async function handleStartProjectOta(releaseId: string) {
-    setOtaBusyReleaseId(releaseId);
+  // ---- OTA jobs for this reader: restore, live updates, confirm/start -------
+
+  const boardId = detail?.board?.id ?? null;
+  const runningFirmwareVersion = detail?.board?.firmware_version ?? null;
+
+  const loadOtaHistory = useCallback(async () => {
+    if (!boardId) {
+      setBoardOtaHistory([]);
+      return;
+    }
     try {
-      await apiFetch(`/api/projects/${projectId}/firmware/ota`, {
-        method: "POST",
-        body: JSON.stringify({ releaseId }),
-      });
+      const res = await apiFetch<{ history?: FirmwareUpdateHistoryItem[] }>(
+        "/api/firmware/updates"
+      );
+      setBoardOtaHistory(
+        (res.history ?? []).filter((h) => h.board_instance_id === boardId).slice(0, 5)
+      );
+    } catch {
+      // Transient: the pipeline keeps showing whatever state we already have.
+    }
+  }, [boardId]);
+
+  // Restore job state whenever Settings opens (covers page refresh and
+  // coming back from another section).
+  useEffect(() => {
+    if (section === "settings") void loadOtaHistory();
+  }, [section, loadOtaHistory]);
+
+  const activeBoardOta = useMemo(
+    () => boardOtaHistory.find((h) => ACTIVE_OTA_STATUSES.has(h.status)) ?? null,
+    [boardOtaHistory]
+  );
+
+  // Show any running job, or the latest terminal outcome from the last
+  // 30 minutes — long enough that a failure and its Retry survive a refresh.
+  const visibleBoardOta = useMemo(() => {
+    if (activeBoardOta) return activeBoardOta;
+    const latest = boardOtaHistory[0];
+    if (!latest) return null;
+    const endedMs = Date.parse(latest.completed_at ?? latest.started_at);
+    if (!Number.isFinite(endedMs)) return null;
+    return Date.now() - endedMs <= 30 * 60_000 ? latest : null;
+  }, [activeBoardOta, boardOtaHistory]);
+
+  /**
+   * `succeeded` counts as done only once the reader has reconnected and its
+   * reported firmware version equals the job's target. The Worker already
+   * refuses to write `succeeded` without that match; this closes the race
+   * where the workspace detail has not caught up yet (refresh mid-reboot).
+   */
+  const otaVersionConfirmed = Boolean(
+    visibleBoardOta &&
+      visibleBoardOta.status === "succeeded" &&
+      runningFirmwareVersion != null &&
+      compareFirmwareVersions(runningFirmwareVersion, visibleBoardOta.target_version) === 0
+  );
+  const awaitingOtaVersionConfirm = Boolean(
+    visibleBoardOta?.status === "succeeded" && !otaVersionConfirmed
+  );
+  const displayBoardOta = useMemo(() => {
+    if (!visibleBoardOta) return null;
+    if (visibleBoardOta.status === "succeeded" && !otaVersionConfirmed) {
+      return {
+        ...visibleBoardOta,
+        status: "rebooting" as const,
+        progress_percent: 95,
+        error_message: null,
+      };
+    }
+    return visibleBoardOta;
+  }, [visibleBoardOta, otaVersionConfirmed]);
+
+  /** Newest Access release by semver-ish compare — the dialog's target. */
+  const newestAccessReleaseVersion = useMemo(() => {
+    let best: string | null = null;
+    for (const rel of accessReleases) {
+      if (best == null || compareFirmwareVersions(rel.version, best) > 0) {
+        best = rel.version;
+      }
+    }
+    return best;
+  }, [accessReleases]);
+
+  const realtimeState = useRealtimeStatus().state;
+
+  // Live patches for zero-lag progress, full refresh on terminal transitions
+  // and reconnects (the same contract the generic Firmware page uses).
+  useEffect(() => {
+    if (!boardId) return;
+    let cancelled = false;
+    const refresh = async () => {
+      if (cancelled) return;
+      await loadOtaHistory();
+    };
+    const unsubscribe = getRealtimeClient().subscribe((batch) => {
+      if (cancelled) return;
+      if (batch.resync) {
+        void refresh();
+        return;
+      }
+      const boardEvents = batch.events.filter(
+        (ev) => ev.entity === "board" && ev.id === boardId
+      );
+      if (boardEvents.length === 0) return;
+
+      let needsFullRefresh = false;
+      const patches: Array<{
+        historyId: string;
+        status: FirmwareUpdateHistoryItem["status"];
+        progressPercent: number;
+        errorMessage?: string | null;
+        terminal?: boolean;
+      }> = [];
+      for (const ev of boardEvents) {
+        const ota = (ev.patch as Record<string, unknown> | undefined)?.ota as
+          | {
+              historyId?: string;
+              status?: FirmwareUpdateHistoryItem["status"];
+              progressPercent?: number;
+              errorMessage?: string | null;
+              terminal?: boolean;
+            }
+          | undefined;
+        if (ota?.historyId && ota.status) {
+          patches.push({
+            historyId: ota.historyId,
+            status: ota.status,
+            progressPercent: Number(ota.progressPercent ?? 0),
+            errorMessage: ota.errorMessage,
+            terminal: ota.terminal,
+          });
+          if (ota.terminal || !ACTIVE_OTA_STATUSES.has(ota.status)) {
+            needsFullRefresh = true;
+          }
+        } else if (activeBoardOta) {
+          needsFullRefresh = true;
+        }
+      }
+      if (patches.length > 0) {
+        setBoardOtaHistory((prev) => {
+          const byId = new Map(patches.map((p) => [p.historyId, p]));
+          let matched = false;
+          const next = prev.map((row) => {
+            const p = byId.get(row.id);
+            if (!p) return row;
+            matched = true;
+            return {
+              ...row,
+              status: p.status,
+              progress_percent: p.progressPercent,
+              error_message:
+                p.errorMessage !== undefined ? p.errorMessage : row.error_message,
+              completed_at: p.terminal
+                ? row.completed_at ?? new Date().toISOString()
+                : row.completed_at,
+            };
+          });
+          if (!matched) needsFullRefresh = true;
+          return next;
+        });
+      }
+      if (needsFullRefresh) {
+        void refresh();
+        void loadWorkspace();
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [boardId, activeBoardOta, loadOtaHistory, loadWorkspace]);
+
+  // Polling fallback: while a job runs (or we are waiting for the rebooted
+  // reader to report its new version) and the realtime channel is not live.
+  useEffect(() => {
+    if (section !== "settings" || !boardId) return;
+    if (!activeBoardOta && !awaitingOtaVersionConfirm) return;
+    if (realtimeState === "live") return;
+    const timer = window.setInterval(() => {
+      void loadOtaHistory();
+      if (awaitingOtaVersionConfirm) void loadWorkspace();
+    }, 4_000);
+    return () => window.clearInterval(timer);
+  }, [
+    section,
+    boardId,
+    activeBoardOta,
+    awaitingOtaVersionConfirm,
+    realtimeState,
+    loadOtaHistory,
+    loadWorkspace,
+  ]);
+
+  /** Confirms the dialog: starts the OTA and seeds the pipeline immediately. */
+  async function handleConfirmStartOta() {
+    const rel = otaConfirmRelease;
+    if (!rel || otaConfirmBusy) return;
+    setOtaConfirmBusy(true);
+    setOtaBusyReleaseId(rel.id);
+    try {
+      const res = await apiFetch<{ update?: FirmwareUpdateHistoryItem }>(
+        `/api/projects/${projectId}/firmware/ota`,
+        {
+          method: "POST",
+          body: JSON.stringify({ releaseId: rel.id }),
+        }
+      );
+      if (res.update) {
+        const started = res.update;
+        setBoardOtaHistory((prev) =>
+          [started, ...prev.filter((h) => h.id !== started.id)].slice(0, 5)
+        );
+      }
       toast.success(
         "Firmware update started. The reader will restart and report the new version automatically."
       );
       invalidateApiCache("/api/firmware", "/api/projects");
-      await loadWorkspace();
+      setOtaConfirmRelease(null);
+      void loadWorkspace();
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Could not start the firmware update."
       );
+      setOtaConfirmRelease(null);
     } finally {
+      setOtaConfirmBusy(false);
       setOtaBusyReleaseId(null);
     }
+  }
+
+  /** Cancels a job the reader has not started moving yet (pending/sending). */
+  async function handleCancelOta(historyId: string) {
+    try {
+      await apiFetch(`/api/firmware/ota/${historyId}/cancel`, { method: "POST" });
+      toast.success("Pending firmware update cancelled.");
+      invalidateApiCache("/api/firmware", "/api/board-instances");
+      await loadOtaHistory();
+      await loadWorkspace();
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not cancel the firmware update."
+      );
+    }
+  }
+
+  /** Retry re-opens the confirmation dialog for the release that failed. */
+  function handleRetryOta(job: FirmwareUpdateHistoryItem) {
+    const release =
+      accessReleases.find((r) => r.id === job.release_id) ??
+      accessReleases.find((r) => r.version === job.target_version) ??
+      null;
+    if (!release) {
+      toast.error(
+        "The release for this update is no longer published, so it cannot be retried."
+      );
+      return;
+    }
+    setOtaConfirmRelease(release);
   }
 
   // Filtered users
@@ -865,6 +1129,7 @@ export function AttendlyWorkspacePage({
     { key: "overview", label: "Overview", icon: <RiRfidLine className="size-4" /> },
     { key: "users", label: "Users", icon: <RiUser3Line className="size-4" /> },
     { key: "attendance-log", label: "Attendance Log", icon: <RiFileList3Line className="size-4" /> },
+    { key: "explorer", label: "Attendance Explorer", icon: <RiBarChartLine className="size-4" /> },
     { key: "settings", label: "Settings", icon: <RiSettings3Line className="size-4" /> },
   ];
 
@@ -1283,6 +1548,25 @@ export function AttendlyWorkspacePage({
         </div>
       )}
 
+      {/* SECTION: ATTENDANCE EXPLORER — search any employee + date range.
+          All search/pagination/date filtering is server-side; this section
+          only ever holds one page of rows. */}
+      {section === "explorer" && detail && (
+        <div className="space-y-6" data-testid="attendly-section-explorer">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold">Attendance Explorer</h2>
+              <p className="text-sm text-muted-foreground">
+                Search any employee by name, ID or RFID card, then filter their
+                attendance by date range — or browse every employee without a
+                selection.
+              </p>
+            </div>
+          </div>
+          <AttendlyAttendanceExplorer projectId={projectId} detail={detail} />
+        </div>
+      )}
+
       {/* SECTION 4: SETTINGS */}
       {section === "settings" && (
         <div className="space-y-6" data-testid="attendly-section-settings">
@@ -1691,15 +1975,44 @@ export function AttendlyWorkspacePage({
               Current version:{" "}
               <span className="font-mono font-semibold text-foreground" data-testid="attendly-current-firmware">
                 HomecoreOS-Access{" "}
-                {detail.board?.firmware_version ??
+                {runningFirmwareVersion ??
                   detail.project.installed_firmware_version ??
                   "Unknown"}
               </span>{" "}
-              · Target:{" "}
-              <span className="font-mono text-foreground">
-                {detail.board?.firmware_version ?? "—"}
+              · Newest release:{" "}
+              <span className="font-mono text-foreground" data-testid="attendly-target-firmware">
+                {newestAccessReleaseVersion
+                  ? `v${newestAccessReleaseVersion}`
+                  : "—"}
               </span>
             </p>
+
+            {/* Live OTA pipeline for this reader. Restored from history on
+                refresh, patched in realtime while it runs, and held on
+                "rebooting" until the reader reconnects on the target version. */}
+            {displayBoardOta && (
+              <div data-testid="attendly-ota-progress">
+                <OtaProgressPipeline
+                  update={displayBoardOta}
+                  controllerName={detail.board?.name ?? detail.project.name}
+                  onCancel={
+                    canManage &&
+                    (displayBoardOta.status === "pending" ||
+                      displayBoardOta.status === "sending")
+                      ? () => void handleCancelOta(displayBoardOta.id)
+                      : undefined
+                  }
+                  onRetry={
+                    canManage &&
+                    (displayBoardOta.status === "failed" ||
+                      displayBoardOta.status === "rolled_back" ||
+                      displayBoardOta.status === "cancelled")
+                      ? () => handleRetryOta(displayBoardOta)
+                      : undefined
+                  }
+                />
+              </div>
+            )}
 
             {/* Loading / error / empty are three distinct states: an API failure
                 must never look like "no updates published". */}
@@ -1755,10 +2068,19 @@ export function AttendlyWorkspacePage({
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={otaBusyReleaseId === rel.id || !boardOnline}
-                          onClick={() => void handleStartProjectOta(rel.id)}
+                          disabled={
+                            otaBusyReleaseId === rel.id ||
+                            Boolean(activeBoardOta) ||
+                            !boardOnline
+                          }
+                          onClick={() => setOtaConfirmRelease(rel)}
+                          data-testid={`attendly-ota-update-${rel.version}`}
                         >
-                          {otaBusyReleaseId === rel.id ? "Starting..." : "Update Over Air"}
+                          {activeBoardOta
+                            ? "Update in progress..."
+                            : otaBusyReleaseId === rel.id
+                              ? "Starting..."
+                              : "Update Over Air"}
                         </Button>
                       )}
                     </div>
@@ -2269,6 +2591,59 @@ export function AttendlyWorkspacePage({
               onClick={() => void handleDeleteUser()}
             >
               Delete User
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* OTA confirmation: installed vs target version plus the power and
+          connectivity warning, shown before any job is created. */}
+      <AlertDialog
+        open={otaConfirmRelease !== null}
+        onOpenChange={(open) => {
+          if (!open && !otaConfirmBusy) setOtaConfirmRelease(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Update reader firmware?</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2">
+                <p>
+                  Installed version:{" "}
+                  <span className="font-mono font-medium text-foreground">
+                    {runningFirmwareVersion ??
+                      detail.project.installed_firmware_version ??
+                      "Unknown"}
+                  </span>
+                </p>
+                <p>
+                  Target version:{" "}
+                  <span className="font-mono font-medium text-foreground">
+                    v{otaConfirmRelease?.version ?? "—"}
+                  </span>
+                </p>
+                <p className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-amber-700 dark:text-amber-400">
+                  Keep the reader powered on and on Wi-Fi for the whole update.
+                  It will restart when the new firmware installs — attendance
+                  resumes automatically once it reconnects.
+                </p>
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={otaConfirmBusy}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={otaConfirmBusy || !boardOnline}
+              onClick={(e) => {
+                // Keep the dialog open (and its buttons busy) until the job
+                // is actually created, so a double click cannot start two.
+                e.preventDefault();
+                void handleConfirmStartOta();
+              }}
+              data-testid="attendly-ota-confirm"
+            >
+              {otaConfirmBusy ? "Starting update..." : "Start Update"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

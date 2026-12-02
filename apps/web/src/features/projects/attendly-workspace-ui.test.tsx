@@ -39,6 +39,14 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
     onDeactivate?: (body: unknown) => void;
     onEnrollmentStart?: (body: unknown) => void;
     onEnrollmentSave?: (body: unknown) => void;
+    /** Published Access releases served by GET /api/firmware/releases. */
+    releases?: unknown[];
+    /** Job history served by GET /api/firmware/updates (restore path). */
+    otaHistory?: unknown[];
+    /** Called on POST /api/projects/:id/firmware/ota with the request body. */
+    onOtaStart?: (body: unknown) => void;
+    /** When set, the OTA start POST waits on this gate before responding. */
+    otaStartGate?: Promise<unknown>;
   }) {
     const cards = [
       {
@@ -329,6 +337,40 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
         return jsonResponse({ ok: true });
       }
 
+      // --- OTA (Firmware & Updates) ---------------------------------------
+      if (url.includes("/api/firmware/releases")) {
+        return jsonResponse({ releases: overrides.releases ?? [] });
+      }
+      if (url.endsWith("/api/firmware/updates")) {
+        return jsonResponse({ history: overrides.otaHistory ?? [] });
+      }
+      if (url.includes("/api/firmware/ota/") && url.endsWith("/cancel") && method === "POST") {
+        return jsonResponse({ ok: true });
+      }
+      if (url.endsWith("/firmware/ota") && method === "POST") {
+        overrides.onOtaStart?.(body);
+        if (overrides.otaStartGate) await overrides.otaStartGate;
+        return jsonResponse(
+          {
+            update: {
+              id: "ota-test-1",
+              board_instance_id: "board-1",
+              release_id: String(
+                (body as { releaseId?: string } | null)?.releaseId ?? "rel-1"
+              ),
+              target_version: "1.3.0",
+              firmware_family: "homecoreos-access",
+              status: "sending",
+              progress_percent: 5,
+              error_message: null,
+              started_at: "2026-12-01T10:00:00Z",
+              completed_at: null,
+            },
+          },
+          201
+        );
+      }
+
       return jsonResponse({ releases: [], controllers: [], homes: [], boards: [] });
     }) as typeof fetch;
   }
@@ -505,6 +547,171 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
     expect(screen.getByTestId("attendly-policy-save")).toBeInTheDocument();
     expect(screen.getByTestId("attendly-policy-cancel")).toBeInTheDocument();
   });
+describe("Attendly OTA: confirmation, duplicate-click safety, persistent progress", () => {
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    invalidateApiCache();
+  });
+
+  const RELEASE_1_3_0 = {
+    id: "rel-1",
+    version: "1.3.0",
+    firmware_family: "homecoreos-access",
+    channel: "stable",
+    changelog: "Bug fixes",
+    is_published: true,
+    created_at: "2026-11-30T10:00:00Z",
+    published_at: "2026-11-30T10:00:00Z",
+    release_notes: null,
+    file_size_bytes: 1_000_000,
+    checksum_sha256: "abc",
+  };
+
+  function job(overrides: Record<string, unknown>) {
+    return {
+      id: "ota-h-1",
+      board_instance_id: "board-1",
+      release_id: "rel-1",
+      target_version: "1.3.0",
+      firmware_family: "homecoreos-access",
+      status: "downloading",
+      progress_percent: 42,
+      error_message: null,
+      started_at: "2026-12-01T10:00:00Z",
+      completed_at: null,
+      ...overrides,
+    };
+  }
+
+  async function openFirmwareSection(opts: {
+    releases?: unknown[];
+    otaHistory?: unknown[];
+    onOtaStart?: (body: unknown) => void;
+    otaStartGate?: Promise<unknown>;
+  }) {
+    stubBoard({ enrollmentStatus: () => "awaiting_scan", ...opts });
+    const user = userEvent.setup();
+    render(<AttendlyWorkspacePage projectId="proj-1" canManage onNavigate={() => {}} />);
+    await waitFor(() => expect(screen.getByTestId("attendly-section-overview")).toBeInTheDocument());
+    await user.click(screen.getByTestId("workspace-nav-settings"));
+    await waitFor(() =>
+      expect(screen.getByTestId("attendly-firmware-updates")).toBeInTheDocument()
+    );
+    return user;
+  }
+
+  it("opens a confirmation dialog with versions + power warning and starts exactly one job", async () => {
+    let releaseGate: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const otaStarts: unknown[] = [];
+    const user = await openFirmwareSection({
+      releases: [RELEASE_1_3_0],
+      onOtaStart: (body) => otaStarts.push(body),
+      otaStartGate: gate,
+    });
+
+    // Update must not fire anything by itself — it only opens the dialog.
+    await user.click(screen.getByTestId("attendly-ota-update-1.3.0"));
+    expect(await screen.findByText("Update reader firmware?")).toBeInTheDocument();
+    expect(screen.getByText(/Installed version:/)).toBeInTheDocument();
+    // The dialog and the section's version line both show the installed one.
+    expect(screen.getAllByText("1.0.0").length).toBeGreaterThan(0);
+    expect(screen.getByText(/Target version:/)).toBeInTheDocument();
+    expect(screen.getAllByText(/v1\.3\.0/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Keep the reader powered on/)).toBeInTheDocument();
+    expect(otaStarts).toHaveLength(0);
+
+    // First click starts the job (response gated so the button stays busy);
+    // a second click while busy must not create a duplicate job.
+    await user.click(screen.getByTestId("attendly-ota-confirm"));
+    await waitFor(() => expect(otaStarts).toHaveLength(1));
+    expect(otaStarts[0]).toEqual({ releaseId: "rel-1" });
+    await user.click(screen.getByTestId("attendly-ota-confirm"));
+    expect(otaStarts).toHaveLength(1);
+
+    releaseGate!();
+    await waitFor(() =>
+      expect(screen.queryByText("Update reader firmware?")).not.toBeInTheDocument()
+    );
+
+    // The pipeline is live immediately (sending stage), and every Update
+    // button is locked while a job is running.
+    await waitFor(() =>
+      expect(screen.getByTestId("attendly-ota-progress")).toBeInTheDocument()
+    );
+    expect(screen.getAllByText("Sending").length).toBeGreaterThan(0);
+    const locked = screen.getByTestId("attendly-ota-update-1.3.0");
+    expect(locked).toBeDisabled();
+    expect(locked).toHaveTextContent(/Update in progress/i);
+  });
+
+  it("restores a running job from history after a refresh and shows real progress", async () => {
+    await openFirmwareSection({
+      releases: [RELEASE_1_3_0],
+      otaHistory: [job({ status: "downloading", progress_percent: 42 })],
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("attendly-ota-progress")).toBeInTheDocument()
+    );
+    expect(screen.getAllByText("Downloading").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("42%").length).toBeGreaterThan(0);
+    expect(screen.getByTestId("attendly-ota-update-1.3.0")).toBeDisabled();
+  });
+
+  it("holds a succeeded job at Rebooting until the reader confirms the target version", async () => {
+    // Server says succeeded, but the workspace still sees the old firmware —
+    // the UI must not claim Completed before the version match.
+    await openFirmwareSection({
+      releases: [RELEASE_1_3_0],
+      otaHistory: [
+        job({
+          status: "succeeded",
+          progress_percent: 100,
+          // Relative to "now": terminal outcomes only surface for 30 minutes,
+          // exactly like a real refresh right after the reboot.
+          completed_at: new Date(Date.now() - 60_000).toISOString(),
+        }),
+      ],
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("attendly-ota-progress")).toBeInTheDocument()
+    );
+    expect(screen.getAllByText("Rebooting").length).toBeGreaterThan(0);
+    // No 100% badge and no "Completed" claim until the version is confirmed —
+    // the stepper's static step labels are not a status claim.
+    expect(screen.queryByText("100%")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("The reader is running the target firmware.")
+    ).not.toBeInTheDocument();
+  });
+
+  it("surfaces a failed job with its error and Retry re-opens the confirmation", async () => {
+    const user = await openFirmwareSection({
+      releases: [RELEASE_1_3_0],
+      otaHistory: [
+        job({
+          status: "failed",
+          progress_percent: 61,
+          error_message: "Download stalled: connection reset",
+          completed_at: new Date(Date.now() - 60_000).toISOString(),
+        }),
+      ],
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("attendly-ota-progress")).toBeInTheDocument()
+    );
+    expect(screen.getByText(/Download stalled: connection reset/)).toBeInTheDocument();
+    const retry = screen.getByRole("button", { name: /retry/i });
+    await user.click(retry);
+    expect(await screen.findByText("Update reader firmware?")).toBeInTheDocument();
+    expect(screen.getByText(/Target version:/)).toBeInTheDocument();
+  });
+});
 });
 
 describe("Attendly policy editor validation", () => {
@@ -538,7 +745,9 @@ describe("Attendly policy editor validation", () => {
             repeatCheckInPolicy: "ignore",
             allowRepeatCheckInAfterCheckout: false,
             workingDays: [1],
-            enforceWorkingDays: false,
+            // Enforcement on so the day selector is visible — the empty-list
+            // guard is about the stored policy, not the toggle.
+            enforceWorkingDays: true,
             rejectedScanBehavior: "reject",
             timezone: "UTC",
           },
@@ -608,8 +817,6 @@ describe("Attendly policy editor validation", () => {
     expect(screen.queryByTestId("attendly-policy-save")).not.toBeInTheDocument();
     expect(screen.getByTestId("attendly-policy-cancel")).toBeInTheDocument();
   });
-});
-
 describe("Attendly policy compact editor", () => {
   const TEST_POLICY = {
     attendanceMode: "check_in_out",
@@ -702,31 +909,60 @@ describe("Attendly policy compact editor", () => {
     return AttendlyPolicyEditor;
   }
 
-  it("shows only the heading and Edit control until the user opens the form", async () => {
+  it("shows the saved-policy summary and Edit control until the user opens the form", async () => {
     stubPolicyFetch();
     await openEditor();
 
     expect(screen.getByTestId("attendly-policy-edit")).toBeInTheDocument();
+    // Read-first: the saved rules are always visible, the form never is.
+    expect(screen.getByTestId("attendly-policy-summary")).toBeInTheDocument();
+    expect(screen.getByTestId("attendly-policy-summary")).toHaveTextContent(
+      "Check-in & check-out"
+    );
+    expect(screen.getByTestId("attendly-policy-board-state")).toHaveTextContent(
+      /reader online/i
+    );
     expect(screen.queryByTestId("attendly-policy-fields")).not.toBeInTheDocument();
     expect(screen.queryByTestId("attendly-policy-save")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("attendly-policy-summary")).not.toBeInTheDocument();
-    // No policy field is rendered permanently on the Settings page.
+    // No policy *field* is rendered permanently on the Settings page.
     expect(screen.queryByText("Check-in opens")).not.toBeInTheDocument();
     expect(screen.queryByText("Working days")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Minimum time between scans (minutes)")
+    ).not.toBeInTheDocument();
   });
 
-  it("expands every existing field on Edit, and Cancel collapses without saving", async () => {
+  it("expands main + advanced fields on Edit, hides removed knobs, and Cancel collapses without saving", async () => {
     const calls = stubPolicyFetch();
     const user = userEvent.setup();
     await openEditor();
 
     await user.click(screen.getByTestId("attendly-policy-edit"));
     expect(screen.getByTestId("attendly-policy-fields")).toBeInTheDocument();
+    // Main section: mode, timezone, windows, grace, working-day enforcement.
     expect(screen.getByText("Check-in opens")).toBeInTheDocument();
-    expect(screen.getByText("Working days")).toBeInTheDocument();
-    expect(screen.getByTestId("policy-day-1")).toBeInTheDocument();
+    expect(screen.getByText("Workspace timezone")).toBeInTheDocument();
+    expect(screen.getByText("Late grace (minutes)")).toBeInTheDocument();
     expect(screen.getByTestId("policy-allow-late")).toBeInTheDocument();
     expect(screen.getByTestId("policy-enforce-working-days")).toBeInTheDocument();
+    // Day selector only appears once enforcement is enabled.
+    expect(screen.queryByText("Working days")).not.toBeInTheDocument();
+    await user.click(screen.getByTestId("policy-enforce-working-days"));
+    expect(screen.getByText("Working days")).toBeInTheDocument();
+    expect(screen.getByTestId("policy-day-1")).toBeInTheDocument();
+    // Advanced section starts collapsed and holds the rarely-tuned knobs.
+    expect(screen.queryByTestId("attendly-policy-advanced-fields")).not.toBeInTheDocument();
+    await user.click(screen.getByTestId("attendly-policy-advanced-toggle"));
+    expect(screen.getByTestId("attendly-policy-advanced-fields")).toBeInTheDocument();
+    expect(screen.getByText("Early checkout grace (minutes)")).toBeInTheDocument();
+    expect(screen.getByText("Duplicate scan window (seconds)")).toBeInTheDocument();
+    expect(screen.getByTestId("policy-allow-after-hours")).toBeInTheDocument();
+    // Removed from the UI (still stored + enforced server-side).
+    expect(
+      screen.queryByText("Minimum time between scans (minutes)")
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Rejected scan handling")).not.toBeInTheDocument();
+    expect(screen.queryByText("Repeat check-in")).not.toBeInTheDocument();
     expect(screen.getByTestId("attendly-policy-save")).toBeInTheDocument();
     expect(screen.getByTestId("attendly-policy-cancel")).toBeInTheDocument();
     // The real reader state is shown while editing.
@@ -794,4 +1030,5 @@ describe("Attendly policy compact editor", () => {
       calls.some((c) => c.startsWith("POST") && c.includes("/attendly/policy/sync"))
     ).toBe(true);
   });
+});
 });

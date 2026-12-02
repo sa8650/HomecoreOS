@@ -25,6 +25,7 @@ import {
   checkControllerReleaseCompatibility,
   resolveControllerCompatBoard,
 } from "../lib/firmware-compatibility";
+import { ACTIVE_OTA_STATUSES, TERMINAL_OTA_STATUSES } from "../lib/ota-status";
 import { resolveControllerBoardSpec } from "../lib/board-helpers";
 import { verifyNodeBinding } from "../lib/board-roles";
 import { commandIdentity } from "../lib/route-authority";
@@ -436,6 +437,11 @@ const telemetrySchema = z.object({
     .optional(),
 });
 
+/**
+ * Statuses a *device* may report for an OTA job. `pending` and `sending` are
+ * Worker-owned states (row created / command published) and are deliberately
+ * absent: the board only speaks once it is actually moving the image.
+ */
 const otaProgressSchema = z.object({
   historyId: z.string().uuid().optional(),
   releaseId: z.string().uuid().optional(),
@@ -453,21 +459,6 @@ const otaProgressSchema = z.object({
   firmwareVersion: z.string().trim().max(64).optional(),
   errorMessage: z.string().max(500).optional(),
 });
-
-const ACTIVE_OTA_STATUSES = [
-  "pending",
-  "downloading",
-  "flashing",
-  "verifying",
-  "rebooting",
-] as const;
-
-const TERMINAL_OTA_STATUSES = new Set([
-  "succeeded",
-  "rolled_back",
-  "failed",
-  "cancelled",
-]);
 
 function normalizeVersionStr(v: string | null | undefined): string {
   return (v ?? "").trim().replace(/^v/i, "");
@@ -2424,7 +2415,7 @@ export function createDeviceApiRoutes() {
           .eq("board_instance_id", dev.boardInstanceId)
           .eq("account_id", dev.accountId)
           .eq("release_id", releaseId)
-          .in("status", ["pending", "downloading", "flashing"])
+          .in("status", [...ACTIVE_OTA_STATUSES])
           .order("started_at", { ascending: false })
           .limit(1)
           .maybeSingle();
@@ -2435,8 +2426,21 @@ export function createDeviceApiRoutes() {
           progress_percent: number;
           target_version: string;
         };
+        // Never walk a job backwards: once the final range has flipped the
+        // job to `verifying` (or the device reported `flashing`/later), a
+        // retried range must not restore `downloading`.
+        if (
+          row.status !== "pending" &&
+          row.status !== "sending" &&
+          row.status !== "downloading"
+        ) {
+          return;
+        }
         const clampedPct = Math.max(12, Math.min(90, Math.round(pct)));
-        const nextStatus = clampedPct >= 25 ? "flashing" : "downloading";
+        // The whole ranged stream is *downloading*; `flashing` is reserved for
+        // the moment the finished image is installed and waiting for reboot,
+        // so the dashboard's stages read in the order they actually happen.
+        const nextStatus = "downloading";
         const prevPct = Number(row.progress_percent ?? 0);
         // Throttle writes to at most ~5 steps across the entire image download
         const shouldUpdate =
@@ -2452,7 +2456,7 @@ export function createDeviceApiRoutes() {
           })
           .eq("id", row.id)
           .eq("board_instance_id", dev.boardInstanceId)
-          .in("status", ["pending", "downloading", "flashing"]);
+          .in("status", [...ACTIVE_OTA_STATUSES]);
         await publishRealtimeEvents(c.env ?? {}, c.get("deps") ?? {}, dev.accountId, [
           makeRealtimeEvent(
             "board",
@@ -2476,6 +2480,52 @@ export function createDeviceApiRoutes() {
       }
     };
 
+    /** The whole image was served: move the job into its `verifying` stage. */
+    const recordDownloadComplete = async () => {
+      try {
+        const { data: activeHist } = await db
+          .from("firmware_update_history")
+          .select("id,target_version")
+          .eq("board_instance_id", dev.boardInstanceId)
+          .eq("account_id", dev.accountId)
+          .eq("release_id", releaseId)
+          .in("status", ["pending", "sending", "downloading"])
+          .order("started_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (!activeHist) return;
+        const row = activeHist as { id: string; target_version: string };
+        const { data: transitioned } = await db
+          .from("firmware_update_history")
+          .update({ status: "verifying", progress_percent: 90 })
+          .eq("id", row.id)
+          .in("status", ["pending", "sending", "downloading"])
+          .select("id")
+          .maybeSingle();
+        if (!transitioned) return;
+        await publishRealtimeEvents(c.env ?? {}, c.get("deps") ?? {}, dev.accountId, [
+          makeRealtimeEvent(
+            "board",
+            "updated",
+            dev.boardInstanceId,
+            {
+              ota: {
+                historyId: row.id,
+                status: "verifying",
+                progressPercent: 90,
+                errorMessage: null,
+                targetVersion: row.target_version,
+                terminal: false,
+              },
+            },
+            "accepted"
+          ),
+        ]);
+      } catch {
+        // Best-effort, same as the milestone writer above.
+      }
+    };
+
     const rangeHeader = c.req.header("range")?.trim();
     if (rangeHeader && f.size_bytes > 0) {
       const m = rangeHeader.match(/^bytes=(\d+)-(\d*)$/i);
@@ -2496,6 +2546,13 @@ export function createDeviceApiRoutes() {
               : buf.subarray(start, Math.min(buf.byteLength, start + length));
           const pct = 10 + ((start + chunk.byteLength) / f.size_bytes) * 80;
           await recordStreamingDownloadProgress(pct);
+          if (start + chunk.byteLength >= f.size_bytes) {
+            // The final range just went out: the whole image is on the
+            // device. Flip the job to `verifying` (the stage between
+            // Downloading and Installing) while esp_https_ota_finish checks
+            // it; the board answers with `flashing` (installed) or `failed`.
+            await recordDownloadComplete();
+          }
           return new Response(chunk, {
             status: 206,
             headers: {
