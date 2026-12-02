@@ -50,6 +50,7 @@ idf_component_register(
         "attendance_policy.c"
         "offline_queue.c"
         "offline_queue_flash.c"
+        "offline_batch_id.c"
         "rc522_driver.c"
         "access_buzzer.c"
         "access_display.c"

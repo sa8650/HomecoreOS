@@ -340,6 +340,23 @@ esp_err_t hc_http_post_authenticated_json(
     char **out_resp_buf
 );
 /**
+ * Same POST as above, but also reports the HTTP status and, for a non-2xx
+ * answer, the Worker's response body (`*out_err_body`, caller frees).
+ *
+ * Used by the offline-batch upload so a rejected batch can log the server's
+ * own error text instead of a bare ESP_FAIL. The body contains only the
+ * Worker's sanitized validation output — never request credentials — and must
+ * only ever be logged, never echoed back over MQTT or the console.
+ */
+esp_err_t hc_http_post_authenticated_json_ex(
+    const homecore_config_t *cfg,
+    const char *path,
+    const char *json_payload,
+    char **out_resp_buf,
+    int *out_status,
+    char **out_err_body
+);
+/**
  * Authenticated HTTPS GET returning the raw response body.
  *
  * Used by HomecoreOS-Access to fetch its offline bootstrap (policy + card

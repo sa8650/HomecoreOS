@@ -191,9 +191,10 @@ static bool s_http_failing = false;
  * Performs one HTTPS request.
  *
  * `out_err_body` is filled for a non-2xx answer as well, because the Worker's
- * `reason`/`error` is the only thing that can tell the user *why* pairing was
- * refused. It is sanitized by the Worker, and only ever used to fill the
- * diagnostics struct — never logged with credentials.
+ * `reason`/`error` is the only thing that can tell the user *why* a call was
+ * refused (pairing diagnostics, or the offline-batch logger). It is sanitized
+ * by the Worker and response-side only — never logged together with
+ * credentials, and never echoed anywhere but the serial diagnostics.
  */
 static esp_err_t perform_http_json_ex(
     const homecore_config_t *cfg,
@@ -723,8 +724,21 @@ esp_err_t hc_http_post_authenticated_json(
     const char *json_payload,
     char **out_resp_buf
 ) {
+    return hc_http_post_authenticated_json_ex(cfg, path, json_payload, out_resp_buf,
+                                              NULL, NULL);
+}
+
+esp_err_t hc_http_post_authenticated_json_ex(
+    const homecore_config_t *cfg,
+    const char *path,
+    const char *json_payload,
+    char **out_resp_buf,
+    int *out_status,
+    char **out_err_body
+) {
     if (!cfg || !cfg->paired || !path || !json_payload) return ESP_ERR_INVALID_STATE;
-    return perform_http_json(cfg, HTTP_METHOD_POST, path, json_payload, true, out_resp_buf);
+    return perform_http_json_ex(cfg, HTTP_METHOD_POST, path, json_payload, true,
+                                out_resp_buf, out_status, out_err_body);
 }
 
 esp_err_t hc_http_get_authenticated(
