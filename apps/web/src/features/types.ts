@@ -729,6 +729,7 @@ export interface FirmwareUpdateHistoryItem {
   target_version: string;
   status:
     | "pending"
+    | "sending"
     | "downloading"
     | "flashing"
     | "verifying"

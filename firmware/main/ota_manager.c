@@ -288,8 +288,11 @@ static void ota_task(void *pvParam) {
             if (pct > 90) pct = 90;
             if (pct - last_pct >= 10) {
                 last_pct = pct;
-                // Publish streaming progress via existing MQTT TLS session (never open a 2nd HTTPS TLS socket mid-stream)
-                hc_mqtt_publish_ota_progress(job->history_id, "flashing", pct);
+                // Publish streaming progress via existing MQTT TLS session (never open a 2nd HTTPS TLS socket mid-stream).
+                // The phase is `downloading`: the Worker's stage list reads
+                // Preparing → Sending → Downloading → Verifying → Installing →
+                // Rebooting, and `flashing` is saved for the installed image.
+                hc_mqtt_publish_ota_progress(job->history_id, "downloading", pct);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(5));
@@ -334,6 +337,21 @@ static void ota_task(void *pvParam) {
 
     const esp_partition_t *boot_after = esp_ota_get_boot_partition();
     uint32_t target_addr = boot_after ? boot_after->address : 0;
+
+    // The stream is closed and the image validated + installed by finish():
+    // report `flashing` (Installing stage) before `rebooting`, so the
+    // dashboard's stages appear in the order the update actually happened.
+    // The HTTPS socket is safe to open again now that esp_https_ota_finish
+    // has released the download connection.
+    post_ota_progress(
+        &job->cfg,
+        job->history_id,
+        job->release_id,
+        "flashing",
+        93,
+        hc_get_runtime_fw_version(),
+        NULL
+    );
 
     // Report rebooting BEFORE persisting NVS pending metadata so the main
     // supervision loop cannot race with the old running partition before reboot.

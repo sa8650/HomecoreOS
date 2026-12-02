@@ -98,13 +98,18 @@ Settings is grouped into clear sections:
 | --- | --- |
 | **Board & Hardware** | Assigned reader identity, live health, and the guided Setup Reader / Repair Connection / Recovery & Diagnostics flows plus Replace Board |
 | **Wiring & Pins** | GPIO editor; the full schematic stays collapsed behind **View Wiring Diagram** / **Hide Wiring Diagram** (inline expand, no separate page) |
-| **Attendance Policy** | the policy editor described in §6a |
+| **Attendance Policy** | the read-first compact policy editor described in §6a |
 | **RFID & Users** | the registered-card table (UID, label, owner, status, last scan, deactivate/reactivate) and the single **Start Live Card Enrollment** workflow |
-| **Firmware & Updates** | OTA releases, installed/available versions, USB install |
+| **Firmware & Updates** | OTA releases with the confirmation dialog and persistent progress pipeline described in §8 |
 | **Diagnostics** | hardware-test result, reader health, reported firmware, recent warnings & errors, and a link to the recovery console |
 | Attendance Data, Project Management | unchanged operational sections |
 
 There is exactly one way to register a card: live enrollment (start → tap → Card Detected → associate a user → Save/Cancel). Manual UID typing and the per-user Register/Replace buttons were removed; card management (deactivate/reactivate) and attendance history are unchanged.
+
+The workspace also has a top-level **Attendance Explorer** section (between
+Attendance Log and Settings) — search any employee by name, employee code,
+department or RFID card UID, pick a date range, and read or export their
+attendance. See §9.
 
 ---
 
@@ -163,6 +168,27 @@ taps with it verbatim.
 | Weekday rules | `workingDays`, `enforceWorkingDays` |
 | Rejected-scan handling | `rejectedScanBehavior` |
 | Wall-clock zone | `timezone` (IANA name) |
+
+**UI grouping (compact read-first editor).** The collapsed state is a
+saved-policy summary (rules, timezone, permissions, version, fingerprint, audit
+count) plus the reader's real sync state — no fields are rendered until **Edit**:
+
+- **Main section** (shown while editing): attendance mode, workspace timezone,
+  check-in open/close, shift start/end, check-out open/close, late grace,
+  allow late check-in, allow early checkout, and enforce working days — the
+  day selector appears only while enforcement is on.
+- **Advanced settings** (collapsed disclosure): early checkout grace, duplicate
+  scan window, allow check-in after close, allow checkout after close, allow a
+  second check-in after checkout.
+- **Removed from the UI but unchanged in storage and enforcement**:
+  `minCheckoutIntervalMinutes`, `rejectedScanBehavior`, `repeatCheckInPolicy`.
+  The save request carries the full stored object, so these values are never
+  reset, and the server keeps applying them (duplicate/minimum-interval
+  protection and rejected-scan handling are internal rules, not UI choices).
+
+Saving collapses the form back to the updated summary and shows the *actual*
+push outcome for the assigned reader (published / queued while offline /
+failed with retry).
 
 Each save assigns a new `policyVersion` and computes a `policyFingerprint` over the
 canonical form. The version is what makes the change observable end to end: the
@@ -279,6 +305,69 @@ while holding the lock and re-entered through `apply_bootstrap_json()` — which
 deadlocks the reader with no log output. `verify_access_locking.py` now enforces
 the rule statically over every Access source, and refuses to report success if the
 lock is never taken at all.
+
+## 8. Firmware Updates from Attendly → Settings → Firmware & Updates
+
+OTA stays inside the Attendly workspace (no redirect to the generic firmware
+page) and follows one contract end to end — web → Worker → MQTT/HTTPS →
+firmware → NVS → boot — all keyed by the same history id, firmware family,
+target version and progress fields:
+
+- **Confirmation first.** *Update Over Air* only opens a dialog showing the
+  installed and target version plus a power/connectivity warning; the job is
+  created on **Start Update**, which disables itself so a double click cannot
+  start two jobs. Every Update button in the section is locked while a job is
+  active or the reader is offline.
+- **Persistent progress.** Seven stages — Preparing, Sending, Downloading,
+  Verifying, Installing, Rebooting, Completed — driven by the shared stage
+  mapping in `apps/web/src/lib/ota-status.ts` / `apps/worker/src/lib/ota-status.ts`
+  and migration `0019` (`sending` added to the status CHECK). The percentage is
+  shown only where it is trustworthy (`downloading`, `succeeded`, errors);
+  checkpoint stages run an indeterminate bar instead of inventing precision.
+  Job state restores from `GET /api/firmware/updates` on every Settings open
+  (refresh/navigation), with realtime patches plus a 4-second polling fallback
+  while the channel is not live.
+- **Success means the reader proved it.** The Worker only writes `succeeded`
+  after the rebooted reader reports the target version; the UI additionally
+  holds the pipeline at *Rebooting* until the workspace's board version matches
+  the target, so *Completed* can never appear early.
+- **Errors and retry.** Failed jobs show the recorded `error_message` and a
+  Retry that re-opens the confirmation for the same release; `pending`/`sending`
+  jobs offer Cancel. Terminal outcomes stay visible for 30 minutes after they
+  end so a failure survives a refresh.
+
+## 9. Attendance Explorer
+
+**Attendly → Attendance Explorer** answers "find any employee's attendance" at
+roster scale (1,000+ employees):
+
+- **Server-side search** — `GET /:projectId/attendly/employees/search?q=`
+  matches name, employee code, department, designation or RFID card UID (cards
+  first, then a combined `.or` filter) and returns an exact total with a capped
+  page. The browser never receives the full roster.
+- **Server-side date filtering** — `GET /:projectId/attendly/explorer?from&to`
+  accepts ranges up to 93 days, paginates employees (`limit` ≤ 100,
+  `offset`), synthesises per-date rows with the same working-day/holiday rules
+  as the legacy records endpoint, and applies the status filter
+  (`on_time | late | absent | incomplete`) on the server. `incomplete` is the
+  derived "checked in but never checked out on a finished day" flag.
+- **Individual report** — `GET /:projectId/attendly/employees/:id/summary?from&to`
+  returns identification (including the active card UID), aggregates
+  (present/late/absent/incomplete days, total worked and late minutes) and the
+  daily history for the range only.
+- **Exports** — `GET /:projectId/attendly/reports/export` now accepts
+  `employeeId` (individual report) and `format=csv|pdf|json`; the PDF is
+  generated dependency-free by `apps/worker/src/lib/pdf-report.ts`. All formats
+  are filtered to the requested date range server-side.
+- **Remembered context** — the selected employee, date preset/range and status
+  filter persist in `sessionStorage` per project, and recently viewed employees
+  in `localStorage`, so switching report views keeps your place. Presets:
+  Today, Yesterday, This Week, This Month, Last Month, Custom Range.
+
+The legacy `GET /:projectId/attendly/records` bulk synthesis remains available
+for API consumers but is no longer fetched by the workspace on every load —
+the Attendance Log shows the overview's recent scans, and full history lives in
+the Explorer.
 
 ## Known limitations before production use
 

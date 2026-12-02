@@ -34,6 +34,7 @@ import type { CustomFetch, DbClient } from "../lib/db";
 import { EmqxClient, buildControllerTopicPrefix, isEmqxConfigured } from "../lib/emqx";
 import { makeRealtimeEvent, publishRealtimeEvents } from "../lib/realtime";
 import { requireStaffRole, requireUserSession } from "../middleware/auth";
+import { buildPdfTable } from "../lib/pdf-report";
 import { startOtaForBoard } from "./firmware";
 import type { AppEnv } from "../types/context";
 
@@ -597,6 +598,263 @@ function enumerateIsoDates(fromDate: string, toDate: string, maxDays = 93): stri
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
   return out;
+}
+
+/** Strips characters that break PostgREST `.or` / `ilike` filter grammar. */
+function explorerSearchText(q: string): string {
+  return q.replace(/[%,()\\]/g, " ").trim().slice(0, 64);
+}
+
+interface ExplorerEmployee {
+  id: string;
+  full_name: string;
+  employee_code: string;
+  department: string | null;
+  designation: string | null;
+  status: string;
+}
+
+/**
+ * Explorer row status: the four stored daily statuses plus the two
+ * calendar-only display values for non-working days (rows that exist so the
+ * report covers every date in the range, never written to the database).
+ */
+type ExplorerStatus = AttendlyDailyStatus | "weekend" | "holiday";
+
+interface AttendanceExplorerRow {
+  id: string;
+  date: string;
+  employee_id: string;
+  employee_name: string;
+  employee_code: string;
+  department: string;
+  status: ExplorerStatus;
+  first_check_in_at: string | null;
+  last_check_out_at: string | null;
+  late_minutes: number;
+  worked_minutes: number;
+  scan_count: number;
+  /** Present/late with no checkout yet on a day that has already ended. */
+  incomplete: boolean;
+  /** Row was synthesised because no record exists (absent / non-working). */
+  synthesized: boolean;
+  notes: string | null;
+}
+
+/**
+ * Resolves one page (or a single employee) for the Attendance Explorer:
+ * server-side name/code/department/card search with an exact total, so the
+ * browser only ever receives the employees it is displaying — never the
+ * full roster. Used by `/attendly/explorer`, the search suggester, and the
+ * individual summary.
+ */
+async function queryExplorerEmployees(opts: {
+  db: DbClient;
+  accountId: string;
+  projectId: string;
+  q?: string;
+  employeeId?: string;
+  limit: number;
+  offset: number;
+}): Promise<{ employees: ExplorerEmployee[]; total: number }> {
+  const { db, accountId, projectId, q = "", employeeId } = opts;
+  const select = "id,full_name,employee_code,department,designation,status";
+
+  if (employeeId) {
+    const { data } = await db
+      .from("project_employees")
+      .select(select)
+      .eq("id", employeeId)
+      .eq("project_id", projectId)
+      .eq("account_id", accountId)
+      .is("deleted_at", null)
+      .maybeSingle();
+    if (!data) return { employees: [], total: 0 };
+    return { employees: [data as ExplorerEmployee], total: 1 };
+  }
+
+  const text = explorerSearchText(q);
+  let cardEmployeeIds: string[] = [];
+  if (text) {
+    const { data: cardRows } = await db
+      .from("project_rfid_cards")
+      .select("employee_id")
+      .eq("project_id", projectId)
+      .eq("account_id", accountId)
+      .ilike("card_uid", `%${text}%`)
+      .not("employee_id", "is", null)
+      .limit(100);
+    cardEmployeeIds = [
+      ...new Set((cardRows ?? []).map((r) => String(r.employee_id)).filter(Boolean)),
+    ];
+  }
+
+  let query = db
+    .from("project_employees")
+    .select(select, { count: "exact" })
+    .eq("project_id", projectId)
+    .eq("account_id", accountId)
+    .is("deleted_at", null)
+    .order("full_name", { ascending: true })
+    .range(opts.offset, opts.offset + opts.limit - 1);
+
+  if (text) {
+    const orParts = [
+      `full_name.ilike.%${text}%`,
+      `employee_code.ilike.%${text}%`,
+      `department.ilike.%${text}%`,
+      `designation.ilike.%${text}%`,
+    ];
+    if (cardEmployeeIds.length > 0) {
+      orParts.push(`id.in.(${cardEmployeeIds.join(",")})`);
+    }
+    query = query.or(orParts.join(","));
+  }
+
+  const { data, error, count } = await query;
+  if (error) throw error;
+  return {
+    employees: (data ?? []) as ExplorerEmployee[],
+    total: Number(count ?? 0),
+  };
+}
+
+/**
+ * Synthesises per-date attendance rows for a bounded set of employees using
+ * the same rules as the legacy `/attendly/records` endpoint (working days,
+ * holidays, shift-start lateness) plus an explicit `incomplete` flag for
+ * check-ins that never received a matching checkout on a finished day.
+ */
+async function buildAttendanceExplorerRows(opts: {
+  db: DbClient;
+  projectId: string;
+  employees: ExplorerEmployee[];
+  fromDate: string;
+  toDate: string;
+  timezone: string;
+  policy: Record<string, unknown> | null;
+  todayKey: string;
+}): Promise<AttendanceExplorerRow[]> {
+  const { db, projectId, employees, fromDate, toDate, timezone, policy, todayKey } = opts;
+  if (employees.length === 0) return [];
+
+  const workingDays = extractWorkingDays(policy);
+  const holidays = extractHolidays(policy);
+
+  const { data: recordsRes, error: recordsErr } = await db
+    .from("project_attendance_records")
+    .select("*")
+    .eq("project_id", projectId)
+    .in(
+      "employee_id",
+      employees.map((e) => e.id)
+    )
+    .gte("attendance_date", fromDate)
+    .lte("attendance_date", toDate)
+    .order("attendance_date", { ascending: false });
+  if (recordsErr) throw recordsErr;
+  const recs = (recordsRes ?? []) as Array<Record<string, unknown>>;
+
+  // Newest date first, matching the legacy /attendly/records ordering.
+  const dates = enumerateIsoDates(fromDate, toDate);
+  const rows: AttendanceExplorerRow[] = [];
+
+  for (const dateStr of [...dates].reverse()) {
+    const dow = resolveLocalWallTime(
+      new Date(`${dateStr}T12:00:00.000Z`),
+      timezone
+    ).isoWeekday;
+    const isWorkingDay = workingDays.length === 0 || workingDays.includes(dow);
+    const isHoliday = holidays.some((h) => h.holidayDate === dateStr);
+
+    for (const emp of employees) {
+      const rec = recs.find(
+        (r) =>
+          String(r.employee_id) === emp.id &&
+          String(r.attendance_date ?? r.date) === dateStr
+      );
+
+      const firstIn = rec
+        ? ((rec.first_check_in_at as string | null) ??
+          (rec.firstCheckInAt as string | null) ??
+          null)
+        : null;
+      const lastOut = rec
+        ? ((rec.last_check_out_at as string | null) ??
+          (rec.lastCheckOutAt as string | null) ??
+          null)
+        : null;
+      const scanned = Boolean(firstIn || lastOut);
+      const rawStatus = String(rec?.status ?? "absent") as AttendlyDailyStatus;
+      const isPastDay = dateStr < todayKey;
+      const incomplete =
+        Boolean(rec) &&
+        isPastDay &&
+        (rawStatus === "present" || rawStatus === "late") &&
+        !lastOut;
+
+      // A record always wins (a worked holiday/weekend keeps its real
+      // status); only record-less dates fall back to the calendar.
+      let status: ExplorerStatus;
+      if (rec) {
+        status = rawStatus;
+      } else if (isHoliday) {
+        status = "holiday";
+      } else if (!isWorkingDay) {
+        status = "weekend";
+      } else {
+        status = "absent";
+      }
+
+      const recordId = rec ? String(rec.id ?? `${emp.id}-${dateStr}`) : `${emp.id}-${dateStr}`;
+      rows.push({
+        id: recordId,
+        date: dateStr,
+        employee_id: emp.id,
+        employee_name: emp.full_name,
+        employee_code: emp.employee_code,
+        department: emp.department ?? "",
+        status,
+        first_check_in_at: firstIn,
+        last_check_out_at: lastOut,
+        late_minutes: Number(rec?.late_minutes ?? 0) || 0,
+        worked_minutes: Number(rec?.worked_minutes ?? 0) || 0,
+        scan_count: Number(rec?.scan_count ?? (scanned ? 1 : 0)) || 0,
+        incomplete,
+        synthesized: !rec,
+        notes: rec ? ((rec.notes as string | null) ?? null) : null,
+      });
+    }
+  }
+
+  return rows;
+}
+
+/**
+ * Row-level status filter for the Attendance Explorer. `incomplete` is the
+ * derived "checked in but never checked out on a finished day" flag — it is
+ * never a stored status, so it must be matched from the flag itself.
+ */
+function explorerRowMatchesStatus(
+  row: AttendanceExplorerRow,
+  filter: string
+): boolean {
+  switch (filter) {
+    case "on_time":
+      return (
+        !row.incomplete &&
+        (row.status === "present" || row.status === "checked_out") &&
+        row.late_minutes === 0
+      );
+    case "late":
+      return row.status === "late" || row.late_minutes > 0;
+    case "absent":
+      return row.status === "absent";
+    case "incomplete":
+      return row.incomplete;
+    default:
+      return true;
+  }
 }
 
 /**
@@ -4542,6 +4800,254 @@ export function createProjectRoutes(): Hono<AppEnv> {
   });
 
   /**
+   * GET /api/projects/:projectId/attendly/employees/search
+   * Server-side employee search for the Attendance Explorer: name, employee
+   * code, department, designation, or RFID card UID — with an exact total so
+   * the browser only ever receives the page it is displaying (never the full
+   * roster, which matters at 1,000+ employees).
+   */
+  app.get("/:projectId/attendly/employees/search", async (c) => {
+    const auth = c.get("userAuth")!;
+    const db = c.get("db");
+    const projectId = c.req.param("projectId");
+    const q = c.req.query("q") ?? "";
+    const limit = Math.min(Math.max(Number(c.req.query("limit")) || 20, 1), 50);
+    const offset = Math.max(Number(c.req.query("offset")) || 0, 0);
+
+    // Same 404 as the other Attendly endpoints for foreign/unknown projects —
+    // an empty result set must not leak whether the project exists.
+    const { data: projectRow } = await db
+      .from("projects")
+      .select("id")
+      .eq("id", projectId)
+      .eq("account_id", auth.accountId)
+      .is("deleted_at", null)
+      .maybeSingle();
+    if (!projectRow) return c.json({ error: "Project not found." }, 404);
+
+    const { employees, total } = await queryExplorerEmployees({
+      db,
+      accountId: auth.accountId,
+      projectId,
+      q,
+      limit,
+      offset,
+    });
+    return c.json({ employees, total, limit, offset, q });
+  });
+
+  /**
+   * GET /api/projects/:projectId/attendly/explorer
+   * Attendance Explorer rows with server-side date filtering (max 93 days),
+   * server-side employee search + pagination, and an optional per-row status
+   * filter (on_time | late | absent | incomplete). When `employeeId` is set
+   * the response is that employee's daily history for the range; otherwise it
+   * is the requested page of employees with one row per date.
+   */
+  app.get("/:projectId/attendly/explorer", async (c) => {
+    const auth = c.get("userAuth")!;
+    const db = c.get("db");
+    const projectId = c.req.param("projectId");
+
+    const { data: projRow } = await db
+      .from("projects")
+      .select("id,timezone,settings")
+      .eq("id", projectId)
+      .eq("account_id", auth.accountId)
+      .is("deleted_at", null)
+      .maybeSingle();
+    if (!projRow) return c.json({ error: "Project not found." }, 404);
+    const proj = projRow as {
+      timezone: string;
+      settings: Record<string, unknown> | null;
+    };
+
+    const timezone = proj.timezone || "UTC";
+    const todayKey = resolveLocalWallTime(new Date(), timezone).dateKey;
+    const fromDate = c.req.query("from") || todayKey;
+    const toDate = c.req.query("to") || fromDate;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+      return c.json({ error: "Invalid date range. Use YYYY-MM-DD." }, 400);
+    }
+    const dates = enumerateIsoDates(fromDate, toDate, 94);
+    if (fromDate > toDate || dates.length > 93) {
+      return c.json({ error: "Date range must be within 93 days." }, 400);
+    }
+
+    const q = c.req.query("q") ?? "";
+    const employeeId = c.req.query("employeeId") || undefined;
+    const statusFilter = (c.req.query("status") || "").trim();
+    const limit = Math.min(Math.max(Number(c.req.query("limit")) || 25, 1), 100);
+    const offset = Math.max(Number(c.req.query("offset")) || 0, 0);
+
+    const { employees, total } = await queryExplorerEmployees({
+      db,
+      accountId: auth.accountId,
+      projectId,
+      q,
+      employeeId,
+      limit,
+      offset,
+    });
+    if (employeeId && employees.length === 0) {
+      return c.json({ error: "Employee not found." }, 404);
+    }
+
+    const rows = await buildAttendanceExplorerRows({
+      db,
+      projectId,
+      employees,
+      fromDate,
+      toDate,
+      timezone,
+      policy: proj.settings,
+      todayKey,
+    });
+
+    const filtered =
+      statusFilter && statusFilter !== "all"
+        ? rows.filter((row) => explorerRowMatchesStatus(row, statusFilter))
+        : rows;
+
+    return c.json({
+      from: fromDate,
+      to: toDate,
+      timezone,
+      q,
+      employeeId: employeeId ?? null,
+      status: statusFilter || null,
+      limit,
+      offset,
+      totalEmployees: total,
+      employees,
+      rows: filtered,
+    });
+  });
+
+  /**
+   * GET /api/projects/:projectId/attendly/employees/:employeeId/summary
+   * Individual Attendance Explorer report: identification (name, code,
+   * department, active card), aggregates for the range (present/late/absent/
+   * incomplete days, total worked and late minutes), and the full daily
+   * history — all computed server-side for the requested range only.
+   */
+  app.get("/:projectId/attendly/employees/:employeeId/summary", async (c) => {
+    const auth = c.get("userAuth")!;
+    const db = c.get("db");
+    const projectId = c.req.param("projectId");
+    const employeeId = c.req.param("employeeId");
+
+    const { data: projRow } = await db
+      .from("projects")
+      .select("id,timezone,settings")
+      .eq("id", projectId)
+      .eq("account_id", auth.accountId)
+      .is("deleted_at", null)
+      .maybeSingle();
+    if (!projRow) return c.json({ error: "Project not found." }, 404);
+    const proj = projRow as {
+      timezone: string;
+      settings: Record<string, unknown> | null;
+    };
+
+    const timezone = proj.timezone || "UTC";
+    const todayKey = resolveLocalWallTime(new Date(), timezone).dateKey;
+    const fromDate = c.req.query("from") || todayKey;
+    const toDate = c.req.query("to") || fromDate;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+      return c.json({ error: "Invalid date range. Use YYYY-MM-DD." }, 400);
+    }
+    const dates = enumerateIsoDates(fromDate, toDate, 94);
+    if (fromDate > toDate || dates.length > 93) {
+      return c.json({ error: "Date range must be within 93 days." }, 400);
+    }
+
+    const { employees } = await queryExplorerEmployees({
+      db,
+      accountId: auth.accountId,
+      projectId,
+      employeeId,
+      limit: 1,
+      offset: 0,
+    });
+    const employee = employees[0];
+    if (!employee) return c.json({ error: "Employee not found." }, 404);
+
+    const [{ data: cardRow }, rows] = await Promise.all([
+      db
+        .from("project_rfid_cards")
+        .select("card_uid,status")
+        .eq("project_id", projectId)
+        .eq("account_id", auth.accountId)
+        .eq("employee_id", employeeId)
+        .eq("status", "active")
+        .limit(1)
+        .maybeSingle(),
+      buildAttendanceExplorerRows({
+        db,
+        projectId,
+        employees: [employee],
+        fromDate,
+        toDate,
+        timezone,
+        policy: proj.settings,
+        todayKey,
+      }),
+    ]);
+
+    const statusFilter = (c.req.query("status") || "").trim();
+    const filtered =
+      statusFilter && statusFilter !== "all"
+        ? rows.filter((row) => explorerRowMatchesStatus(row, statusFilter))
+        : rows;
+
+    let presentDays = 0;
+    let lateDays = 0;
+    let absentDays = 0;
+    let incompleteDays = 0;
+    let weekendDays = 0;
+    let holidayDays = 0;
+    let totalWorkedMinutes = 0;
+    let totalLateMinutes = 0;
+    for (const row of rows) {
+      if (row.status === "weekend") weekendDays += 1;
+      else if (row.status === "holiday") holidayDays += 1;
+      else if (row.status === "absent") absentDays += 1;
+      else {
+        presentDays += 1;
+        if (row.status === "late" || row.late_minutes > 0) lateDays += 1;
+        totalWorkedMinutes += row.worked_minutes;
+        totalLateMinutes += row.late_minutes;
+      }
+      if (row.incomplete) incompleteDays += 1;
+    }
+
+    return c.json({
+      from: fromDate,
+      to: toDate,
+      timezone,
+      employee: {
+        ...employee,
+        card_uid: (cardRow as { card_uid?: string } | null)?.card_uid ?? null,
+      },
+      summary: {
+        presentDays,
+        lateDays,
+        absentDays,
+        incompleteDays,
+        weekendDays,
+        holidayDays,
+        totalWorkedMinutes,
+        totalWorkedHours: (totalWorkedMinutes / 60).toFixed(2),
+        totalLateMinutes,
+        daysInRange: rows.length,
+      },
+      status: statusFilter || null,
+      rows: filtered,
+    });
+  });
+
+  /**
    * POST /api/projects/:projectId/attendly/records/adjust
    * Admin manual attendance create/edit with mandatory reason & immutable audit log in project_events.
    */
@@ -4767,7 +5273,10 @@ export function createProjectRoutes(): Hono<AppEnv> {
 
   /**
    * GET /api/projects/:projectId/attendly/reports/export
-   * Exports CSV (`format=csv`) or structured summary JSON (`format=json`) for daily/weekly/monthly/custom ranges.
+   * Exports CSV (`format=csv`), PDF (`format=pdf`), or structured summary
+   * JSON (`format=json`) for daily/weekly/monthly/custom ranges. `employeeId`
+   * limits the export to one employee (individual report); every format is
+   * filtered to the requested date range server-side.
    */
   app.get("/:projectId/attendly/reports/export", async (c) => {
     const auth = c.get("userAuth")!;
@@ -4794,24 +5303,27 @@ export function createProjectRoutes(): Hono<AppEnv> {
     const fromDate = c.req.query("from") || todayKey;
     const toDate = c.req.query("to") || fromDate;
     const format = (c.req.query("format") || "json").toLowerCase();
+    const employeeIdFilter = c.req.query("employeeId") || null;
 
     const [empsRes, recsRes] = await Promise.all([
       db
         .from("project_employees")
         .select("id,employee_code,full_name,department,designation,status")
         .eq("project_id", projectId)
+        .eq("account_id", auth.accountId)
         .is("deleted_at", null)
         .order("full_name", { ascending: true }),
       db
         .from("project_attendance_records")
         .select("*")
         .eq("project_id", projectId)
+        .eq("account_id", auth.accountId)
         .gte("attendance_date", fromDate)
         .lte("attendance_date", toDate)
         .order("attendance_date", { ascending: true }),
     ]);
 
-    const employees = (empsRes.data ?? []) as Array<{
+    const allEmployees = (empsRes.data ?? []) as Array<{
       id: string;
       employee_code: string;
       full_name: string;
@@ -4819,6 +5331,12 @@ export function createProjectRoutes(): Hono<AppEnv> {
       designation: string | null;
       status: string;
     }>;
+    const employees = employeeIdFilter
+      ? allEmployees.filter((emp) => emp.id === employeeIdFilter)
+      : allEmployees;
+    if (employeeIdFilter && employees.length === 0) {
+      return c.json({ error: "Employee not found." }, 404);
+    }
     const records = (recsRes.data ?? []) as Array<{
       employee_id: string;
       attendance_date: string;
@@ -4853,6 +5371,8 @@ export function createProjectRoutes(): Hono<AppEnv> {
       workedMinutes: number;
       workedHours: string;
       manuallyAdjusted: boolean;
+      /** Present/late with no checkout on a day that has already ended. */
+      incomplete: boolean;
       notes: string;
     }> = [];
 
@@ -4901,6 +5421,10 @@ export function createProjectRoutes(): Hono<AppEnv> {
             workedMinutes: rec.worked_minutes ?? 0,
             workedHours: ((rec.worked_minutes ?? 0) / 60).toFixed(2),
             manuallyAdjusted: Boolean(rec.notes),
+            incomplete:
+              (rec.status === "present" || rec.status === "late") &&
+              !rec.last_check_out_at &&
+              d < todayKey,
             notes: rec.notes ?? "",
           });
         } else if (emp.status === "active" && isWorkingDay) {
@@ -4917,6 +5441,7 @@ export function createProjectRoutes(): Hono<AppEnv> {
             workedMinutes: 0,
             workedHours: "0.00",
             manuallyAdjusted: false,
+            incomplete: false,
             notes: "",
           });
         }
@@ -4936,6 +5461,48 @@ export function createProjectRoutes(): Hono<AppEnv> {
       };
     });
 
+    if (format === "pdf") {
+      const pdfBytes = buildPdfTable({
+        title: employeeIdFilter
+          ? `Individual Attendance Report — ${employees[0]?.full_name ?? ""}`
+          : "All-Employee Attendance Report",
+        subtitle: `${proj.name} · ${fromDate} to ${toDate} · ${proj.timezone || "UTC"} · generated ${new Date().toISOString().slice(0, 10)}`,
+        columns: [
+          { header: "Date", width: 62 },
+          { header: "Employee", width: 108 },
+          { header: "Department", width: 80 },
+          { header: "Status", width: 58 },
+          { header: "Check In", width: 58 },
+          { header: "Check Out", width: 58 },
+          { header: "Late", width: 34 },
+          { header: "Hours", width: 40 },
+          { header: "Missing Checkout", width: 66 },
+          { header: "Notes", width: 90 },
+        ],
+        rows: detailedRows.map((row) => [
+          row.date,
+          `${row.employeeName} (${row.employeeCode})`,
+          row.department,
+          row.status,
+          row.checkIn,
+          row.checkOut,
+          String(row.lateMinutes),
+          row.workedHours,
+          row.incomplete ? "Yes" : "No",
+          row.notes,
+        ]),
+        footer: `${detailedRows.length} rows · Attendly · ${proj.name}`,
+      });
+      const suffix = employeeIdFilter ? "employee" : "report";
+      return new Response(Buffer.from(pdfBytes), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/pdf",
+          "Content-Disposition": `attachment; filename="attendly-${suffix}-${fromDate}-to-${toDate}.pdf"`,
+        },
+      });
+    }
+
     if (format === "csv") {
       const headers = [
         "Date",
@@ -4948,6 +5515,7 @@ export function createProjectRoutes(): Hono<AppEnv> {
         "Late Minutes",
         "Worked Hours",
         "Manually Adjusted",
+        "Missing Checkout",
         "Notes",
       ];
       const csvLines = [
@@ -4964,6 +5532,7 @@ export function createProjectRoutes(): Hono<AppEnv> {
             row.lateMinutes,
             row.workedHours,
             row.manuallyAdjusted ? "Yes" : "No",
+            row.incomplete ? "Yes" : "No",
             row.notes,
           ]
             .map(escapeCsvCell)
@@ -4974,7 +5543,7 @@ export function createProjectRoutes(): Hono<AppEnv> {
         status: 200,
         headers: {
           "Content-Type": "text/csv; charset=utf-8",
-          "Content-Disposition": `attachment; filename="attendly-report-${fromDate}-to-${toDate}.csv"`,
+          "Content-Disposition": `attachment; filename="attendly-${employeeIdFilter ? "employee" : "report"}-${fromDate}-to-${toDate}.csv"`,
         },
       });
     }

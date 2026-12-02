@@ -548,6 +548,21 @@
   animation: hc-progress-shimmer 1.35s ease-in-out infinite;
 }
 
+/* Indeterminate progress: a third-width bar sweeping across the track when
+   the percentage is not trustworthy (queued job, checkpoint, reboot). */
+@keyframes hc-indeterminate-sweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(330%);
+  }
+}
+
+.hc-indeterminate-sweep {
+  animation: hc-indeterminate-sweep 1.4s ease-in-out infinite;
+}
+
 @keyframes hc-fade-slide-up {
   from {
     opacity: 0;
@@ -657,6 +672,7 @@
 @media (prefers-reduced-motion: reduce) {
   .hc-pulse-ring,
   .hc-progress-shimmer::after,
+  .hc-indeterminate-sweep,
   .hc-step-enter,
   .hc-stage-active,
   .hc-caret-blink,

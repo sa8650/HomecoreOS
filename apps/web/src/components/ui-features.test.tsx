@@ -205,8 +205,15 @@ describe("HomecoreOS interactive UI workflows", () => {
     expect(screen.getByText(/640 \/ 1000 KB/i)).toBeInTheDocument();
     expect(screen.getAllByText(/64%/i).length).toBeGreaterThan(0);
     expect(screen.getByText(/Living Room Hub · v1\.2\.0/i)).toBeInTheDocument();
-    expect(screen.getByText(/Checking the update\.\.\./i)).toBeInTheDocument();
-    expect(screen.getByText(/82%/i)).toBeInTheDocument();
+    expect(screen.getByText(/Verifying the downloaded image/i)).toBeInTheDocument();
+    // `verifying` is a checkpoint, not a measured percentage: the bar runs
+    // indeterminate and no numeric badge is shown for it.
+    expect(screen.queryByText(/82%/i)).not.toBeInTheDocument();
+    // The active stage label appears in the badge and in the stepper.
+    expect(screen.getAllByText("Verifying").length).toBeGreaterThan(0);
+    expect(screen.getByText("Downloading")).toBeInTheDocument();
+    expect(screen.getByText("Installing")).toBeInTheDocument();
+    expect(screen.getByText("Rebooting")).toBeInTheDocument();
   });
 
   it("renders ConsoleShell with fixed desktop sidebar and supports creating/editing automations via modal", async () => {

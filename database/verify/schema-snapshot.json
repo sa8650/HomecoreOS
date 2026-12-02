@@ -867,7 +867,7 @@
         "firmware_update_history_release_id_fkey f FOREIGN KEY (release_id) REFERENCES firmware_releases(id) ON DELETE RESTRICT",
         "firmware_update_history_release_id_not_null n NOT NULL release_id",
         "firmware_update_history_started_at_not_null n NOT NULL started_at",
-        "firmware_update_history_status_check c CHECK ((status = ANY (ARRAY['pending'::text, 'downloading'::text, 'flashing'::text, 'verifying'::text, 'rebooting'::text, 'succeeded'::text, 'rolled_back'::text, 'failed'::text, 'cancelled'::text])))",
+        "firmware_update_history_status_check c CHECK ((status = ANY (ARRAY['pending'::text, 'sending'::text, 'downloading'::text, 'flashing'::text, 'verifying'::text, 'rebooting'::text, 'succeeded'::text, 'rolled_back'::text, 'failed'::text, 'cancelled'::text])))",
         "firmware_update_history_status_not_null n NOT NULL status",
         "firmware_update_history_target_version_not_null n NOT NULL target_version",
         "firmware_update_history_update_type_check c CHECK ((update_type = ANY (ARRAY['ota'::text, 'usb_factory'::text])))",

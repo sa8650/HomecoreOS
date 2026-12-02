@@ -8,6 +8,7 @@ import {
 } from "@homecoreos/shared";
 import { recordActivity } from "../lib/audit";
 import { EmqxClient, isEmqxConfigured } from "../lib/emqx";
+import { ACTIVE_OTA_STATUSES, isActiveOtaStatus } from "../lib/ota-status";
 import {
   checkControllerReleaseCompatibility,
   resolveControllerCompatBoard,
@@ -254,7 +255,7 @@ export async function startOtaForBoard(
     })
     .eq("account_id", auth.accountId)
     .eq("board_instance_id", ctrlRow.id)
-    .in("status", ["pending", "downloading", "flashing", "verifying", "rebooting"]);
+    .in("status", [...ACTIVE_OTA_STATUSES]);
 
   const { data: historyRow } = await db
     .from("firmware_update_history")
@@ -310,6 +311,23 @@ export async function startOtaForBoard(
     });
   }
 
+  // The command is on the wire: move the job from `pending` (row created) to
+  // `sending` (published to the broker, awaiting the reader's first progress
+  // report) so the dashboard's stage list can tell the two apart. A failed
+  // update here is not fatal — the job stays `pending` and the stale sweeper
+  // still fails it if the device never answers.
+  const { data: sentRow } = await db
+    .from("firmware_update_history")
+    .update({ status: "sending", progress_percent: 5 })
+    .eq("id", (historyRow as { id: string }).id)
+    .eq("account_id", auth.accountId)
+    .in("status", ["pending"])
+    .select("*")
+    .maybeSingle();
+  const startedRow = (sentRow as { status?: string } | null)?.status
+    ? sentRow
+    : historyRow;
+
   await recordActivity(db, {
     accountId: auth.accountId,
     actorUserId: auth.userId,
@@ -327,7 +345,7 @@ export async function startOtaForBoard(
       {
         ota: {
           historyId: (historyRow as { id: string }).id,
-          status: "pending",
+          status: (startedRow as { status: string }).status ?? "sending",
           progressPercent: 5,
           errorMessage: null,
           targetVersion: release.version,
@@ -338,7 +356,7 @@ export async function startOtaForBoard(
     ),
   ]);
 
-  return c.json({ update: historyRow }, 201);
+  return c.json({ update: startedRow }, 201);
 }
 
 export function createFirmwareRoutes() {
@@ -536,11 +554,7 @@ export function createFirmwareRoutes() {
     const staleIds: string[] = [];
     const activeHistoryByController = new Map<string, (typeof historyRows)[number]>();
     for (const h of historyRows) {
-      if (
-        ["pending", "downloading", "flashing", "verifying", "rebooting"].includes(
-          h.status
-        )
-      ) {
+      if (isActiveOtaStatus(h.status)) {
         const startedMs = Date.parse(h.started_at);
         if (Number.isFinite(startedMs) && startedMs < staleCutoffMs) {
           staleIds.push(h.id);
@@ -563,7 +577,7 @@ export function createFirmwareRoutes() {
         })
         .in("id", staleIds)
         .eq("account_id", auth.accountId)
-        .in("status", ["pending", "downloading", "flashing", "verifying", "rebooting"]);
+        .in("status", [...ACTIVE_OTA_STATUSES]);
     }
 
     const releaseIds = otaReleases.map((r) => r.id);
@@ -807,7 +821,10 @@ export function createFirmwareRoutes() {
         status: string;
       };
 
-      if (h.status !== "pending") {
+      // Cancellable only before the board has started moving the image:
+      // `pending` (command queued) and `sending` (command published). Once the
+      // device reports downloading or later the job runs to a terminal state.
+      if (h.status !== "pending" && h.status !== "sending") {
         return c.json(
           { error: `Cannot cancel update while status is "${h.status}".` },
           409

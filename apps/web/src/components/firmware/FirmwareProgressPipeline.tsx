@@ -9,11 +9,18 @@ import {
   RiRestartLine,
   RiShieldCheckLine,
   RiTerminalBoxLine,
+  RiUploadLine,
   RiWifiLine,
 } from "@remixicon/react";
 import { cn } from "cn";
 import type { UsbFlashStage } from "@/lib/usb-flasher";
 import type { FirmwareUpdateHistoryItem } from "@/features/types";
+import {
+  OTA_STAGES,
+  friendlyOtaStatusMessage,
+  isOtaErrorStatus,
+  otaStageIndex,
+} from "@/lib/ota-status";
 import { Badge } from "@/components/reui/badge";
 import { Frame, FramePanel } from "@/components/reui/frame";
 import {
@@ -334,39 +341,6 @@ export function UsbFlashStagePipeline({
   );
 }
 
-const OTA_STAGES = [
-  { key: "downloading", label: "Preparing", statuses: ["pending", "downloading"] },
-  { key: "flashing", label: "Installing", statuses: ["flashing"] },
-  { key: "rebooting", label: "Restarting", statuses: ["rebooting"] },
-  { key: "verifying", label: "Verifying", statuses: ["verifying"] },
-  { key: "succeeded", label: "Complete", statuses: ["succeeded"] },
-];
-
-function friendlyOtaStatusMessage(status: FirmwareUpdateHistoryItem["status"]): string {
-  switch (status) {
-    case "pending":
-      return "Connecting to your controller...";
-    case "downloading":
-      return "Preparing firmware...";
-    case "flashing":
-      return "Installing firmware...";
-    case "verifying":
-      return "Checking the update...";
-    case "rebooting":
-      return "Restarting your controller...";
-    case "succeeded":
-      return "Your controller is up to date.";
-    case "rolled_back":
-      return "The update could not be completed. Your previous firmware is still available.";
-    case "failed":
-      return "The update could not be completed. Your previous firmware is still available.";
-    case "cancelled":
-      return "Update cancelled";
-    default:
-      return String(status).replace("_", " ");
-  }
-}
-
 export function OtaProgressPipeline({
   update,
   controllerName,
@@ -378,11 +352,18 @@ export function OtaProgressPipeline({
   onRetry?: () => void;
   onCancel?: () => void;
 }) {
-  const isError = update.status === "failed" || update.status === "rolled_back";
+  const isError = isOtaErrorStatus(update.status);
   const isCancelled = update.status === "cancelled";
   const isActiveOta = !isError && !isCancelled && update.status !== "succeeded";
-  const stageIdx = OTA_STAGES.findIndex((s) => s.statuses.includes(update.status));
-  const activeStepNumber = stageIdx >= 0 ? stageIdx + 1 : 1;
+  const stageIdx = otaStageIndex(update);
+  const activeStepNumber = stageIdx + 1;
+  // Only `downloading` (bytes actually moving) and `succeeded` carry a
+  // trustworthy percentage; the checkpoint stages report fixed markers and
+  // run the bar indeterminate instead of inventing precision.
+  const showPercent =
+    update.status === "downloading" ||
+    update.status === "succeeded" ||
+    isError;
 
   return (
     <Frame spacing="sm" className="hc-step-enter">
@@ -400,7 +381,9 @@ export function OtaProgressPipeline({
                 {controllerName ?? "Controller"} · v{update.target_version}
               </p>
               <p className="text-[11px] text-muted-foreground">
-                <span className="font-medium">{friendlyOtaStatusMessage(update.status)}</span>
+                <span className="font-medium">
+                  {friendlyOtaStatusMessage(update.status, update.progress_percent)}
+                </span>
               </p>
             </div>
           </div>
@@ -418,13 +401,18 @@ export function OtaProgressPipeline({
               radius="full"
               className="tabular-nums"
             >
-              {isCancelled ? "Cancelled" : `${update.progress_percent}%`}
+              {isCancelled
+                ? "Cancelled"
+                : showPercent
+                  ? `${update.progress_percent}%`
+                  : OTA_STAGES[stageIdx]?.label ?? ""}
             </Badge>
-            {update.status === "pending" && onCancel && (
-              <Button size="xs" variant="outline" onClick={onCancel}>
-                Cancel
-              </Button>
-            )}
+            {(update.status === "pending" || update.status === "sending") &&
+              onCancel && (
+                <Button size="xs" variant="outline" onClick={onCancel}>
+                  Cancel
+                </Button>
+              )}
             {(isError || isCancelled) && onRetry && (
               <Button size="xs" variant="outline" onClick={onRetry}>
                 Retry Update
@@ -434,18 +422,17 @@ export function OtaProgressPipeline({
         </div>
 
         <Progress
-          value={update.progress_percent}
+          value={showPercent ? update.progress_percent : null}
           aria-label="OTA firmware update progress"
           className={cn(
             "h-2",
             isError && "[&>[data-slot=progress-indicator]]:bg-destructive",
-            update.status === "succeeded" && "[&>[data-slot=progress-indicator]]:bg-success",
-            isActiveOta && "[&>[data-slot=progress-indicator]]:hc-progress-shimmer"
+            update.status === "succeeded" && "[&>[data-slot=progress-indicator]]:bg-success"
           )}
         />
 
         <Stepper value={activeStepNumber} className="w-full min-w-0">
-          <StepperNav className="grid w-full min-w-0 grid-cols-2 gap-1.5 sm:grid-cols-5">
+          <StepperNav className="grid w-full min-w-0 grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-7">
             {OTA_STAGES.map((st, idx) => {
               const done =
                 update.status === "succeeded" || (!isError && stageIdx > idx);
@@ -474,8 +461,12 @@ export function OtaProgressPipeline({
                         <RiRestartLine className="size-3 shrink-0 animate-spin" />
                       ) : st.key === "verifying" ? (
                         <RiShieldCheckLine className="size-3 shrink-0 animate-pulse" />
+                      ) : st.key === "sending" ? (
+                        <RiUploadLine className="size-3 shrink-0 animate-pulse" />
                       ) : st.key === "downloading" ? (
                         <RiWifiLine className="size-3 shrink-0 animate-pulse" />
+                      ) : st.key === "installing" ? (
+                        <RiCpuLine className="size-3 shrink-0 animate-pulse" />
                       ) : (
                         <RiLoader4Line className="size-3 shrink-0 animate-spin" />
                       )
@@ -490,7 +481,9 @@ export function OtaProgressPipeline({
 
         {isError && (
           <StatusAlert tone="danger">
-            The update could not be completed. Your previous firmware is still available.
+            {update.error_message
+              ? `${update.error_message} Your previous firmware is still available.`
+              : "The update could not be completed. Your previous firmware is still available."}
           </StatusAlert>
         )}
       </FramePanel>

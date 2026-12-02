@@ -29,6 +29,7 @@ import { useRealtimeStatus } from "@/lib/realtime/RealtimeProvider";
 import { getRealtimeClient } from "@/lib/realtime/sync-client";
 import { formatTimestamp, useEffectiveTimezone } from "@/lib/timezone";
 import { OtaProgressPipeline } from "@/components/firmware/FirmwareProgressPipeline";
+import { ACTIVE_OTA_STATUSES } from "@/lib/ota-status";
 import { Badge } from "@/components/reui/badge";
 import { Frame, FramePanel } from "@/components/reui/frame";
 import { EmptyStatePanel, StatusAlert } from "@/components/shared/AppUi";
@@ -68,13 +69,7 @@ import type {
   FirmwareUpdateHistoryItem,
 } from "@/features/types";
 
-const ACTIVE_OTA_STATUSES = new Set([
-  "pending",
-  "downloading",
-  "flashing",
-  "verifying",
-  "rebooting",
-]);
+
 
 export function FirmwarePage({
   canManage,
