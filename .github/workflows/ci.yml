@@ -54,6 +54,14 @@ jobs:
             firmware/access/main/offline_queue.c firmware/test/test_offline_queue.c \
             -o /tmp/test_offline_queue
           /tmp/test_offline_queue
+          # Offline-batch UUID v4 helper: the Worker rejects any batchId that is
+          # not canonical 8-4-4-4-12, so the layout/version/variant rules are
+          # pinned here (the firmware used to emit 40-character 8-8-4-4-12 ids
+          # and every offline upload died with HTTP 400).
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main \
+            firmware/access/main/offline_batch_id.c firmware/test/test_offline_batch_id.c \
+            -o /tmp/test_offline_batch_id
+          /tmp/test_offline_batch_id
           gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main \
             firmware/access/main/attendance_policy.c firmware/test/test_attendance_policy.c \
             -o /tmp/test_attendance_policy

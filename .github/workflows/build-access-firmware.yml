@@ -70,6 +70,13 @@ jobs:
             firmware/access/main/offline_queue.c firmware/test/test_offline_queue.c \
             -o /tmp/test_offline_queue
           /tmp/test_offline_queue
+          # Shared offline-batch UUID v4 helper: the Worker's z.string().uuid()
+          # accepts only canonical 8-4-4-4-12 ids, so the formatter is verified
+          # on the host for every board matrix build that follows.
+          gcc -Wall -Wextra -Werror -std=c11 -I firmware/access/main \
+            firmware/access/main/offline_batch_id.c firmware/test/test_offline_batch_id.c \
+            -o /tmp/test_offline_batch_id
+          /tmp/test_offline_batch_id
           python3 firmware/scripts/verify_access_firmware.py
           python3 firmware/scripts/verify_firmware_includes.py
           python3 firmware/scripts/verify_access_locking.py

@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 #include "hc_board_capabilities_selected.h"
 #include "homecore_config.h"
+#include "offline_batch_id.h"
 #include "rc522_driver.h"
 #include "recovery_console.h"
 #include "recovery_logic.h"
@@ -476,6 +477,76 @@ static void fetch_offline_bootstrap(void) {
 }
 
 /**
+ * Copies `src` into `dst` (NUL-terminated), keeping only printable ASCII and
+ * stopping at `dst_len - 1`.
+ *
+ * Used to put a server response fragment on the serial console without letting
+ * control characters, an oversized body, or anything non-printable through.
+ */
+static void append_sanitized(char *dst, size_t dst_len, const char *src) {
+    if (!dst || dst_len == 0u) return;
+    size_t used = strnlen(dst, dst_len);
+    if (used + 1u >= dst_len) return;
+    for (const char *p = (src ? src : ""); *p != '\0' && used + 1u < dst_len; p++) {
+        const unsigned char ch = (unsigned char)*p;
+        dst[used++] = (ch >= 0x20u && ch < 0x7Fu) ? (char)ch : '.';
+    }
+    dst[used] = '\0';
+}
+
+/**
+ * Builds a short, sanitized description of a failed offline-batch call from
+ * the Worker's own response body: the `error` headline, plus `reason` and
+ * `details` (the zod validation output) when present.
+ *
+ * Only response-side fields are ever read — never the request, which carries
+ * the device bearer token — and the result is bounded, so a hostile or
+ * oversized body cannot flood the log. The buffer is static because only the
+ * main task calls the uploader; the main task's stack already holds the
+ * 16-record peek buffer and must stay lean. The returned pointer stays valid
+ * until the next call.
+ */
+static const char *describe_batch_http_error(const char *err_body) {
+    static char s_why[320];
+    const size_t out_len = sizeof(s_why);
+    char *out = s_why;
+    out[0] = '\0';
+    if (!err_body || err_body[0] == '\0') {
+        append_sanitized(out, out_len, "(no response body)");
+        return out;
+    }
+    cJSON *root = cJSON_Parse(err_body);
+    if (!root) {
+        /* Proxy page, truncated body, or plain text: first fragment only. */
+        append_sanitized(out, out_len, err_body);
+        return out;
+    }
+    const cJSON *error_j = cJSON_GetObjectItem(root, "error");
+    if (cJSON_IsString(error_j) && error_j->valuestring) {
+        append_sanitized(out, out_len, error_j->valuestring);
+    }
+    const cJSON *reason_j = cJSON_GetObjectItem(root, "reason");
+    if (cJSON_IsString(reason_j) && reason_j->valuestring) {
+        append_sanitized(out, out_len, " / reason: ");
+        append_sanitized(out, out_len, reason_j->valuestring);
+    }
+    const cJSON *details_j = cJSON_GetObjectItem(root, "details");
+    if (details_j) {
+        char *details = cJSON_PrintUnformatted(details_j);
+        if (details) {
+            append_sanitized(out, out_len, " / details: ");
+            append_sanitized(out, out_len, details);
+            cJSON_free(details);
+        }
+    }
+    if (out[0] == '\0') {
+        append_sanitized(out, out_len, "(unrecognized response body)");
+    }
+    cJSON_Delete(root);
+    return out;
+}
+
+/**
  * Uploads queued offline taps.
  *
  * The queue is the on-flash log. A record is retired only after the Worker's
@@ -513,14 +584,16 @@ static void sync_offline_queue(void) {
         return;
     }
 
-    /* 8+1+8+1+4+1+4+1+6+6 = 46 characters plus the terminator. The old 37-byte
-     * buffer silently produced a corrupted batch id (and is a -Werror
-     * format-truncation error on ESP-IDF). */
-    char batch_id[47];
-    snprintf(batch_id, sizeof(batch_id), "%08lx-%08lx-%04lx-%04lx-%06lx%06lx",
-             (unsigned long)esp_random(), (unsigned long)esp_random(),
-             (unsigned long)(esp_random() & 0xFFFF), (unsigned long)(esp_random() & 0xFFFF),
-             (unsigned long)(esp_random() & 0xFFFFFF), (unsigned long)(esp_random() & 0xFFFFFF));
+    /* Canonical RFC 4122 UUID v4 — 8-4-4-4-12, 36 characters. The previous
+     * inline format produced an 8-8-4-4-12 layout (40 chars) that the
+     * Worker's z.string().uuid() rejects with HTTP 400, so every upload failed
+     * and the queue never drained even though the link was healthy. Entropy
+     * comes from esp_fill_random(); the shared helper sets version/variant
+     * bits and formats (tested offline by test_offline_batch_id.c). */
+    uint8_t batch_rnd[16];
+    esp_fill_random(batch_rnd, sizeof(batch_rnd));
+    char batch_id[HC_UUID_V4_LEN];
+    hc_format_uuid_v4(batch_id, batch_rnd);
 
     cJSON *payload = cJSON_CreateObject();
     if (!payload) return;
@@ -549,14 +622,25 @@ static void sync_offline_queue(void) {
     if (!body) return;
 
     char *resp = NULL;
-    const esp_err_t err = hc_http_post_authenticated_json(
-        &s_config, "/api/device/project/offline-batch", body, &resp);
+    int status = 0;
+    char *err_body = NULL;
+    const esp_err_t err = hc_http_post_authenticated_json_ex(
+        &s_config, "/api/device/project/offline-batch", body, &resp, &status, &err_body);
     cJSON_free(body);
 
     if (err != ESP_OK) {
-        /* Network/HTTP failure: retry with backoff. Nothing is removed. */
-        ESP_LOGW(TAG, "Offline batch upload failed (%s); %u record(s) stay queued",
-                 esp_err_to_name(err), (unsigned)stats.pending);
+        /* Network/HTTP failure: retry with backoff. Nothing is removed — a
+         * record is retired only by the per-event acknowledgement below. The
+         * Worker's own error text (headline + validation details) is logged so
+         * a rejected batch is diagnosable from the serial console instead of a
+         * bare ESP_FAIL; neither the request body nor the device bearer token
+         * is ever printed. */
+        ESP_LOGW(TAG,
+                 "Offline batch upload failed (err=%s, status=%d, batch=%s, "
+                 "%u event(s), %u queued): %s",
+                 esp_err_to_name(err), status, batch_id, (unsigned)count,
+                 (unsigned)stats.pending, describe_batch_http_error(err_body));
+        free(err_body);
         free(resp);
         s_offline_sync_backoff_ms = s_offline_sync_backoff_ms >= 300000U
                                         ? 300000U
@@ -564,9 +648,14 @@ static void sync_offline_queue(void) {
         s_offline_sync_next_ms = monotonic_ms() + s_offline_sync_backoff_ms;
         return;
     }
+    free(err_body);
 
     cJSON *root = resp ? cJSON_Parse(resp) : NULL;
     if (!root) {
+        ESP_LOGW(TAG,
+                 "Offline batch response unparseable (err=ESP_OK, status=%d, "
+                 "batch=%s, %u event(s), %u queued); records stay queued",
+                 status, batch_id, (unsigned)count, (unsigned)stats.pending);
         free(resp);
         s_offline_sync_next_ms = monotonic_ms() + s_offline_sync_backoff_ms;
         return;
@@ -574,7 +663,10 @@ static void sync_offline_queue(void) {
 
     const cJSON *aborted = cJSON_GetObjectItem(root, "batchAborted");
     if (cJSON_IsBool(aborted) && cJSON_IsTrue(aborted)) {
-        ESP_LOGW(TAG, "Server aborted the offline batch; every record stays queued");
+        ESP_LOGW(TAG,
+                 "Server aborted the offline batch (batch=%s, %u event(s)); "
+                 "every record stays queued",
+                 batch_id, (unsigned)count);
         s_offline_sync_next_ms = monotonic_ms() + s_offline_sync_backoff_ms;
         cJSON_Delete(root);
         free(resp);

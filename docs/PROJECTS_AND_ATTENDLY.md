@@ -221,6 +221,19 @@ permanent rejection also retires the record — keeping it would retry it foreve
 Retry backoff runs 15 s → 300 s. `offline_queue_report.py --check` is run in CI so
 a partition table that cannot hold the contract fails before it reaches a board.
 
+Every upload carries a fresh canonical UUID v4 batch id (`8-4-4-4-12`, 36
+characters) drawn from the ESP32 hardware RNG: `offline_batch_id.c` sets the
+RFC 4122 version and variant bits and is pinned on the host by
+`test_offline_batch_id.c`. The Worker validates `batchId` with
+`z.string().uuid()`, so the previous inline format — an `8-8-4-4-12` layout
+(40 characters) — was rejected with HTTP 400 while the transport itself was
+healthy, leaving every queued record stranded. When an upload does fail, the
+serial log records the HTTP status, batch id, submitted/queued counts and the
+Worker's own sanitized `error` / `details` text (response-side fields only —
+never tokens, MQTT passwords or pairing codes) instead of a bare `ESP_FAIL`;
+the failure path parses no results, so nothing is retired without the Worker's
+per-event confirmation.
+
 ### 7.3 Time, honestly
 
 There is no RTC or SNTP. The board derives wall time from an anchor that is only
@@ -272,5 +285,5 @@ lock is never taken at all.
 
 - Scan processing and the idempotency ledger are separate database operations, not one transaction. Concurrent or retried scans can race, and a failed ledger write can leave attendance and event history inconsistent. Card replacement has similar partial-failure risks.
 - The Access ESP-IDF board builds and the complete flash, provisioning, scan, disconnect and replacement journey must be verified independently; host tests do not prove hardware operation.
-- Offline attendance is covered by host tests (decision logic, queue durability, lock discipline) but has not been exercised on real hardware across a genuine power cut with a full 128-card cache.
+- Offline attendance is covered by host tests (decision logic, queue durability, lock discipline, offline-batch UUID v4 format) but has not been exercised on real hardware across a genuine power cut with a full 128-card cache.
 - RFID UIDs are identifiers, not cryptographically secure card authentication. Do not use UID-only scans as a security boundary.

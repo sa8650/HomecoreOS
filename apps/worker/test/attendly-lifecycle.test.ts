@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { WorkerBindings } from "../src/config/env";
 import { createWorkerApp } from "../src/index";
@@ -1052,6 +1053,114 @@ describe("Attendly offline batch synchronisation", () => {
          DROP FUNCTION public.test_reject_offline_event();`
       );
     }
+  });
+
+  it("rejects a legacy-format batch id with diagnostics and accepts a real UUID v4", async () => {
+    // Root cause from the serial log: the firmware formatted batch ids as
+    // 8-8-4-4-12 (40 characters). `batchId: z.string().uuid()` only accepts
+    // canonical 8-4-4-4-12, so every offline upload died with HTTP 400 while
+    // the transport itself was healthy — exactly the reported
+    // `failed (err=ESP_OK, status=400)` symptom.
+    const legacyId = "deadbeef-cafebabe-1234-5678-90abcdef1234"; // 8-8-4-4-12
+    expect(legacyId).toHaveLength(40);
+    const legacy = await req("/api/device/project/offline-batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({
+        batchId: legacyId,
+        events: [
+          {
+            eventId: "offline-evt-legacy",
+            cardUid: "55:66:77:88",
+            clientRecordedAt: new Date().toISOString(),
+            deviceSequence: 51,
+            clockTrusted: true,
+          },
+        ],
+      }),
+    });
+    expect(legacy.status).toBe(400);
+    const legacyBody = (await legacy.json()) as {
+      error?: string;
+      details?: { fieldErrors?: Record<string, string[]> };
+    };
+    expect(legacyBody.error).toBe("Invalid offline batch payload.");
+    expect(legacyBody.details?.fieldErrors?.batchId?.length).toBeGreaterThan(0);
+    // A schema rejection must have no side effects: nothing is persisted, so
+    // the board's queue keeps the record and the diagnostics are all the
+    // server owes the device.
+    const rejected = await dbHarness.pg.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM public.project_attendance_events WHERE event_id = 'offline-evt-legacy'`
+    );
+    expect(rejected.rows[0].n).toBe(0);
+
+    // A canonical UUID v4 — what firmware/access/main/offline_batch_id.c now
+    // generates — uploads cleanly, and the response carries one result per
+    // submitted event id. Alice's second badge (9A:9B:9C:9D) is the card still
+    // registered at this point in the suite, and the event instant sits inside
+    // the 06:00–10:00 UTC check-in window the previous case configured, so the
+    // tap is a real check-in rather than a policy rejection.
+    const goodId = randomUUID();
+    expect(goodId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    );
+    const v4Event = {
+      eventId: "offline-evt-v4",
+      cardUid: "9A:9B:9C:9D",
+      clientRecordedAt: "2026-12-01T07:00:00.000Z",
+      deviceSequence: 52,
+      clockTrusted: true,
+    };
+    const good = await req("/api/device/project/offline-batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({ batchId: goodId, events: [v4Event] }),
+    });
+    expect(good.status).toBe(200);
+    const goodBody = (await good.json()) as {
+      batchId?: string;
+      results: Array<{ eventId: string; accepted: boolean; eventType: string }>;
+      committed?: number;
+      stored?: number;
+    };
+    expect(goodBody.batchId).toBe(goodId);
+    expect(goodBody.results).toHaveLength(1);
+    expect(goodBody.results[0]).toMatchObject({ eventId: "offline-evt-v4", accepted: true });
+    expect(["check_in", "late_check_in"]).toContain(goodBody.results[0].eventType);
+    const stored = await dbHarness.pg.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM public.project_attendance_events WHERE event_id = 'offline-evt-v4'`
+    );
+    expect(stored.rows[0].n).toBe(1);
+
+    // Retrying the same event under a fresh UUID v4 batch id must not create a
+    // second attendance row — the idempotency contract the firmware relies on
+    // when it replays a batch after a lost response.
+    const retry = await req("/api/device/project/offline-batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primaryDeviceToken}`,
+      },
+      body: JSON.stringify({ batchId: randomUUID(), events: [v4Event] }),
+    });
+    expect(retry.status).toBe(200);
+    const retryBody = (await retry.json()) as {
+      results: Array<{ eventId: string; idempotentReplay: boolean }>;
+    };
+    expect(retryBody.results[0]).toMatchObject({
+      eventId: "offline-evt-v4",
+      idempotentReplay: true,
+    });
+    const afterRetry = await dbHarness.pg.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM public.project_attendance_events WHERE event_id = 'offline-evt-v4'`
+    );
+    expect(afterRetry.rows[0].n).toBe(1);
   });
 
   it("stores the board's pending count and last-sync time", async () => {
