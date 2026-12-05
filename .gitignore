@@ -28,3 +28,5 @@ firmware/access/sdkconfig.old
 
 # local visual-QA scratch output
 .tmp-visual/
+.ideavo/project
+*.log
