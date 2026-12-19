@@ -5,6 +5,64 @@ deliberately conservative: `implemented_unverified` means the driver is
 compiled and host-tested where possible, **not** that it has been tested on a
 physical sensor. No driver in this repository is marked `bench_verified`.
 
+## HC-SR04 water-tank monitoring
+
+The `hc_sr04` driver exposes only `distance_hc_sr04` in millimeters. It is a
+GPIO TRIG/ECHO module, compiled for ESP32-family targets that run the ESP-IDF
+controller firmware; it is deliberately not part of the separate ESP8266 build.
+The existing analog `water_level` ADC driver remains unchanged and continues to
+represent conductive analog water-level strips.
+
+### Wiring and sensor setup
+
+Use the existing User Console → Sensors → Add Sensor / Edit Sensor modal and
+select **HC-SR04**. Its conditional Water Tank Configuration accepts vertical
+cylinder, rectangular/square, horizontal cylinder, or custom/unknown shapes.
+Capacity, dimensions and mounting offset are all optional; Automatic Mode can
+learn a relative range with no geometry entered. TRIG and ECHO are separately
+selected through the normal board GPIO picker, must differ, and are checked
+against board pin capability/restriction rules (TRIG digital output, ECHO
+digital input).
+
+- HC-SR04 VCC → regulated 5V and GND → common ground.
+- TRIG → selected ESP32 digital-output GPIO.
+- ECHO → selected ESP32 digital-input GPIO **through an external voltage
+divider or a suitable level shifter**. Typical HC-SR04 ECHO is 5V; ESP32 GPIO
+is not 5V tolerant. Never connect ECHO directly to the ESP32.
+
+Firmware emits the raw echo distance only. Trigger pulse, bounded echo timing,
+range checks, cache and timeout/error reporting are implemented in the shared
+ESP-IDF sensor driver. No water percentage, tank geometry or volume calculation
+is performed on the controller.
+
+### Adaptive calibration and volume
+
+The Worker validates the authenticated board/sensor binding and accepts only
+20–4000 mm samples for `distance_hc_sr04`. It keeps a short median filter and
+requires a repeated stable cluster before adopting new extrema; isolated spikes
+cannot move learned bounds. Shorter distance means a higher level. A usable
+observed range first produces a **Provisional** relative percentage; sufficient
+stable samples and repeated reversals promote it to **Learned**. Before a usable
+range exists the UI shows raw distance and **Learning**, never an invented
+percentage or liters. Observed extrema are stored separately from confirmed
+physical empty/full endpoints; the latter remain unconfirmed unless a future
+explicit verification feature is used. Calibration and alert hysteresis persist
+in `water_tank_calibrations` across Worker restarts. Manual recalibration resets
+the range to Learning. Changing shape, dimensions or mounting offset resets the
+adaptive range for safe relearning; unrelated edits preserve it.
+
+Volume is shown only when the shape's required dimensions are present **and**
+the sensor-to-internal-top mounting offset has been measured (zero is valid for
+a sensor flush with the tank interior top). This lets the backend derive actual
+fill depth from the raw distance rather than treating unconfirmed observed
+AWLC boundaries as physical empty/full endpoints. Vertical cylinders use
+circular cross-section times physical fill height; rectangular tanks use
+length × width × fill height; horizontal cylinders use the circular segment
+area `r² acos((r-h)/r) - (r-h)√(2rh-h²)`. A configured capacity may scale the
+geometric proportion. Missing offset/dimensions or unknown geometry never
+produces fabricated liters, even when a relative percentage is available. Low/high alerts only run when a valid calibrated
+percentage exists and use five-point hysteresis plus notification deduplication.
+
 ## Architecture
 
 The registry (`packages/shared/src/sensor-drivers.ts`) keeps three concepts

@@ -2383,6 +2383,37 @@
       ],
       "rowCount": 0,
       "dataHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "water_tank_calibrations": {
+      "columns": [
+        "sensor_id uuid NOT NULL",
+        "account_id uuid NOT NULL",
+        "board_instance_id uuid NOT NULL",
+        "tank_config jsonb NOT NULL DEFAULT '{}'::jsonb",
+        "calibration jsonb NOT NULL DEFAULT '{}'::jsonb",
+        "created_at timestamp with time zone NOT NULL DEFAULT now()",
+        "updated_at timestamp with time zone NOT NULL DEFAULT now()"
+      ],
+      "constraints": [
+        "water_tank_calibrations_account_fkey f FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE",
+        "water_tank_calibrations_account_id_not_null n NOT NULL account_id",
+        "water_tank_calibrations_board_fkey f FOREIGN KEY (board_instance_id) REFERENCES board_instances(id) ON DELETE CASCADE",
+        "water_tank_calibrations_board_instance_id_not_null n NOT NULL board_instance_id",
+        "water_tank_calibrations_calibration_not_null n NOT NULL calibration",
+        "water_tank_calibrations_created_at_not_null n NOT NULL created_at",
+        "water_tank_calibrations_pkey p PRIMARY KEY (sensor_id)",
+        "water_tank_calibrations_sensor_fkey f FOREIGN KEY (sensor_id) REFERENCES sensors(id) ON DELETE CASCADE",
+        "water_tank_calibrations_sensor_id_not_null n NOT NULL sensor_id",
+        "water_tank_calibrations_tank_config_not_null n NOT NULL tank_config",
+        "water_tank_calibrations_updated_at_not_null n NOT NULL updated_at"
+      ],
+      "indexes": [
+        "idx_water_tank_calibrations_account CREATE INDEX idx_water_tank_calibrations_account ON public.water_tank_calibrations USING btree (account_id, board_instance_id)",
+        "water_tank_calibrations_pkey CREATE UNIQUE INDEX water_tank_calibrations_pkey ON public.water_tank_calibrations USING btree (sensor_id)"
+      ],
+      "triggers": [],
+      "rowCount": 0,
+      "dataHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     }
   },
   "functions": {

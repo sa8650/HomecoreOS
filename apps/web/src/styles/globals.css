@@ -1021,3 +1021,15 @@
     display: none;
   }
 }
+
+@keyframes water-tank-wave-motion {
+  0%, 100% { transform: translateX(-3%) rotate(-2deg); }
+  50% { transform: translateX(3%) rotate(2deg); }
+}
+.water-tank-wave {
+  animation: water-tank-wave-motion 4.8s ease-in-out infinite;
+  transform-origin: center;
+}
+@media (prefers-reduced-motion: reduce) {
+  .water-tank-wave { animation: none; }
+}

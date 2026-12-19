@@ -43,6 +43,7 @@ hc_sensor_measurement_t hc_sensor_resolve_measurement(const char *sensor_type) {
     if (str_ieq(sensor_type, "presence_ld2410")) return HC_MEAS_PRESENCE_LD2410;
     if (str_ieq(sensor_type, "motion_ld2410")) return HC_MEAS_MOTION_LD2410;
     if (str_ieq(sensor_type, "distance_ld2410")) return HC_MEAS_DISTANCE_LD2410;
+    if (str_ieq(sensor_type, "distance_hc_sr04")) return HC_MEAS_DISTANCE_HC_SR04;
     if (str_ieq(sensor_type, "presence_ld2450")) return HC_MEAS_PRESENCE_LD2450;
     if (str_ieq(sensor_type, "light_veml7700")) return HC_MEAS_LIGHT_VEML7700;
     if (str_ieq(sensor_type, "tvoc_sgp30")) return HC_MEAS_TVOC_SGP30;
@@ -95,6 +96,7 @@ static hc_sensor_driver_id_t parse_driver_id(const char *id) {
     if (str_ieq(id, "sct013")) return HC_DRV_SCT013;
     if (str_ieq(id, "mq2")) return HC_DRV_MQ2;
     if (str_ieq(id, "mq135")) return HC_DRV_MQ135;
+    if (str_ieq(id, "hc_sr04")) return HC_DRV_HC_SR04;
     return HC_DRV_NONE;
 }
 
@@ -137,6 +139,8 @@ hc_sensor_driver_id_t hc_sensor_resolve_driver(const char *sensor_type, const ch
         case HC_MEAS_MOTION_LD2410:
         case HC_MEAS_DISTANCE_LD2410:
             return HC_DRV_LD2410;
+        case HC_MEAS_DISTANCE_HC_SR04:
+            return HC_DRV_HC_SR04;
         case HC_MEAS_PRESENCE_LD2450:
             return HC_DRV_LD2450;
         case HC_MEAS_LIGHT_VEML7700:
@@ -204,6 +208,7 @@ const char *hc_sensor_driver_name(hc_sensor_driver_id_t drv) {
         case HC_DRV_SCT013: return "sct013";
         case HC_DRV_MQ2: return "mq2";
         case HC_DRV_MQ135: return "mq135";
+        case HC_DRV_HC_SR04: return "hc_sr04";
         default: return "unknown";
     }
 }
@@ -257,6 +262,8 @@ const char *hc_sensor_default_unit(hc_sensor_measurement_t meas) {
             return "ppm";
         case HC_MEAS_DISTANCE_LD2410:
             return "cm";
+        case HC_MEAS_DISTANCE_HC_SR04:
+            return "mm";
         case HC_MEAS_PRESENCE_LD2410:
         case HC_MEAS_MOTION_LD2410:
         case HC_MEAS_PRESENCE_LD2450:
@@ -714,4 +721,14 @@ double hc_mq_qualitative_pct(int32_t mv, int32_t max_mv) {
     double pct = 0.0;
     if (!hc_adc_percent(mv, max_mv, &pct)) return 0.0;
     return pct;
+}
+
+
+bool hc_sr04_echo_us_to_mm(uint32_t echo_us, uint16_t *out_distance_mm) {
+    if (!out_distance_mm || echo_us == 0 || echo_us > 25000U) return false;
+    /* Sound travels approximately 0.343 mm/us; divide round-trip by two. */
+    double mm = (double)echo_us * 0.1715;
+    if (mm < 20.0 || mm > 4000.0) return false;
+    *out_distance_mm = (uint16_t)(mm + 0.5);
+    return true;
 }

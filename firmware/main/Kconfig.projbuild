@@ -196,6 +196,14 @@ config HOMECORE_DRIVER_WATER_LEAK
     help
         Compile the GPIO water-leak contact driver.
 
+config HOMECORE_DRIVER_HC_SR04
+    bool "Enable HC-SR04 Ultrasonic Distance Driver (ESP32 only)"
+    default y
+    help
+        Compile the GPIO TRIG/ECHO HC-SR04 driver. ECHO is a 5V signal and
+        MUST use an external voltage divider or suitable level shifter before
+        connection to any ESP32 GPIO. Only raw distance is reported.
+
 config HOMECORE_DRIVER_WATER_LEVEL
     bool "Enable Analog Water Level Driver"
     default n

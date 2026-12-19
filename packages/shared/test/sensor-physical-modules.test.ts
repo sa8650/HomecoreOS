@@ -118,6 +118,25 @@ describe("physical sensor modules and driver-aware resources", () => {
     expect(conflicting.errors.join(" ")).toMatch(/address|0x44/i);
   });
 
+  it("registers HC-SR04 raw millimeter distance on ESP32 with distinct digital TRIG/ECHO roles", () => {
+    const driver = getSensorDriverById("hc_sr04");
+    expect(driver?.supportedModels).toContain("HC-SR04");
+    expect(driver?.measurements).toContain("distance_hc_sr04");
+    expect(driver?.defaultUnits.distance_hc_sr04).toBe("mm");
+    expect(driver?.supportedChipFamilies).not.toContain("esp8266");
+    expect(driver?.resources?.roles).toEqual(["gpio_out", "gpio_in"]);
+    const spec = board("esp32-s3-devkitc-1-n16r8");
+    const valid = resolveSensorResources({
+      board: spec,
+      sensorType: "distance_hc_sr04",
+      resources: { driverId: "hc_sr04", model: "HC-SR04", pins: { gpio_out: 4, gpio_in: 5 } },
+    });
+    expect(valid.valid).toBe(true);
+    expect(valid.resolved?.pins).toMatchObject({ gpio_out: 4, gpio_in: 5 });
+    const unsupported = evaluateBoardDriverCompatibility({ board: board("nodemcu-esp8266"), driverId: "hc_sr04" });
+    expect(unsupported.supported).toBe(false);
+  });
+
   it("keeps the ESP8266 single-ADC constraint explicit and restricts ESP32-only chips", () => {
     const spec = board("nodemcu-esp8266");
     const result = resolveSensorResources({

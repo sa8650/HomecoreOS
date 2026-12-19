@@ -35,6 +35,7 @@ typedef enum {
     HC_DRV_SCT013 = 23,
     HC_DRV_MQ2 = 24,
     HC_DRV_MQ135 = 25,
+    HC_DRV_HC_SR04 = 26,
 } hc_sensor_driver_id_t;
 
 typedef enum {
@@ -81,6 +82,7 @@ typedef enum {
     HC_MEAS_RAIN = 40,
     HC_MEAS_GAS_MQ2 = 41,
     HC_MEAS_GAS_MQ135 = 42,
+    HC_MEAS_DISTANCE_HC_SR04 = 43,
 } hc_sensor_measurement_t;
 
 typedef enum {
@@ -109,6 +111,7 @@ typedef enum {
     HC_DRV_BIT_SCT013       = (1U << 23),
     HC_DRV_BIT_MQ2          = (1U << 24),
     HC_DRV_BIT_MQ135        = (1U << 25),
+    HC_DRV_BIT_HC_SR04      = (1U << 26),
 } hc_driver_mask_bit_t;
 
 typedef struct {
@@ -182,6 +185,7 @@ bool hc_ld2410_parse_frame(const uint8_t *buf, size_t len, double *out_presence,
                            double *out_motion, double *out_distance_cm);
 bool hc_adc_percent(int32_t mv, int32_t max_mv, double *out_percent);
 double hc_mq_qualitative_pct(int32_t mv, int32_t max_mv);
+bool hc_sr04_echo_us_to_mm(uint32_t echo_us, uint16_t *out_distance_mm);
 
 #ifdef __cplusplus
 }

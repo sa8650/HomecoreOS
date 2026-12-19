@@ -35,6 +35,7 @@ Applied migrations:
 | `0012_board_log_events.sql` | (Removed) The former per-board live Log table, its indexes and its two housekeeping functions — dropped again by `0014`. |
 | `0013_projects_and_attendly.sql` | Projects & Attendly: hardware project records, board bindings, RFID card enrollment, attendance events, policy settings and replacement/OTA audit history. |
 | `0014_remove_board_log_events.sql` | Removes the per-board live Log storage: drops `board_log_events`, its sequence and the `prune_board_log_events` / `trim_board_log_events` functions. `activity_logs` and every board, device and firmware table are untouched. |
+| `0020_water_tank_calibration.sql` | Persists per-sensor HC-SR04 tank profiles, adaptive calibration and alert hysteresis state. |
 
 ## Verifying the schema
 

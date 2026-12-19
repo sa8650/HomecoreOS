@@ -52,6 +52,7 @@ SUPPORTED_SENSOR_TYPE_ORDER = [
     "presence_ld2410",
     "motion_ld2410",
     "distance_ld2410",
+    "distance_hc_sr04",
     "presence_ld2450",
     "light_veml7700",
     "tvoc_sgp30",
@@ -172,6 +173,12 @@ SENSOR_DRIVER_CATALOG = [
         "version": "1.0.0",
         "kconfig_flag": "CONFIG_HOMECORE_DRIVER_WATER_LEAK",
         "measurements": ["water_leak"],
+    },
+    {
+        "id": "hc_sr04",
+        "version": "1.0.0",
+        "kconfig_flag": "CONFIG_HOMECORE_DRIVER_HC_SR04",
+        "measurements": ["distance_hc_sr04"],
     },
     {
         "id": "water_level",

@@ -3,6 +3,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   WAVESHARE_ESP_OFFICIAL_BOARDS,
+  type SensorDriverId,
   buildFirmwareDriverManifest,
   evaluateControllerSensorCompatibility,
   extractFirmwareDriverManifestFromRelease,
@@ -561,5 +562,96 @@ describe("SensorEditorModal — Board + Installed Firmware Compatibility", () =>
     expect(shareTrigger).toBeInTheDocument();
     expect(screen.getAllByText("Separate physical module").length).toBeGreaterThan(0);
     expect(screen.getByText(/Bus Temp \(I2C 0x76\)/)).toBeInTheDocument();
+  });
+});
+
+describe("HC-SR04 Water Tank fields in the existing SensorEditorModal", () => {
+  function hcContext(driverIds: SensorDriverId[]) {
+    const { board, seed } = buildRelay6Board();
+    const manifest = buildFirmwareDriverManifest({
+      firmwareVersion: "2.0.0", chipFamily: "esp32s3", targetBoardSlug: board.slug,
+      partitionScheme: "dual_ota_16mb", flashSizeMb: 16, psramMode: "octal", driverIds,
+    });
+    const installed = extractFirmwareDriverManifestFromRelease({
+      id: "hc-test-release", version: "2.0.0", chip_family: "esp32s3", target_board_slug: board.slug,
+      driver_manifest: manifest, compiled_sensor_drivers: driverIds,
+      supported_sensor_types: manifest.supported_sensor_types, manifest_version: manifest.manifest_version, manifest_hash: null,
+    });
+    const report = evaluateControllerSensorCompatibility({ board: seed, installedFirmware: installed });
+    const ctrl = makeController("hc-ctrl", "Tank Controller", board, report);
+    return { ctx: { rooms: [], controllers: [ctrl], boardsById: new Map([[board.id, board]]), usedPinsByController: new Map(), sensorCompatibilityByController: new Map([[ctrl.id, report]]) } satisfies HardwareContext };
+  }
+
+  it("shows optional shape-dependent tank measurements and both existing GPIO pickers only for HC-SR04", async () => {
+    const user = userEvent.setup();
+    const { ctx } = hcContext(["hc_sr04"]);
+    render(<SensorEditorModal open onOpenChange={vi.fn()} sensorItem={null} ctx={ctx} onSaved={vi.fn()} />);
+    expect(screen.getByRole("region", { name: "Water Tank Configuration" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Automatic Mode")).toBeInTheDocument();
+    expect(screen.getByLabelText(/TRIG · Digital Output GPIO/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/ECHO · Digital Input GPIO/)).toBeInTheDocument();
+    expect(screen.getByText(/ECHO can output 5V/)).toBeInTheDocument();
+
+    const shape = screen.getByRole("combobox", { name: "Tank shape" });
+    await user.click(shape);
+    await user.click(screen.getByRole("option", { name: "Vertical cylinder" }));
+    expect(screen.getByLabelText("Internal tank height (mm)")).toBeInTheDocument();
+    expect(screen.getByLabelText("Internal diameter (mm)")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Internal width (mm)")).not.toBeInTheDocument();
+
+    await user.click(shape);
+    await user.click(screen.getByRole("option", { name: "Rectangular / square" }));
+    expect(screen.getByLabelText("Internal length (mm)")).toBeInTheDocument();
+    expect(screen.getByLabelText("Internal width (mm)")).toBeInTheDocument();
+  });
+
+  it("keeps water-tank fields absent for other sensor hardware", () => {
+    const { ctx } = hcContext(["pir"]);
+    render(<SensorEditorModal open onOpenChange={vi.fn()} sensorItem={null} ctx={ctx} onSaved={vi.fn()} />);
+    expect(screen.queryByRole("region", { name: "Water Tank Configuration" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/TRIG · Digital Output GPIO/)).not.toBeInTheDocument();
+  });
+
+  it("loads and preserves an existing HC-SR04 tank profile and GPIO roles when editing", async () => {
+    const user = userEvent.setup();
+    const { ctx } = hcContext(["hc_sr04"]);
+    const ctrl = ctx.controllers[0]!;
+    const resources = {
+      driverId: "hc_sr04", model: "HC-SR04",
+      pins: { gpio_out: 6, gpio_in: 7 },
+      waterTank: {
+        automaticMode: false, shape: "rectangular" as const, capacityLiters: 1800,
+        internalHeightMm: 1800, internalLengthMm: 1200, internalWidthMm: 900,
+        mountingOffsetMm: 35, alertsEnabled: true, lowWaterThresholdPct: 15, highWaterThresholdPct: 92,
+      },
+    };
+    const sensor: SensorItem = {
+      id: "hc-existing", account_id: "acc-1", home_id: "home-1", room_id: null,
+      board_instance_id: ctrl.id, name: "Roof Tank", sensor_type: "distance_hc_sr04",
+      gpio_pin: 6, driver_id: "hc_sr04", model: "HC-SR04", resources,
+      unit: "mm", last_value: 840, last_raw_payload: { driver_id: "hc_sr04", model: "HC-SR04", resources },
+      is_online: true, last_reading_at: null,
+    };
+    const requests: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      requests.push({ url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {} });
+      return new Response(JSON.stringify({ sensor }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    const onSaved = vi.fn();
+    render(<SensorEditorModal open onOpenChange={vi.fn()} sensorItem={sensor} ctx={ctx} onSaved={onSaved} />);
+    expect(screen.getByLabelText("Tank capacity (liters, optional)")).toHaveValue(1800);
+    expect(screen.getByLabelText("Internal tank height (mm)")).toHaveValue(1800);
+    expect(screen.getByLabelText("TRIG · Digital Output GPIO")).toHaveValue(6);
+    expect(screen.getByLabelText("ECHO · Digital Input GPIO")).toHaveValue(7);
+    await user.clear(screen.getByLabelText("Sensor Name"));
+    await user.type(screen.getByLabelText("Sensor Name"), "Roof Tank East");
+    await user.click(screen.getByRole("button", { name: "Save Sensor" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    const patch = requests.find((request) => request.method === "PATCH")!;
+    expect(patch.url).toContain("/api/sensors/hc-existing");
+    const postedResources = patch.body.resources as typeof resources;
+    expect(postedResources.pins).toMatchObject({ gpio_out: 6, gpio_in: 7 });
+    expect(postedResources.waterTank).toMatchObject({ shape: "rectangular", capacityLiters: 1800, internalHeightMm: 1800, alertsEnabled: true });
   });
 });

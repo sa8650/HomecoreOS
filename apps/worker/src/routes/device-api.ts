@@ -31,6 +31,7 @@ import { verifyNodeBinding } from "../lib/board-roles";
 import { commandIdentity } from "../lib/route-authority";
 import { findMatchingFirmwareReleaseIdForDevice } from "../lib/sensor-compatibility";
 import { emitNotification } from "../lib/notifications";
+import { initialWaterTankCalibration, processWaterTankReading, type WaterTankConfig } from "../lib/water-tank";
 import { getFirmwareObject } from "../lib/r2";
 import {
   makeRealtimeEvent,
@@ -1673,19 +1674,14 @@ export function createDeviceApiRoutes() {
       .eq("account_id", dev.accountId);
 
     for (const s of parsed.data.sensors ?? []) {
-      const isErrorReading =
-        s.status === "error" || s.value === null || s.value === undefined;
-      const numericValue = isErrorReading
+      const reportedErrorReading = s.status === "error" || s.value === null || s.value === undefined;
+      let numericValue: number | null = reportedErrorReading
         ? null
         : typeof s.value === "number"
           ? s.value
           : typeof s.value === "boolean"
-            ? s.value
-              ? 1
-              : 0
-            : Number.isFinite(Number(s.value))
-              ? Number(s.value)
-              : null;
+            ? s.value ? 1 : 0
+            : Number.isFinite(Number(s.value)) ? Number(s.value) : null;
 
       const { data: sensorMeta } = await db
         .from("sensors")
@@ -1698,6 +1694,44 @@ export function createDeviceApiRoutes() {
 
       const existingRaw = ((sensorMeta as { last_raw_payload?: Record<string, unknown> } | null)
         ?.last_raw_payload ?? {}) as Record<string, unknown>;
+      const isWaterTankSensor = (sensorMeta as { sensor_type?: string } | null)?.sensor_type === "distance_hc_sr04";
+      const tankInvalid = isWaterTankSensor && (numericValue === null || numericValue < 20 || numericValue > 4000 || (s.driverId !== undefined && s.driverId !== "hc_sr04"));
+      if (tankInvalid) numericValue = null;
+      const isErrorReading = reportedErrorReading || tankInvalid;
+      let waterTankResult: ReturnType<typeof processWaterTankReading> | null = null;
+      let waterTankConfig: WaterTankConfig | null = null;
+      if (isWaterTankSensor && !isErrorReading && numericValue !== null) {
+        try {
+          const { data: profile } = await db.from("water_tank_calibrations")
+            .select("tank_config,calibration")
+            .eq("sensor_id", s.sensorId)
+            .eq("account_id", dev.accountId)
+            .eq("board_instance_id", dev.boardInstanceId)
+            .maybeSingle();
+          const storedConfig = (profile as { tank_config?: WaterTankConfig } | null)?.tank_config;
+          const resourceConfig = (existingRaw.resources as { waterTank?: WaterTankConfig } | undefined)?.waterTank;
+          waterTankConfig = storedConfig ?? resourceConfig ?? { automaticMode: true, shape: "custom_unknown", alertsEnabled: false };
+          waterTankResult = processWaterTankReading(
+            (profile as { calibration?: unknown } | null)?.calibration ?? initialWaterTankCalibration(),
+            numericValue,
+            waterTankConfig,
+            now,
+          );
+          const { error: calibrationError } = await db.from("water_tank_calibrations").upsert({
+            sensor_id: s.sensorId,
+            account_id: dev.accountId,
+            board_instance_id: dev.boardInstanceId,
+            tank_config: waterTankConfig,
+            calibration: waterTankResult.calibration,
+            updated_at: now,
+          }, { onConflict: "sensor_id" });
+          if (calibrationError) waterTankResult = null;
+        } catch {
+          // The raw sensor reading is still accepted; calibration is retried on
+          // a subsequent report and never trusts values sent by the device.
+          waterTankResult = null;
+        }
+      }
 
       const sensorUpdate: Record<string, unknown> = {
         last_raw_payload: {
@@ -1705,7 +1739,7 @@ export function createDeviceApiRoutes() {
           ...(isErrorReading
             ? {
                 status: "error",
-                last_error: s.error ?? "Sensor read failed",
+                last_error: s.error ?? (tankInvalid ? "HC-SR04 distance outside valid range or driver mismatch" : "Sensor read failed"),
                 last_error_at: now,
               }
             : {
@@ -1719,6 +1753,7 @@ export function createDeviceApiRoutes() {
           ...(s.unit ? { reported_unit: s.unit } : {}),
           ...(s.timestamp !== undefined ? { device_timestamp: s.timestamp } : {}),
           ...(s.driverId ? { reported_driver_id: s.driverId } : {}),
+          ...(waterTankResult?.derived ? { water_tank: waterTankResult.derived } : {}),
         },
         last_reading_at: now,
         is_online: !isErrorReading,
@@ -1767,6 +1802,7 @@ export function createDeviceApiRoutes() {
               lastReadingAt: now,
               status: isErrorReading ? "error" : "ok",
               boardInstanceId: dev.boardInstanceId,
+              ...(waterTankResult?.derived ? { waterTank: waterTankResult.derived } : {}),
             },
             "confirmed",
             now
@@ -1848,6 +1884,21 @@ export function createDeviceApiRoutes() {
             dedupKey: `sensor:${s.sensorId}:alert`,
             dedupWindowSeconds: 300,
             metadata: { boardInstanceId: dev.boardInstanceId, sensorId: s.sensorId, value: numericValue, unit: meta.unit },
+          });
+        }
+      }
+
+      if (waterTankResult?.derived?.levelPct !== null && waterTankResult?.derived && waterTankConfig && waterTankResult.alerts.length) {
+        for (const alert of waterTankResult.alerts) {
+          const isLow = alert === "low_water";
+          const threshold = isLow ? waterTankConfig.lowWaterThresholdPct : waterTankConfig.highWaterThresholdPct;
+          await emitNotification(db, {
+            scope: "user", accountId: dev.accountId, category: "sensor", eventKey: `water_tank.${alert}`,
+            preferenceKey: "sensor_alerts", severity: "warning",
+            title: isLow ? `Low water: ${((sensorMeta as { name?: string } | null)?.name ?? "Water tank")}` : `High water warning: ${((sensorMeta as { name?: string } | null)?.name ?? "Water tank")}`,
+            message: `Relative water level is ${waterTankResult.derived.levelPct}% (configured threshold ${threshold ?? "—"}%).`,
+            dedupKey: `water-tank:${s.sensorId}:${alert}`, dedupWindowSeconds: 3600,
+            metadata: { sensorId: s.sensorId, boardInstanceId: dev.boardInstanceId, levelPct: waterTankResult.derived.levelPct, calibrationStatus: waterTankResult.derived.calibrationStatus },
           });
         }
       }

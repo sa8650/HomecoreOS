@@ -34,6 +34,21 @@ import { makeRealtimeEvent, publishRealtimeEvents } from "../lib/realtime";
 import { validateControllerSensorMutation } from "../lib/sensor-compatibility";
 import { requireStaffRole, requireUserSession } from "../middleware/auth";
 import type { AppEnv } from "../types/context";
+import { initialWaterTankCalibration, type WaterTankConfig } from "../lib/water-tank";
+
+const waterTankConfigSchema = z.object({
+  automaticMode: z.boolean().default(true),
+  shape: z.enum(["vertical_cylinder", "rectangular", "horizontal_cylinder", "custom_unknown"]).default("custom_unknown"),
+  capacityLiters: z.number().finite().positive().max(10_000_000).nullable().optional(),
+  internalHeightMm: z.number().finite().positive().max(100_000).nullable().optional(),
+  diameterMm: z.number().finite().positive().max(100_000).nullable().optional(),
+  internalLengthMm: z.number().finite().positive().max(100_000).nullable().optional(),
+  internalWidthMm: z.number().finite().positive().max(100_000).nullable().optional(),
+  mountingOffsetMm: z.number().finite().min(0).max(100_000).nullable().optional(),
+  alertsEnabled: z.boolean().default(false),
+  lowWaterThresholdPct: z.number().finite().min(0).max(100).nullable().optional(),
+  highWaterThresholdPct: z.number().finite().min(0).max(100).nullable().optional(),
+});
 
 const sensorResourcesSchema = z.object({
   driverId: z.string().trim().max(64).optional(),
@@ -42,6 +57,7 @@ const sensorResourcesSchema = z.object({
   pins: z.record(z.number().int().min(0).max(54).nullable()).optional(),
   i2cAddress: z.string().trim().max(16).nullable().optional(),
   inverted: z.boolean().optional(),
+  waterTank: waterTankConfigSchema.optional(),
 });
 
 const deviceSchema = z.object({
@@ -233,6 +249,33 @@ function serializeSensorRow<T extends Record<string, unknown>>(row: T): T & {
     physical_sensor_id:
       typeof row.physical_sensor_id === "string" ? row.physical_sensor_id : null,
   };
+}
+
+async function saveWaterTankConfig(
+  db: AppEnv["Variables"]["db"],
+  input: { sensorId: string; accountId: string; boardInstanceId: string; config: WaterTankConfig; preserveCalibration?: boolean }
+): Promise<void> {
+  const { data: current } = await db
+    .from("water_tank_calibrations")
+    .select("tank_config,calibration")
+    .eq("sensor_id", input.sensorId)
+    .eq("account_id", input.accountId)
+    .maybeSingle();
+  const previousConfig = (current as { tank_config?: Record<string, unknown> } | null)?.tank_config ?? {};
+  const geometryKeys = ["shape", "internalHeightMm", "diameterMm", "internalLengthMm", "internalWidthMm", "mountingOffsetMm"];
+  const geometryChanged = geometryKeys.some((key) => (previousConfig[key] ?? null) !== ((input.config as unknown as Record<string, unknown>)[key] ?? null));
+  const calibration = input.preserveCalibration !== false && !geometryChanged
+    ? ((current as { calibration?: unknown } | null)?.calibration ?? initialWaterTankCalibration())
+    : initialWaterTankCalibration();
+  const { error } = await db.from("water_tank_calibrations").upsert({
+    sensor_id: input.sensorId,
+    account_id: input.accountId,
+    board_instance_id: input.boardInstanceId,
+    tank_config: input.config,
+    calibration,
+    updated_at: new Date().toISOString(),
+  }, { onConflict: "sensor_id" });
+  if (error) throw new Error(`Unable to persist water-tank configuration: ${error.message}`);
 }
 
 export function createDeviceRoutes() {
@@ -663,7 +706,6 @@ export function createDeviceRoutes() {
         .select("*")
         .single();
       if (error) return c.json({ error: error.message }, 400);
-
       const affectsConfigSnapshot =
         parsed.data.name !== undefined ||
         parsed.data.boardInstanceId !== undefined ||
@@ -1435,6 +1477,30 @@ export function createDeviceRoutes() {
     }
   );
 
+  app.post("/sensors/:id/water-tank/recalibrate", requireStaffRole("owner", "administrator"), async (c) => {
+    const auth = c.get("userAuth")!;
+    const db = c.get("db");
+    const { data: sensor } = await db.from("sensors")
+      .select("id,board_instance_id,sensor_type,last_raw_payload")
+      .eq("id", c.req.param("id"))
+      .eq("account_id", auth.accountId)
+      .is("deleted_at", null)
+      .maybeSingle();
+    if (!sensor) return c.json({ error: "Sensor not found." }, 404);
+    if ((sensor as { sensor_type: string }).sensor_type !== "distance_hc_sr04") {
+      return c.json({ error: "Adaptive water-tank calibration is only available for HC-SR04 sensors." }, 400);
+    }
+    const row = sensor as { id: string; board_instance_id: string; last_raw_payload: Record<string, unknown> | null };
+    const resources = row.last_raw_payload?.resources as SensorResourcesConfig | undefined;
+    const config = (resources?.waterTank ?? { automaticMode: true, shape: "custom_unknown", alertsEnabled: false }) as WaterTankConfig;
+    await saveWaterTankConfig(db, { sensorId: row.id, accountId: auth.accountId, boardInstanceId: row.board_instance_id, config, preserveCalibration: false });
+    const raw = { ...(row.last_raw_payload ?? {}), water_tank: { calibrationStatus: "learning", levelPct: null, volumeLiters: null, relativeEstimate: false } };
+    await db.from("sensors").update({ last_raw_payload: raw }).eq("id", row.id).eq("account_id", auth.accountId);
+    const deps = c.get("deps") ?? {};
+    await publishRealtimeEvents(c.env ?? {}, deps, auth.accountId, [makeRealtimeEvent("sensor", "state", row.id, { waterTank: raw.water_tank, boardInstanceId: row.board_instance_id }, "confirmed")]);
+    return c.json({ ok: true, calibrationStatus: "learning" });
+  });
+
   app.get("/sensors", async (c) => {
     const auth = c.get("userAuth")!;
     const db = c.get("db");
@@ -1643,6 +1709,17 @@ export function createDeviceRoutes() {
         .single();
 
       if (error) return c.json({ error: error.message }, 400);
+      if (parsed.data.sensorType === "distance_hc_sr04") {
+        const config = (parsed.data.resources?.waterTank ?? {
+          automaticMode: true, shape: "custom_unknown", alertsEnabled: false,
+        }) as WaterTankConfig;
+        await saveWaterTankConfig(db, {
+          sensorId: (sensor as { id: string }).id,
+          accountId: auth.accountId,
+          boardInstanceId: ctrlRow.id,
+          config,
+        });
+      }
 
       await recordActivity(db, {
         accountId: auth.accountId,
@@ -1948,6 +2025,14 @@ export function createDeviceRoutes() {
         .select("*")
         .single();
       if (error) return c.json({ error: error.message }, 400);
+      if (targetSensorType === "distance_hc_sr04") {
+        const config = ((parsed.data.resources !== undefined ? parsed.data.resources : existingResources)?.waterTank ?? {
+          automaticMode: true, shape: "custom_unknown", alertsEnabled: false,
+        }) as WaterTankConfig;
+        await saveWaterTankConfig(db, { sensorId: existing.id, accountId: auth.accountId, boardInstanceId: ctrlRow.id, config });
+      } else if (existing.sensor_type === "distance_hc_sr04") {
+        await db.from("water_tank_calibrations").delete().eq("sensor_id", existing.id).eq("account_id", auth.accountId);
+      }
 
       const affectsConfigSnapshot =
         parsed.data.name !== undefined ||

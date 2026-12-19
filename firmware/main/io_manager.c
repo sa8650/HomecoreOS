@@ -364,13 +364,21 @@ esp_err_t hc_io_apply_config_json(const char *json, bool *out_changed) {
                             break;
                         }
                     }
-                    const char *aux_names[] = { "i2c_scl", "uart_rx", "spi_sclk", NULL };
+                    const char *aux_names[] = { "i2c_scl", "uart_rx", "spi_sclk", "gpio_in", NULL };
                     e->aux_pin_a = -1;
                     for (int n = 0; aux_names[n] != NULL; n++) {
                         cJSON *pj = cJSON_GetObjectItem(pins_j, aux_names[n]);
                         if (cJSON_IsNumber(pj)) {
                             e->aux_pin_a = (int16_t)pj->valueint;
                             break;
+                        }
+                    }
+                    if (drv == HC_DRV_HC_SR04) {
+                        cJSON *trig_j = cJSON_GetObjectItem(pins_j, "gpio_out");
+                        cJSON *echo_j = cJSON_GetObjectItem(pins_j, "gpio_in");
+                        if (cJSON_IsNumber(trig_j) && cJSON_IsNumber(echo_j)) {
+                            e->gpio_pin = (int16_t)trig_j->valueint;
+                            e->aux_pin_a = (int16_t)echo_j->valueint;
                         }
                     }
                     cJSON *addr_j = cJSON_GetObjectItem(res_j, "i2c_address");
