@@ -1242,10 +1242,6 @@ static hc_sensor_reading_t read_i2c_family(
 }
 #endif /* I2C family drivers */
 
-#if HC_EN_HC_SR04
-        case HC_DRV_HC_SR04:
-            return read_hc_sr04(binding, allow_cached);
-#endif
 #if HC_EN_WATER_LEVEL || HC_EN_SOIL_MOISTURE || HC_EN_MQ2 || HC_EN_MQ135
 static bool read_adc_millivolts(const hc_sensor_binding_t *binding, int32_t *out_mv) {
     if (!out_mv || binding->gpio_pin < 0 || !hc_io_is_safe_gpio((uint8_t)binding->gpio_pin)) return false;
@@ -1684,6 +1680,10 @@ hc_sensor_reading_t hc_sensor_driver_read(const hc_sensor_binding_t *binding, bo
 #if HC_EN_LD2410
         case HC_DRV_LD2410:
             return read_ld2410(binding, meas, allow_cached);
+#endif
+#if HC_EN_HC_SR04
+        case HC_DRV_HC_SR04:
+            return read_hc_sr04(binding, allow_cached);
 #endif
         default:
             return make_error_reading(drv, meas, "driver_not_compiled");
