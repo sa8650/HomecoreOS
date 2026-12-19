@@ -33,7 +33,8 @@ function SeverityIcon({ severity }: { severity: NotificationItem["severity"] }) 
 
 export function getNotificationTargetUrl(
   item: NotificationItem,
-  scope: "user" | "admin"
+  scope: "user" | "admin",
+  consoleScope: "home" | "project" = "home"
 ): string {
   const metaUrl = item.metadata?.actionUrl;
   if (typeof metaUrl === "string" && metaUrl.startsWith("/")) return metaUrl;
@@ -65,7 +66,7 @@ export function getNotificationTargetUrl(
     case "automation":
       return "/automations";
     case "firmware":
-      return "/firmware";
+      return consoleScope === "project" ? "/project-firmware" : "/firmware";
     case "security":
       return "/settings";
     default:
@@ -75,7 +76,8 @@ export function getNotificationTargetUrl(
 
 export function useNotificationFeed(
   scope: "user" | "admin",
-  onNavigate: (path: string) => void
+  onNavigate: (path: string) => void,
+  consoleScope: "home" | "project" = "home"
 ) {
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -87,7 +89,10 @@ export function useNotificationFeed(
   const realtimeState = useRealtimeStatus().state;
 
   const apiBase = scope === "admin" ? "/api/admin/notifications" : "/api/notifications";
-  const allPath = scope === "admin" ? "/admin/notifications" : "/notifications";
+  const allPath = scope === "admin"
+    ? "/admin/notifications"
+    : consoleScope === "project" ? "/project-notifications" : "/notifications";
+  const scopeQuery = scope === "user" && consoleScope === "project" ? "?console=project" : "";
 
   const loadNotifications = useCallback(
     async (force = false) => {
@@ -96,7 +101,7 @@ export function useNotificationFeed(
         const res = await cachedGet<{
           notifications?: NotificationItem[];
           unreadCount?: number;
-        }>(`${apiBase}?limit=20`, { ttlMs: 10_000, force });
+        }>(`${apiBase}?limit=20${scope === "user" && consoleScope === "project" ? "&console=project" : ""}`, { ttlMs: 10_000, force });
         lastFetchedAtRef.current = Date.now();
         setItems(Array.isArray(res?.notifications) ? res.notifications : []);
         const nextUnread = typeof res?.unreadCount === "number" ? res.unreadCount : 0;
@@ -108,7 +113,7 @@ export function useNotificationFeed(
         setLoading(false);
       }
     },
-    [apiBase]
+    [apiBase, consoleScope, scope]
   );
 
   useEffect(() => {
@@ -152,13 +157,13 @@ export function useNotificationFeed(
           prev.map((n) => (n.id === item.id ? { ...n, is_read: true } : n))
         );
         setUnreadCount(nextCount);
-        await apiFetch(`${apiBase}/${item.id}/read`, { method: "POST" }).catch(() => {});
+        await apiFetch(`${apiBase}/${item.id}/read${scopeQuery}`, { method: "POST" }).catch(() => {});
         emitNotificationSync(scope, nextCount, "bell");
       }
       onAfterClose?.();
-      onNavigate(getNotificationTargetUrl(item, scope));
+      onNavigate(getNotificationTargetUrl(item, scope, consoleScope));
     },
-    [apiBase, onNavigate, scope]
+    [apiBase, consoleScope, onNavigate, scope, scopeQuery]
   );
 
   const dismiss = useCallback(
@@ -171,19 +176,19 @@ export function useNotificationFeed(
         unreadCountRef.current = nextCount;
         setUnreadCount(nextCount);
       }
-      await apiFetch(`${apiBase}/${item.id}`, { method: "DELETE" }).catch(() => {});
+      await apiFetch(`${apiBase}/${item.id}${scopeQuery}`, { method: "DELETE" }).catch(() => {});
       emitNotificationSync(scope, nextCount, "bell");
     },
-    [apiBase, scope]
+    [apiBase, scope, scopeQuery]
   );
 
   const markAllRead = useCallback(async () => {
     setItems((prev) => prev.map((n) => ({ ...n, is_read: true })));
     unreadCountRef.current = 0;
     setUnreadCount(0);
-    await apiFetch(`${apiBase}/mark-all-read`, { method: "POST" }).catch(() => {});
+    await apiFetch(`${apiBase}/mark-all-read${scopeQuery}`, { method: "POST" }).catch(() => {});
     emitNotificationSync(scope, 0, "bell");
-  }, [apiBase, scope]);
+  }, [apiBase, scope, scopeQuery]);
 
   return {
     items,

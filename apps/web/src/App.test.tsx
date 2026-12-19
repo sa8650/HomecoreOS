@@ -1,4 +1,5 @@
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { jsonResponse } from "@/test/http";
@@ -226,6 +227,44 @@ describe("HomecoreOS SPA routing & console isolation", () => {
     expect(screen.getByText(/Ceiling Light/i)).toBeInTheDocument();
     expect(screen.getAllByText(/America\/New_York/i).length).toBeGreaterThan(0);
     expect(screen.queryByText(/EMQX Management/i)).not.toBeInTheDocument();
+  });
+
+  it("keeps the Smart Things Project console separate and switches consoles without signing out", async () => {
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/auth/me")) return jsonResponse(userSessionPayload());
+      if (url.endsWith("/api/homes/overview")) {
+        return jsonResponse({
+          summary: {
+            totalRooms: 0, totalDevices: 0, activeDevices: 0, totalSwitches: 0,
+            activeSwitches: 0, totalSensors: 0, totalControllers: 0,
+            onlineControllers: 0, offlineControllers: 0,
+          },
+          homes: [], rooms: [], controllers: [], switches: [], devices: [], sensors: [], recentActivity: [],
+        });
+      }
+      if (url.includes("/api/activity?console=project")) return jsonResponse({ activity: [] });
+      if (url.includes("/api/notifications")) return jsonResponse({ notifications: [], unreadCount: 0 });
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    window.history.pushState({}, "", "/project-activity");
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Activity Log" })).toBeInTheDocument();
+      expect(screen.getByText("Smart Things Project")).toBeInTheDocument();
+    });
+    expect(screen.getByRole("navigation", { name: "Smart Things Project" })).toBeInTheDocument();
+    expect(screen.getByText("Board Firmware & Updates")).toBeInTheDocument();
+    expect(screen.queryByText("Rooms")).not.toBeInTheDocument();
+    expect(screen.queryByText("Smart Home Planner")).not.toBeInTheDocument();
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "Switch to Smart Home" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/"));
+    expect(await screen.findByRole("button", { name: "Switch to Smart Things Project" })).toBeInTheDocument();
+    expect(screen.getAllByText("Rooms").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Board Firmware & Updates")).not.toBeInTheDocument();
   });
 
   it("forces a new account into onboarding on any dashboard route", async () => {

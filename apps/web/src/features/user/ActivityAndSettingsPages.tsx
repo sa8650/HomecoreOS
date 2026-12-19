@@ -90,19 +90,23 @@ const USER_PREFERENCE_DEFS: Array<{
   },
 ];
 
-export function ActivityPage() {
+export function ActivityPage({ consoleScope = "home" }: { consoleScope?: "home" | "project" }) {
   const timezone = useEffectiveTimezone();
-  const initialCached = getCachedSnapshot<{ activity: ActivityItem[] }>("/api/activity");
+  const activityBase = consoleScope === "project" ? "/api/activity?console=project" : "/api/activity";
+  const initialCached = getCachedSnapshot<{ activity: ActivityItem[] }>(activityBase);
   const [items, setItems] = useState<ActivityItem[]>(() => initialCached?.activity ?? []);
   const [category, setCategory] = useState("all");
   const [loading, setLoading] = useState(!initialCached);
   const [error, setError] = useState<string | null>(null);
   const loadSeqRef = useRef(0);
 
-  async function load(cat: string) {
+  const load = useCallback(async (cat: string) => {
     const seq = ++loadSeqRef.current;
-    const qs = cat === "all" ? "" : `?category=${encodeURIComponent(cat)}`;
-    const url = `/api/activity${qs}`;
+    const params = new URLSearchParams();
+    if (consoleScope === "project") params.set("console", "project");
+    if (cat !== "all") params.set("category", cat);
+    const query = params.toString();
+    const url = query ? `/api/activity?${query}` : "/api/activity";
     const snap = getCachedSnapshot<{ activity: ActivityItem[] }>(url);
     if (snap) {
       setItems(snap.activity);
@@ -125,11 +129,11 @@ export function ActivityPage() {
         setLoading(false);
       }
     }
-  }
+  }, [consoleScope]);
 
   useEffect(() => {
     void load(category);
-  }, [category]);
+  }, [category, load]);
 
   // New activity rows arrive with the same real-time events that drive the
   // pages that produced them.
@@ -144,7 +148,9 @@ export function ActivityPage() {
       <PageHeader
         eyebrow="Audit Trail"
         title="Activity Log"
-        description={`Real audit events across pairing, switches, firmware, and security (${timezone}).`}
+        description={consoleScope === "project"
+          ? `Project setup, pairing, board firmware, and operational events (${timezone}).`
+          : `Real audit events across pairing, switches, firmware, and security (${timezone}).`}
         actions={
           <Select value={category} onValueChange={setCategory}>
             <SelectTrigger aria-label="Filter category" size="sm" className="w-44">
@@ -152,15 +158,27 @@ export function ActivityPage() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All Categories</SelectItem>
-              <SelectItem value="controller">Controller</SelectItem>
-              <SelectItem value="pairing">Pairing</SelectItem>
-              <SelectItem value="switch">Switches</SelectItem>
-              <SelectItem value="device">Devices</SelectItem>
-              <SelectItem value="sensor">Sensors</SelectItem>
-              <SelectItem value="firmware">Firmware</SelectItem>
-              <SelectItem value="automation">Automation</SelectItem>
-              <SelectItem value="staff">Staff</SelectItem>
-              <SelectItem value="security">Security</SelectItem>
+              {consoleScope === "project" ? (
+                <>
+                  <SelectItem value="project">Project</SelectItem>
+                  <SelectItem value="pairing">Pairing</SelectItem>
+                  <SelectItem value="firmware">Firmware</SelectItem>
+                  <SelectItem value="controller">Board Connectivity</SelectItem>
+                  <SelectItem value="security">Security</SelectItem>
+                </>
+              ) : (
+                <>
+                  <SelectItem value="controller">Controller</SelectItem>
+                  <SelectItem value="pairing">Pairing</SelectItem>
+                  <SelectItem value="switch">Switches</SelectItem>
+                  <SelectItem value="device">Devices</SelectItem>
+                  <SelectItem value="sensor">Sensors</SelectItem>
+                  <SelectItem value="firmware">Firmware</SelectItem>
+                  <SelectItem value="automation">Automation</SelectItem>
+                  <SelectItem value="staff">Staff</SelectItem>
+                  <SelectItem value="security">Security</SelectItem>
+                </>
+              )}
             </SelectContent>
           </Select>
         }
@@ -176,8 +194,10 @@ export function ActivityPage() {
         <EmptyStatePanel
           icon={<RiHistoryLine />}
           tone="neutral"
-          title="No activity events recorded yet"
-          description="Controller pairings, switch changes, automations, firmware flashes, and security events appear here."
+          title={consoleScope === "project" ? "No project activity recorded yet" : "No activity events recorded yet"}
+          description={consoleScope === "project"
+            ? "Project setup, board pairing, firmware updates, and project operations will appear here."
+            : "Controller pairings, switch changes, automations, firmware flashes, and security events appear here."}
         />
       ) : (
         <Card className="overflow-hidden py-0">

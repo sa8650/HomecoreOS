@@ -89,9 +89,11 @@ function SeverityGlyph({ severity }: { severity: NotificationItem["severity"] })
 
 export function NotificationsPage({
   scope,
+  consoleScope = "home",
   onNavigate,
 }: {
   scope: "user" | "admin";
+  consoleScope?: "home" | "project";
   onNavigate: (path: string) => void;
 }) {
   const timezone = useEffectiveTimezone();
@@ -103,6 +105,7 @@ export function NotificationsPage({
   const [error, setError] = useState<string | null>(null);
 
   const apiBase = scope === "admin" ? "/api/admin/notifications" : "/api/notifications";
+  const scopeQuery = scope === "user" && consoleScope === "project" ? "?console=project" : "";
   const categories = scope === "admin" ? ADMIN_CATEGORIES : USER_CATEGORIES;
 
   const load = useCallback(async (force = false) => {
@@ -110,6 +113,7 @@ export function NotificationsPage({
       limit: "60",
       status: unreadOnly ? "unread" : "all",
     });
+    if (scope === "user" && consoleScope === "project") qs.set("console", "project");
     if (category !== "all") qs.set("category", category);
     const url = `${apiBase}?${qs.toString()}`;
     const cached = !force
@@ -135,7 +139,7 @@ export function NotificationsPage({
     } finally {
       setLoading(false);
     }
-  }, [apiBase, category, unreadOnly]);
+  }, [apiBase, category, consoleScope, scope, unreadOnly]);
 
   useEffect(() => {
     void load();
@@ -154,7 +158,7 @@ export function NotificationsPage({
     );
     setUnreadCount(nextCount);
     try {
-      await apiFetch(`${apiBase}/${item.id}/${nextRead ? "read" : "unread"}`, {
+      await apiFetch(`${apiBase}/${item.id}/${nextRead ? "read" : "unread"}${scopeQuery}`, {
         method: "POST",
       });
       emitNotificationSync(scope, nextCount, "page");
@@ -169,7 +173,7 @@ export function NotificationsPage({
     setItems((prev) => prev.filter((n) => n.id !== id));
     if (wasUnread) setUnreadCount(nextCount);
     try {
-      await apiFetch(`${apiBase}/${id}`, { method: "DELETE" });
+      await apiFetch(`${apiBase}/${id}${scopeQuery}`, { method: "DELETE" });
       emitNotificationSync(scope, nextCount, "page");
       toast.success("Notification removed.");
     } catch (err) {
@@ -182,7 +186,7 @@ export function NotificationsPage({
     setItems((prev) => prev.map((n) => ({ ...n, is_read: true })));
     setUnreadCount(0);
     try {
-      await apiFetch(`${apiBase}/mark-all-read`, { method: "POST" });
+      await apiFetch(`${apiBase}/mark-all-read${scopeQuery}`, { method: "POST" });
       emitNotificationSync(scope, 0, "page");
       toast.success("All notifications marked as read.");
     } catch (err) {
@@ -195,7 +199,7 @@ export function NotificationsPage({
     setItems([]);
     setUnreadCount(0);
     try {
-      await apiFetch(`${apiBase}/clear`, { method: "POST" });
+      await apiFetch(`${apiBase}/clear${scopeQuery}`, { method: "POST" });
       emitNotificationSync(scope, 0, "page");
       toast.success("Cleared all notifications.");
     } catch (err) {

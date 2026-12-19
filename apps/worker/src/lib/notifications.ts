@@ -529,6 +529,49 @@ function applyUserVisibilityAndState(
   return visible;
 }
 
+type UserConsoleScope = "home" | "project";
+
+function notificationBoardInstanceId(notification: NotificationRow): string | null {
+  const metadata = notification.metadata ?? {};
+  for (const key of ["boardInstanceId", "controllerId", "boardId"]) {
+    const value = metadata[key];
+    if (typeof value === "string" && value) return value;
+  }
+  return null;
+}
+
+async function filterNotificationsForConsole(
+  db: DbClient,
+  notifications: NotificationRow[],
+  accountId: string | null,
+  consoleScope?: UserConsoleScope
+): Promise<NotificationRow[]> {
+  if (!consoleScope || !accountId || notifications.length === 0) return notifications;
+  const boardIds = Array.from(new Set(notifications.map(notificationBoardInstanceId).filter((id): id is string => Boolean(id))));
+  const { data } = boardIds.length
+    ? await db
+        .from("board_instances")
+        .select("id,board_purpose")
+        .eq("account_id", accountId)
+        .in("id", boardIds)
+    : { data: [] };
+  const purposes = new Map(
+    ((data ?? []) as Array<{ id: string; board_purpose?: string | null }>).map((board) => [
+      board.id,
+      board.board_purpose ?? "smart_home",
+    ])
+  );
+  return notifications.filter((notification) => {
+    const boardId = notificationBoardInstanceId(notification);
+    const purpose = boardId ? purposes.get(boardId) : undefined;
+    const projectEvent =
+      purpose === "project" ||
+      notification.category === "project" ||
+      notification.event_key.startsWith("project.");
+    return consoleScope === "project" ? projectEvent : !projectEvent;
+  });
+}
+
 export async function loadVisibleNotificationsForUser(
   db: DbClient,
   params: {
@@ -539,6 +582,7 @@ export async function loadVisibleNotificationsForUser(
     category?: string;
     limit?: number;
     offset?: number;
+    consoleScope?: UserConsoleScope;
   }
 ): Promise<{ notifications: NotificationRow[]; unreadCount: number }> {
   const limit = Math.min(500, Math.max(1, params.limit ?? 50));
@@ -565,13 +609,17 @@ export async function loadVisibleNotificationsForUser(
     prefs as unknown as Record<string, boolean>,
     stateMap
   );
+  const scopedVisible =
+    params.scope === "user"
+      ? await filterNotificationsForConsole(db, visible, params.accountId, params.consoleScope)
+      : visible;
 
-  const unreadCount = visible.reduce((acc, n) => acc + (n.is_read ? 0 : 1), 0);
+  const unreadCount = scopedVisible.reduce((acc, n) => acc + (n.is_read ? 0 : 1), 0);
 
   const status = (params.status ?? "all").toLowerCase();
   const category = (params.category ?? "all").toLowerCase();
 
-  const filtered = visible.filter((n) => {
+  const filtered = scopedVisible.filter((n) => {
     if (status === "unread" && n.is_read) return false;
     if (status === "read" && !n.is_read) return false;
     if (category && category !== "all" && n.category.toLowerCase() !== category) {
@@ -608,6 +656,7 @@ export async function setNotificationReadStateForUser(
     accountId: string | null;
     notificationId: string;
     isRead: boolean;
+    consoleScope?: UserConsoleScope;
   }
 ): Promise<NotificationRow | null> {
   let query = db
@@ -627,6 +676,13 @@ export async function setNotificationReadStateForUser(
   const { data } = await query.maybeSingle();
   if (!data) return null;
   const row = data as NotificationRow;
+  if (
+    params.scope === "user" &&
+    params.consoleScope &&
+    (await filterNotificationsForConsole(db, [row], params.accountId, params.consoleScope)).length === 0
+  ) {
+    return null;
+  }
 
   const existingStates = await fetchUserNotificationStates(db, params.userId, [row.id]);
   if (existingStates.get(row.id)?.cleared_at) {
@@ -678,12 +734,14 @@ export async function markAllNotificationsReadForUser(
     scope: NotificationScope;
     userId: string;
     accountId: string | null;
+    consoleScope?: UserConsoleScope;
   }
 ): Promise<void> {
   const { notifications } = await loadVisibleNotificationsForUser(db, {
     scope: params.scope,
     userId: params.userId,
     accountId: params.accountId,
+    consoleScope: params.consoleScope,
     status: "unread",
     limit: 500,
     offset: 0,
@@ -725,6 +783,7 @@ export async function clearNotificationForUser(
     userId: string;
     accountId: string | null;
     notificationId: string;
+    consoleScope?: UserConsoleScope;
   }
 ): Promise<boolean> {
   let query = db
@@ -744,6 +803,13 @@ export async function clearNotificationForUser(
   const { data } = await query.maybeSingle();
   if (!data) return false;
   const row = data as NotificationRow;
+  if (
+    params.scope === "user" &&
+    params.consoleScope &&
+    (await filterNotificationsForConsole(db, [row], params.accountId, params.consoleScope)).length === 0
+  ) {
+    return false;
+  }
 
   const existingStates = await fetchUserNotificationStates(db, params.userId, [row.id]);
   if (existingStates.get(row.id)?.cleared_at) {
@@ -789,12 +855,14 @@ export async function clearAllNotificationsForUser(
     scope: NotificationScope;
     userId: string;
     accountId: string | null;
+    consoleScope?: UserConsoleScope;
   }
 ): Promise<void> {
   const { notifications } = await loadVisibleNotificationsForUser(db, {
     scope: params.scope,
     userId: params.userId,
     accountId: params.accountId,
+    consoleScope: params.consoleScope,
     limit: 500,
     offset: 0,
   });

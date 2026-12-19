@@ -24,6 +24,7 @@ export function createUserNotificationRoutes() {
     const db = c.get("db");
     const status = (c.req.query("status") ?? "all").toLowerCase();
     const category = (c.req.query("category") ?? "all").toLowerCase();
+    const consoleScope = c.req.query("console") === "project" ? "project" : "home";
     const limit = Math.min(100, Math.max(1, Number(c.req.query("limit") ?? 50)));
     const offset = Math.max(0, Number(c.req.query("offset") ?? 0));
 
@@ -38,6 +39,7 @@ export function createUserNotificationRoutes() {
       accountId: auth.accountId,
       status,
       category,
+      consoleScope,
       limit,
       offset,
     });
@@ -48,11 +50,13 @@ export function createUserNotificationRoutes() {
   app.get("/unread-count", async (c) => {
     const auth = c.get("userAuth")!;
     const db = c.get("db");
+    const consoleScope = c.req.query("console") === "project" ? "project" : "home";
 
     const { unreadCount } = await loadVisibleNotificationsForUser(db, {
       scope: "user",
       userId: auth.userId,
       accountId: auth.accountId,
+      consoleScope,
       limit: 1,
       offset: 0,
     });
@@ -71,6 +75,7 @@ export function createUserNotificationRoutes() {
       accountId: auth.accountId,
       notificationId: id,
       isRead: true,
+      consoleScope: c.req.query("console") === "project" ? "project" : "home",
     });
 
     if (!updated) return c.json({ error: "Notification not found." }, 404);
@@ -88,6 +93,7 @@ export function createUserNotificationRoutes() {
       accountId: auth.accountId,
       notificationId: id,
       isRead: false,
+      consoleScope: c.req.query("console") === "project" ? "project" : "home",
     });
 
     if (!updated) return c.json({ error: "Notification not found." }, 404);
@@ -102,6 +108,7 @@ export function createUserNotificationRoutes() {
       scope: "user",
       userId: auth.userId,
       accountId: auth.accountId,
+      consoleScope: c.req.query("console") === "project" ? "project" : "home",
     });
 
     return c.json({ ok: true, unreadCount: 0 });
@@ -115,6 +122,7 @@ export function createUserNotificationRoutes() {
       scope: "user",
       userId: auth.userId,
       accountId: auth.accountId,
+      consoleScope: c.req.query("console") === "project" ? "project" : "home",
     });
 
     return c.json({ ok: true, unreadCount: 0 });
@@ -130,6 +138,7 @@ export function createUserNotificationRoutes() {
       userId: auth.userId,
       accountId: auth.accountId,
       notificationId: id,
+      consoleScope: c.req.query("console") === "project" ? "project" : "home",
     });
 
     if (!cleared) return c.json({ error: "Notification not found." }, 404);

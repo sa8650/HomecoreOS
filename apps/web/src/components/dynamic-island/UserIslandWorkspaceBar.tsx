@@ -10,6 +10,7 @@ export type { IslandNavRoute };
 
 export function UserIslandWorkspaceBar({
   userSession,
+  consoleScope = "home",
   routes,
   activeRouteId,
   themeMode,
@@ -22,6 +23,7 @@ export function UserIslandWorkspaceBar({
   onToggleSidebar,
 }: {
   userSession: UserSessionData;
+  consoleScope?: "home" | "project";
   routes: IslandNavRoute[];
   activeRouteId: string;
   themeMode: "light" | "dark";
@@ -44,6 +46,7 @@ export function UserIslandWorkspaceBar({
       sidebarHidden={sidebarHidden}
       onToggleSidebar={onToggleSidebar}
       notificationScope="user"
+      notificationConsoleScope={consoleScope}
       faceAriaLabel="Open workspace quick bar"
       actionsAriaLabel="Customer workspace quick bar"
       launcherTitle="Quick Navigation"

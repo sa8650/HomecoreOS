@@ -384,7 +384,7 @@ export function AttendlyWorkspacePage({
     }
     try {
       const res = await apiFetch<{ history?: FirmwareUpdateHistoryItem[] }>(
-        "/api/firmware/updates"
+        "/api/firmware/updates?boardPurpose=project"
       );
       setBoardOtaHistory(
         (res.history ?? []).filter((h) => h.board_instance_id === boardId).slice(0, 5)

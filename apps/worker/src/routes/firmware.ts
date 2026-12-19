@@ -482,6 +482,8 @@ export function createFirmwareRoutes() {
   app.get("/updates", async (c) => {
     const auth = c.get("userAuth")!;
     const db = c.get("db");
+    const purposeParam = (c.req.query("boardPurpose") ?? "").trim().toLowerCase();
+    const requestedPurpose = purposeParam === "project" ? "project" : "smart_home";
 
     const [ctrlRes, relRes, catRes, customRes, histRes] = await Promise.all([
       db
@@ -521,7 +523,11 @@ export function createFirmwareRoutes() {
         .limit(50),
     ]);
 
-    const controllers = (ctrlRes.data ?? []) as ControllerCompatRow[];
+    const allControllers = (ctrlRes.data ?? []) as ControllerCompatRow[];
+    const controllers = allControllers.filter(
+      (ctrl) => (ctrl.board_purpose ?? "smart_home") === requestedPurpose
+    );
+    const controllerIds = new Set(controllers.map((ctrl) => ctrl.id));
     const otaReleases = (relRes.data ?? []) as ReleaseRow[];
     const catalogById = new Map(
       ((catRes.data ?? []) as CompatBoardRecord[]).map((b) => [
@@ -536,7 +542,7 @@ export function createFirmwareRoutes() {
       ])
     );
 
-    const historyRows = (histRes.data ?? []) as Array<{
+    const allHistoryRows = (histRes.data ?? []) as Array<{
       id: string;
       board_instance_id: string;
       release_id: string;
@@ -549,6 +555,9 @@ export function createFirmwareRoutes() {
       started_at: string;
       completed_at: string | null;
     }>;
+    const historyRows = allHistoryRows.filter((row) =>
+      controllerIds.has(row.board_instance_id)
+    );
 
     const staleCutoffMs = Date.now() - 15 * 60_000;
     const staleIds: string[] = [];
@@ -776,13 +785,26 @@ export function createFirmwareRoutes() {
   app.get("/ota/history", async (c) => {
     const auth = c.get("userAuth")!;
     const db = c.get("db");
-    const { data } = await db
-      .from("firmware_update_history")
-      .select("*")
-      .eq("account_id", auth.accountId)
-      .order("started_at", { ascending: false })
-      .limit(50);
-    return c.json({ history: data ?? [] });
+    const purposeParam = (c.req.query("boardPurpose") ?? "").trim().toLowerCase();
+    const requestedPurpose = purposeParam === "project" ? "project" : "smart_home";
+    const [{ data }, boardsRes] = await Promise.all([
+      db
+        .from("firmware_update_history")
+        .select("*")
+        .eq("account_id", auth.accountId)
+        .order("started_at", { ascending: false })
+        .limit(100),
+      db
+        .from("board_instances")
+        .select("id")
+        .eq("account_id", auth.accountId)
+        .eq("board_purpose", requestedPurpose),
+    ]);
+    const boardIds = new Set(((boardsRes.data ?? []) as Array<{ id: string }>).map((board) => board.id));
+    const history = ((data ?? []) as Array<{ board_instance_id: string }>)
+      .filter((row) => boardIds.has(row.board_instance_id))
+      .slice(0, 50);
+    return c.json({ history });
   });
 
   app.post(
