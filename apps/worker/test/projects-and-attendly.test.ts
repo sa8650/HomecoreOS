@@ -1351,4 +1351,58 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
     expect(switchedAssign.rows[0]?.board_profile_id).toBe(s3DevkitId);
     expect(switchedAssign.rows[0]?.board_slug).toBe("esp32-s3-devkitc-1-n16r8");
   });
+
+  it("keeps project notifications and activity within the project console feed", async () => {
+    const projectActivity = `project console activity ${Date.now()}`;
+    const homeActivity = `home console activity ${Date.now()}`;
+    const projectNotification = `project console alert ${Date.now()}`;
+    const homeNotification = `home console alert ${Date.now()}`;
+
+    await dbHarness.pg.query(
+      `INSERT INTO public.activity_logs (account_id, board_instance_id, category, action, summary)
+       VALUES ($1, $2, 'firmware', 'firmware.project_test', $3),
+              ($1, NULL, 'account', 'account.home_test', $4)`,
+      [accountId, primaryBoardId, projectActivity, homeActivity]
+    );
+    await dbHarness.pg.query(
+      `INSERT INTO public.notifications
+        (scope, account_id, category, event_key, preference_key, severity, title, message, metadata)
+       VALUES ('user', $1, 'firmware', 'firmware.install_result', 'firmware_install_results', 'info', $2, $2, $3::jsonb),
+              ('user', $1, 'security', 'security.home_test', 'security_events', 'info', $4, $4, '{}'::jsonb)`,
+      [accountId, projectNotification, JSON.stringify({ boardInstanceId: primaryBoardId }), homeNotification]
+    );
+
+    const projectActivityRes = await req("/api/activity?console=project", {
+      headers: { Cookie: ownerCookie },
+    });
+    const projectActivityBody = (await projectActivityRes.json()) as {
+      activity: Array<{ summary: string }>;
+    };
+    expect(projectActivityBody.activity.some((row) => row.summary === projectActivity)).toBe(true);
+    expect(projectActivityBody.activity.some((row) => row.summary === homeActivity)).toBe(false);
+
+    const homeActivityRes = await req("/api/activity?console=home", {
+      headers: { Cookie: ownerCookie },
+    });
+    const homeActivityBody = (await homeActivityRes.json()) as {
+      activity: Array<{ summary: string }>;
+    };
+    expect(homeActivityBody.activity.some((row) => row.summary === homeActivity)).toBe(true);
+    expect(homeActivityBody.activity.some((row) => row.summary === projectActivity)).toBe(false);
+
+    const [projectNotificationsRes, homeNotificationsRes] = await Promise.all([
+      req("/api/notifications?console=project", { headers: { Cookie: ownerCookie } }),
+      req("/api/notifications?console=home", { headers: { Cookie: ownerCookie } }),
+    ]);
+    const projectNotifications = (await projectNotificationsRes.json()) as {
+      notifications: Array<{ title: string }>;
+    };
+    const homeNotifications = (await homeNotificationsRes.json()) as {
+      notifications: Array<{ title: string }>;
+    };
+    expect(projectNotifications.notifications.some((row) => row.title === projectNotification)).toBe(true);
+    expect(projectNotifications.notifications.some((row) => row.title === homeNotification)).toBe(false);
+    expect(homeNotifications.notifications.some((row) => row.title === homeNotification)).toBe(true);
+    expect(homeNotifications.notifications.some((row) => row.title === projectNotification)).toBe(false);
+  });
 });

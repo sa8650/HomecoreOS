@@ -44,6 +44,7 @@ export interface IslandWorkspaceBarProps {
   onToggleSidebar: () => void;
   /** Which notification feed to subscribe to. */
   notificationScope: "user" | "admin";
+  notificationConsoleScope?: "home" | "project";
   faceAriaLabel: string;
   actionsAriaLabel: string;
   launcherTitle: string;
@@ -73,6 +74,7 @@ export function IslandWorkspaceBar({
   sidebarHidden,
   onToggleSidebar,
   notificationScope,
+  notificationConsoleScope = "home",
   faceAriaLabel,
   actionsAriaLabel,
   launcherTitle,
@@ -92,7 +94,7 @@ export function IslandWorkspaceBar({
     markReadAndOpen,
     dismiss,
     markAllRead,
-  } = useNotificationFeed(notificationScope, onNavigate);
+  } = useNotificationFeed(notificationScope, onNavigate, notificationConsoleScope);
 
   const closeAll = () => {
     setActivePanel(null);

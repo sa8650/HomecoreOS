@@ -341,7 +341,7 @@ describe("Attendly workspace: enrollment and card lifecycle UI", () => {
       if (url.includes("/api/firmware/releases")) {
         return jsonResponse({ releases: overrides.releases ?? [] });
       }
-      if (url.endsWith("/api/firmware/updates")) {
+      if (url.startsWith("/api/firmware/updates")) {
         return jsonResponse({ history: overrides.otaHistory ?? [] });
       }
       if (url.includes("/api/firmware/ota/") && url.endsWith("/cancel") && method === "POST") {

@@ -74,14 +74,23 @@ import type {
 export function FirmwarePage({
   canManage,
   onNavigate,
+  consoleScope = "home",
 }: {
   canManage: boolean;
   onNavigate: (path: string) => void;
+  consoleScope?: "home" | "project";
 }) {
   const timezone = useEffectiveTimezone();
-  const cachedRel = getCachedSnapshot<{ releases: FirmwareReleaseItem[] }>(
-    "/api/firmware/releases"
-  );
+  const releaseUrl = consoleScope === "project"
+    ? "/api/firmware/releases?firmwareFamily=homecoreos-access"
+    : "/api/firmware/releases";
+  const updatesUrl = consoleScope === "project"
+    ? "/api/firmware/updates?boardPurpose=project"
+    : "/api/firmware/updates";
+  const historyUrl = consoleScope === "project"
+    ? "/api/firmware/ota/history?boardPurpose=project"
+    : "/api/firmware/ota/history";
+  const cachedRel = getCachedSnapshot<{ releases: FirmwareReleaseItem[] }>(releaseUrl);
   const [activeTab, setActiveTab] = useState<"firmware" | "updates">("firmware");
   const [releases, setReleases] = useState<FirmwareReleaseItem[]>(
     () => cachedRel?.releases ?? []
@@ -108,7 +117,7 @@ export function FirmwarePage({
   const [firmwareDownloadsEnabled, setFirmwareDownloadsEnabled] = useState(true);
 
   const load = useCallback(async (force = false) => {
-    if (!getCachedSnapshot("/api/firmware/releases")) {
+    if (!getCachedSnapshot(releaseUrl)) {
       setLoading(true);
     }
     try {
@@ -116,7 +125,7 @@ export function FirmwarePage({
         cachedGet<{
           releases: FirmwareReleaseItem[];
           firmwareDownloadsEnabled?: boolean;
-        }>("/api/firmware/releases", {
+        }>(releaseUrl, {
           ttlMs: 60_000,
           force,
         }),
@@ -135,10 +144,8 @@ export function FirmwarePage({
         cachedGet<{
           applicableUpdates: ApplicableFirmwareUpdateItem[];
           history: FirmwareUpdateHistoryItem[];
-        }>("/api/firmware/updates", { ttlMs: 15_000, force }).catch(async () => {
-          const hist = await apiFetch<{ history: FirmwareUpdateHistoryItem[] }>(
-            "/api/firmware/ota/history"
-          );
+        }>(updatesUrl, { ttlMs: 15_000, force }).catch(async () => {
+          const hist = await apiFetch<{ history: FirmwareUpdateHistoryItem[] }>(historyUrl);
           return {
             applicableUpdates: [] as ApplicableFirmwareUpdateItem[],
             history: hist.history,
@@ -146,18 +153,21 @@ export function FirmwarePage({
         }),
       ]);
 
-      setReleases(relRes.releases);
+      setReleases(Array.isArray(relRes.releases) ? relRes.releases : []);
       setFirmwareDownloadsEnabled(relRes.firmwareDownloadsEnabled ?? true);
-      setBoards([...catRes.boards, ...custRes.boards]);
-      setApplicableUpdates(updRes.applicableUpdates);
-      setHistory(updRes.history);
+      setBoards([
+        ...(Array.isArray(catRes.boards) ? catRes.boards : []),
+        ...(Array.isArray(custRes.boards) ? custRes.boards : []),
+      ]);
+      setApplicableUpdates(Array.isArray(updRes.applicableUpdates) ? updRes.applicableUpdates : []);
+      setHistory(Array.isArray(updRes.history) ? updRes.history : []);
 
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "Failed to load firmware.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [historyUrl, releaseUrl, updatesUrl]);
 
   useEffect(() => {
     void load();
@@ -178,7 +188,7 @@ export function FirmwarePage({
         const res = await apiFetch<{
           applicableUpdates: ApplicableFirmwareUpdateItem[];
           history: FirmwareUpdateHistoryItem[];
-        }>("/api/firmware/updates");
+        }>(updatesUrl);
         if (cancelled) return;
         invalidateApiCache("/api/firmware", "/api/board-instances");
         setApplicableUpdates(res.applicableUpdates);
@@ -269,7 +279,7 @@ export function FirmwarePage({
       unsubscribe();
       if (timer !== null) window.clearInterval(timer);
     };
-  }, [hasActiveOta, realtimeState]);
+  }, [hasActiveOta, realtimeState, updatesUrl]);
 
   async function handleStartOta(boardInstanceId: string, releaseId: string) {
     setOtaBusyControllerId(boardInstanceId);
@@ -408,8 +418,10 @@ export function FirmwarePage({
       <PageHeroHeader
         tone="red"
         ariaLabel="Firmware Header"
-        title="Firmware & Updates"
-        subtitle={
+        title={consoleScope === "project" ? "Board Firmware & Updates" : "Firmware & Updates"}
+        subtitle={consoleScope === "project" ? (
+          "Browse verified HomecoreOS-Access releases and deploy OTA updates to project boards."
+        ) : (
           <>
             Download verified{" "}
             <span className="font-medium text-foreground/85">
@@ -422,7 +434,7 @@ export function FirmwarePage({
             </span>{" "}
             to paired household controllers
           </>
-        }
+        )}
         leftIcons={FIRMWARE_HERO_ICONS.left}
         rightIcons={FIRMWARE_HERO_ICONS.right}
         searchValue={search}

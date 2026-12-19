@@ -2,6 +2,7 @@ import { memo, useEffect, useState, type ReactNode } from "react";
 import {
   RiCloseLine,
   RiLogoutBoxRLine,
+  RiArrowLeftRightLine,
   RiMenuLine,
   RiSidebarFoldLine,
 } from "@remixicon/react";
@@ -65,6 +66,7 @@ export const ConsoleShell = memo(function ConsoleShell({
   userEmail,
   userName,
   onSignOut,
+  switchConsole,
   themeMode,
   onToggleTheme,
   children,
@@ -74,6 +76,7 @@ export const ConsoleShell = memo(function ConsoleShell({
   navItems: NavItem[];
   activeNav: string;
   onSelectNav: (id: string) => void;
+  switchConsole?: { label: string; onSwitch: () => void };
   headerActions?: ReactNode;
   headerNotifications?: ReactNode;
   floatingBar?: (controls: SidebarControls) => ReactNode;
@@ -189,6 +192,20 @@ export const ConsoleShell = memo(function ConsoleShell({
             );
           })}
         </nav>
+        {switchConsole && (
+          <div className="border-t border-sidebar-border pt-3">
+            <Button
+              type="button"
+              variant="outline"
+              className="w-full justify-start gap-2.5 bg-background/70 text-xs"
+              data-testid="console-switch-button"
+              onClick={switchConsole.onSwitch}
+            >
+              <RiArrowLeftRightLine className="size-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">{switchConsole.label}</span>
+            </Button>
+          </div>
+        )}
       </div>
 
       <div className="space-y-3 pt-4">

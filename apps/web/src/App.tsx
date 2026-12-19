@@ -195,14 +195,20 @@ const USER_ROUTES: RouteNavDef[] = [
   { id: "switches", label: "Switches", path: "/switches", icon: <RiToggleLine className="size-4" /> },
   { id: "sensors", label: "Sensors", path: "/sensors", icon: <RiSensorLine className="size-4" /> },
   { id: "my-boards", label: "My Boards", path: "/my-boards", icon: <RiCpuLine className="size-4" /> },
-  { id: "projects", label: "Projects", path: "/projects", icon: <RiRfidLine className="size-4" /> },
   { id: "board-library", label: "Board Library", path: "/board-library", icon: <RiStackLine className="size-4" /> },
   { id: "planner", label: "Smart Home Planner", path: "/planner", icon: <RiHomeGearLine className="size-4" /> },
   { id: "automations", label: "Automation", path: "/automations", icon: <RiFlashlightLine className="size-4" /> },
   { id: "firmware", label: "Firmware & Updates", path: "/firmware", icon: <RiHardDrive2Line className="size-4" /> },
   { id: "notifications", label: "Notifications", path: "/notifications", icon: <RiNotification3Line className="size-4" /> },
-  { id: "activity", label: "Activity", path: "/activity", icon: <RiHistoryLine className="size-4" /> },
+  { id: "activity", label: "Activity Log", path: "/activity", icon: <RiHistoryLine className="size-4" /> },
   { id: "settings", label: "User Settings", path: "/settings", icon: <RiSettings3Line className="size-4" /> },
+];
+
+const PROJECT_ROUTES: RouteNavDef[] = [
+  { id: "projects", label: "Projects", path: "/projects", icon: <RiRfidLine className="size-4" /> },
+  { id: "project-firmware", label: "Board Firmware & Updates", path: "/project-firmware", icon: <RiHardDrive2Line className="size-4" /> },
+  { id: "project-notifications", label: "Notifications", path: "/project-notifications", icon: <RiNotification3Line className="size-4" /> },
+  { id: "project-activity", label: "Activity Log", path: "/project-activity", icon: <RiHistoryLine className="size-4" /> },
 ];
 
 const ADMIN_ROUTES: RouteNavDef[] = [
@@ -237,6 +243,12 @@ export function App() {
   const sessionLoadSeqRef = useRef(0);
 
   const isAdminArea = path.startsWith("/admin");
+  const isProjectArea =
+    path === "/projects" ||
+    path.startsWith("/projects/") ||
+    path === "/project-firmware" ||
+    path === "/project-notifications" ||
+    path === "/project-activity";
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", themeMode === "dark");
@@ -534,21 +546,25 @@ export function App() {
     userSession.platformDefaultTimezone ??
     "UTC";
 
-  const activeUserRoute =
+  const activeUserRoute = USER_ROUTES.find((r) => r.path === path) ?? USER_ROUTES[0]!;
+  const activeProjectRoute =
     (path === "/projects" || path.startsWith("/projects/")
-      ? USER_ROUTES.find((r) => r.id === "projects")
-      : USER_ROUTES.find((r) => r.path === path)) ?? USER_ROUTES[0]!;
+      ? PROJECT_ROUTES[0]
+      : PROJECT_ROUTES.find((r) => r.path === path)) ?? PROJECT_ROUTES[0]!;
 
-  const renderUserPage = () => {
-    if (!isAccountActive && path !== "/settings") {
-      return (
-        <UserSettingsPage
-          session={userSession}
-          onSessionRefresh={loadCurrentSession}
-        />
-      );
+  const renderProjectPage = () => {
+    if (!isAccountActive) {
+      return <UserSettingsPage session={userSession} onSessionRefresh={loadCurrentSession} />;
     }
-
+    if (path === "/project-firmware") {
+      return <FirmwarePage canManage={canManage} onNavigate={navigate} consoleScope="project" />;
+    }
+    if (path === "/project-notifications") {
+      return <NotificationsPage scope="user" consoleScope="project" onNavigate={navigate} />;
+    }
+    if (path === "/project-activity") {
+      return <ActivityPage consoleScope="project" />;
+    }
     if (path === "/projects") {
       return <ProjectsHubPage canManage={canManage} onNavigate={navigate} />;
     }
@@ -579,6 +595,18 @@ export function App() {
           projectId={projectWorkspaceMatch[1]!}
           canManage={canManage}
           onNavigate={navigate}
+        />
+      );
+    }
+    return <ProjectsHubPage canManage={canManage} onNavigate={navigate} />;
+  };
+
+  const renderUserPage = () => {
+    if (!isAccountActive && path !== "/settings") {
+      return (
+        <UserSettingsPage
+          session={userSession}
+          onSessionRefresh={loadCurrentSession}
         />
       );
     }
@@ -645,18 +673,25 @@ export function App() {
         <RealtimeProvider accountId={userSession.account.id}>
           <SensorThresholdAlertPopup />
         <ConsoleShell
-          consoleTitle={userSession.account.name}
-          navItems={USER_ROUTES}
-          activeNav={activeUserRoute.id}
+          consoleTitle={isProjectArea ? "Smart Things Project" : userSession.account.name}
+          consoleBadge={isProjectArea ? "PROJECT CONSOLE" : "SMART HOME"}
+          navItems={isProjectArea ? PROJECT_ROUTES : USER_ROUTES}
+          activeNav={isProjectArea ? activeProjectRoute.id : activeUserRoute.id}
           onSelectNav={(id) => {
-            const target = USER_ROUTES.find((r) => r.id === id);
+            const routes = isProjectArea ? PROJECT_ROUTES : USER_ROUTES;
+            const target = routes.find((r) => r.id === id);
             if (target) navigate(target.path);
+          }}
+          switchConsole={{
+            label: isProjectArea ? "Switch to Smart Home" : "Switch to Smart Things Project",
+            onSwitch: () => navigate(isProjectArea ? "/" : "/projects"),
           }}
           floatingBar={({ openMobileNav, sidebarHidden, toggleSidebar }) => (
             <UserIslandWorkspaceBar
               userSession={userSession}
-              routes={USER_ROUTES}
-              activeRouteId={activeUserRoute.id}
+              consoleScope={isProjectArea ? "project" : "home"}
+              routes={isProjectArea ? PROJECT_ROUTES : USER_ROUTES}
+              activeRouteId={isProjectArea ? activeProjectRoute.id : activeUserRoute.id}
               themeMode={themeMode}
               onToggleTheme={toggleTheme}
               onNavigate={navigate}
@@ -684,7 +719,7 @@ export function App() {
             </StatusAlert>
           )}
           <Suspense fallback={<RouteLoadingFallback />}>
-            {renderUserPage()}
+            {isProjectArea ? renderProjectPage() : renderUserPage()}
           </Suspense>
         </ConsoleShell>
         </RealtimeProvider>

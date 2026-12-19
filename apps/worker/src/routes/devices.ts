@@ -2034,21 +2034,35 @@ export function createDeviceRoutes() {
     const auth = c.get("userAuth")!;
     const db = c.get("db");
     const category = c.req.query("category");
+    const consoleScope = c.req.query("console") === "project" ? "project" : "home";
     const limit = Math.min(100, Math.max(1, Number(c.req.query("limit") ?? 50)));
 
-    let query = db
-      .from("activity_logs")
-      .select("*")
-      .eq("account_id", auth.accountId)
-      .order("created_at", { ascending: false })
-      .limit(limit);
+    const [activityRes, projectBoardsRes] = await Promise.all([
+      db
+        .from("activity_logs")
+        .select("*")
+        .eq("account_id", auth.accountId)
+        .order("created_at", { ascending: false })
+        .limit(500),
+      db
+        .from("board_instances")
+        .select("id")
+        .eq("account_id", auth.accountId)
+        .eq("board_purpose", "project"),
+    ]);
+    const projectBoardIds = new Set(
+      ((projectBoardsRes.data ?? []) as Array<{ id: string }>).map((board) => board.id)
+    );
+    const activity = ((activityRes.data ?? []) as Array<Record<string, unknown>>)
+      .filter((item) => {
+        if (category && item.category !== category) return false;
+        const isProject = item.category === "project" ||
+          (typeof item.board_instance_id === "string" && projectBoardIds.has(item.board_instance_id));
+        return consoleScope === "project" ? isProject : !isProject;
+      })
+      .slice(0, limit);
 
-    if (category) {
-      query = query.eq("category", category);
-    }
-
-    const { data } = await query;
-    return c.json({ activity: data ?? [] });
+    return c.json({ activity });
   });
 
   return app;
