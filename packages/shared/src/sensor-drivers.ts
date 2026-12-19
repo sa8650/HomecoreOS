@@ -40,6 +40,7 @@ export const SENSOR_DRIVER_IDS = [
   "tmp117",
   "ld2410",
   "ld2450",
+  "hc_sr04",
   "veml7700",
   "sgp30",
   "water_leak",
@@ -137,6 +138,19 @@ export interface SensorResourcesConfig {
   model?: string;
   busId?: string | null;
   pins?: Partial<Record<SensorPinRole, number | null>>;
+  waterTank?: {
+    automaticMode: boolean;
+    shape: "vertical_cylinder" | "rectangular" | "horizontal_cylinder" | "custom_unknown";
+    capacityLiters?: number | null;
+    internalHeightMm?: number | null;
+    diameterMm?: number | null;
+    internalLengthMm?: number | null;
+    internalWidthMm?: number | null;
+    mountingOffsetMm?: number | null;
+    alertsEnabled: boolean;
+    lowWaterThresholdPct?: number | null;
+    highWaterThresholdPct?: number | null;
+  };
   i2cAddress?: string | null;
   inverted?: boolean;
 }
@@ -233,6 +247,13 @@ const RES_ADC: SensorDriverResourceDefinition = {
   requiredCapabilities: { adc: "adc" },
   sharing: "exclusive",
   notes: "ESP8266 has exactly one external analog input (A0).",
+};
+const RES_HC_SR04: SensorDriverResourceDefinition = {
+  bus: "gpio",
+  roles: ["gpio_out", "gpio_in"],
+  requiredCapabilities: { gpio_out: "digital_out", gpio_in: "digital_in" },
+  sharing: "exclusive",
+  notes: "Separate TRIG output and ECHO input. Use a divider/level shifter on the 5V ECHO signal; ESP32 GPIO is not 5V tolerant.",
 };
 const RES_GPIO_IN: SensorDriverResourceDefinition = {
   bus: "gpio",
@@ -658,6 +679,22 @@ const EXPANDED_SENSOR_DRIVER_REGISTRY: readonly SensorDriverDefinition[] = [
     limitations: "Detects presence of conductive path/water at the probe only. Calibration and probe corrosion affect reliability; not a flood-safety certified device.",
   }),
   physicalDriver({
+    id: "hc_sr04", category: "water", protocolFamily: "hc_sr04_ultrasonic", resources: RES_HC_SR04,
+    displayName: "HC-SR04 Water Tank Distance",
+    shortDescription: "Ultrasonic raw distance sensor for water-tank monitoring; calibration and volume are calculated by HomecoreOS.",
+    supportedModels: ["HC-SR04"],
+    supportedChipFamilies: ESP32_ONLY_CHIPS,
+    interface: "gpio_digital_in", interfaceLabel: "GPIO (TRIG + ECHO)",
+    requiredInterfaces: ["gpio"], requiredPinCapabilities: ["digital_in", "digital_out"], requiresBidirectionalGpio: false,
+    busConfig: { kind: "gpio", supportsSharedBus: false, minIntervalMs: 1000 },
+    idfComponents: ["driver/gpio", "esp_timer"],
+    resourceEstimate: { flashBytes: 1400, ramBytes: 96 },
+    measurements: ["distance_hc_sr04"],
+    defaultUnits: { distance_hc_sr04: "mm" },
+    kconfigFlag: "CONFIG_HOMECORE_DRIVER_HC_SR04",
+    limitations: "Raw distance only. HC-SR04 ECHO is 5V: use a voltage divider or level shifter to limit it to 3.3V before the ESP32 GPIO. Not supported on ESP8266.",
+  }),
+  physicalDriver({
     id: "water_level", category: "water", protocolFamily: "threshold_adc", resources: RES_ADC,
     displayName: "Water Level Sensor",
     shortDescription: "Analog conductive water-level strip read through an ADC input.",
@@ -981,6 +1018,7 @@ const EXPANDED_MEASUREMENT_SEMANTICS: Record<string, MeasurementSemantics> = {
   presence_ld2410: { name: "Presence (LD2410)", description: "Presence state from the LD2410 mmWave target data frame.", kind: "boolean" },
   motion_ld2410: { name: "Motion (LD2410)", description: "Moving-target state reported by the same LD2410 module.", kind: "boolean" },
   distance_ld2410: { name: "Target Distance (LD2410)", description: "Distance to the strongest detected target in centimetres." },
+  distance_hc_sr04: { name: "Water Tank Distance (HC-SR04)", description: "Raw ultrasonic distance from the sensor face to the water surface in millimeters; water-level interpretation is backend-derived." },
   presence_ld2450: { name: "Presence (LD2450, planned)", description: "Planned multi-target tracker; no compiled firmware support.", kind: "boolean" },
   light_veml7700: { name: "Ambient Light (VEML7700)", description: "Illuminance from the VEML7700 I2C sensor in lux." },
   tvoc_sgp30: { name: "TVOC (SGP30)", description: "Total VOC index in ppb; qualitative, not a safety measurement." },

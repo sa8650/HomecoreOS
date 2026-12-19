@@ -29,6 +29,17 @@ static void test_resolution_and_i2c_parsing(void) {
     assert(hc_sensor_resolve_driver("light", NULL) == HC_DRV_BH1750);
     assert(hc_sensor_resolve_driver("voltage", NULL) == HC_DRV_ADC_VOLTAGE);
     assert(hc_sensor_resolve_driver("unknown_sensor", NULL) == HC_DRV_NONE);
+    assert(hc_sensor_resolve_driver("distance_hc_sr04", NULL) == HC_DRV_HC_SR04);
+    assert(hc_sensor_resolve_driver("distance_hc_sr04", "hc_sr04") == HC_DRV_HC_SR04);
+    assert(strcmp(hc_sensor_driver_name(HC_DRV_HC_SR04), "hc_sr04") == 0);
+    assert(strcmp(hc_sensor_default_unit(HC_MEAS_DISTANCE_HC_SR04), "mm") == 0);
+    uint16_t distance_mm = 0;
+    assert(hc_sr04_echo_us_to_mm(1000, &distance_mm));
+    assert(distance_mm == 172);
+    assert(!hc_sr04_echo_us_to_mm(0, &distance_mm));
+    assert(!hc_sr04_echo_us_to_mm(25001, &distance_mm));
+    assert(!hc_sr04_echo_us_to_mm(100, &distance_mm));
+    assert(!hc_sr04_echo_us_to_mm(24000, &distance_mm));
 
     /* Explicit driver_id overrides sensor_type inference */
     assert(hc_sensor_resolve_driver("temperature", "dht22") == HC_DRV_DHT22);

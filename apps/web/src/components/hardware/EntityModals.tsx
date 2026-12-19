@@ -57,6 +57,31 @@ import type {
 const ROOM_NONE = "__none__";
 const MODULE_SEPARATE = "__separate__";
 
+type TankFormShape = "vertical_cylinder" | "rectangular" | "horizontal_cylinder" | "custom_unknown";
+type TankFormState = {
+  automaticMode: boolean; shape: TankFormShape; capacityLiters: string; internalHeightMm: string;
+  diameterMm: string; internalLengthMm: string; internalWidthMm: string; mountingOffsetMm: string;
+  alertsEnabled: boolean; lowWaterThresholdPct: string; highWaterThresholdPct: string;
+};
+const EMPTY_TANK_FORM: TankFormState = {
+  automaticMode: true, shape: "custom_unknown", capacityLiters: "", internalHeightMm: "",
+  diameterMm: "", internalLengthMm: "", internalWidthMm: "", mountingOffsetMm: "",
+  alertsEnabled: false, lowWaterThresholdPct: "20", highWaterThresholdPct: "90",
+};
+function waterTankFormFrom(value: SensorResourcesConfig["waterTank"] | undefined): TankFormState {
+  if (!value) return { ...EMPTY_TANK_FORM };
+  const text = (n: number | null | undefined) => typeof n === "number" ? String(n) : "";
+  return {
+    automaticMode: value.automaticMode ?? true, shape: value.shape ?? "custom_unknown",
+    capacityLiters: text(value.capacityLiters), internalHeightMm: text(value.internalHeightMm),
+    diameterMm: text(value.diameterMm), internalLengthMm: text(value.internalLengthMm),
+    internalWidthMm: text(value.internalWidthMm), mountingOffsetMm: text(value.mountingOffsetMm),
+    alertsEnabled: value.alertsEnabled ?? false,
+    lowWaterThresholdPct: text(value.lowWaterThresholdPct) || "20",
+    highWaterThresholdPct: text(value.highWaterThresholdPct) || "90",
+  };
+}
+
 export function SwitchEditorModal({
   open,
   onOpenChange,
@@ -516,6 +541,7 @@ export function SensorEditorModal({
   const [shareModuleId, setShareModuleId] = useState(MODULE_SEPARATE);
   const [thresholdEnabled, setThresholdEnabled] = useState(false);
   const [thresholdValue, setThresholdValue] = useState("");
+  const [tankForm, setTankForm] = useState<TankFormState>({ ...EMPTY_TANK_FORM });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [liveCompatByCtrl, setLiveCompatByCtrl] = useState<
@@ -545,6 +571,7 @@ export function SensorEditorModal({
         setI2cAddress(readSensorI2cAddress(sensorItem) ?? "");
         setDriverId(savedDriver);
         setModel(sensorItem.model ?? savedResources?.model ?? getSensorDriverById(savedDriver)?.supportedModels[0] ?? "");
+        setTankForm(waterTankFormFrom(savedResources?.waterTank));
         setAuxPinText(
           String(savedResources?.pins?.i2c_scl ?? savedResources?.pins?.uart_rx ?? savedResources?.pins?.spi_cs ?? "")
         );
@@ -569,6 +596,7 @@ export function SensorEditorModal({
         setI2cAddress("");
         setDriverId("");
         setModel("");
+        setTankForm({ ...EMPTY_TANK_FORM });
         setAuxPinText("");
         setShareModuleId(MODULE_SEPARATE);
         setThresholdEnabled(false);
@@ -801,8 +829,23 @@ export function SensorEditorModal({
     sensorType: sensorType || undefined,
   });
   const setPinText = pinField.setPin;
-  const parsedPin = pinField.pinNum;
-  const pinBlocked = pinField.selection.blocked || (!isI2c && parsedPin === null);
+  const isHcSr04 = selectedDriver?.id === "hc_sr04";
+  const savedTankResources = sensorItem?.resources ?? (sensorItem?.last_raw_payload?.resources as SensorResourcesConfig | undefined);
+  const trigPinField = useGpioPinField({
+    open, savedPin: sensorItem ? (savedTankResources?.pins?.gpio_out ?? null) : undefined,
+    controller: selectedCtrl, ctx, requirement: "digital_out", entityKind: "sensor", entityId: sensorItem?.id,
+    fallbackPin: "5", sensorType: sensorType || undefined,
+  });
+  const echoPinField = useGpioPinField({
+    open, savedPin: sensorItem ? (savedTankResources?.pins?.gpio_in ?? null) : undefined,
+    controller: selectedCtrl, ctx, requirement: "digital_in", entityKind: "sensor", entityId: sensorItem?.id,
+    fallbackPin: "4", sensorType: sensorType || undefined,
+  });
+  const parsedPin = isHcSr04 ? trigPinField.pinNum : pinField.pinNum;
+  const pinsSame = isHcSr04 && trigPinField.pinNum !== null && trigPinField.pinNum === echoPinField.pinNum;
+  const pinBlocked = isHcSr04
+    ? trigPinField.selection.blocked || echoPinField.selection.blocked || trigPinField.pinNum === null || echoPinField.pinNum === null || pinsSame
+    : pinField.selection.blocked || (!isI2c && parsedPin === null);
 
   const savedI2cAddress = readSensorI2cAddress(sensorItem);
   const effectiveI2cAddress = isI2c ? (i2cAddress.trim() || null) : null;
@@ -817,6 +860,7 @@ export function SensorEditorModal({
       sensorType === sensorItem.sensor_type &&
       parsedPin === sensorItem.gpio_pin &&
       auxPin === savedAuxPin &&
+      (!isHcSr04 || (trigPinField.pinNum === savedTankResources?.pins?.gpio_out && echoPinField.pinNum === savedTankResources?.pins?.gpio_in)) &&
       (selectedDriver?.id ?? null) === (sensorItem.driver_id ?? selectedDriver?.id ?? null) &&
       (model || null) === (sensorItem.model ?? null) &&
       effectiveI2cAddress === savedI2cAddress
@@ -872,12 +916,43 @@ export function SensorEditorModal({
       );
       return;
     }
+    if (isHcSr04 && (trigPinField.pinNum === echoPinField.pinNum || trigPinField.selection.blocked || echoPinField.selection.blocked)) {
+      setError(trigPinField.pinNum === echoPinField.pinNum ? "TRIG and ECHO must use different GPIO pins." : "Select valid board-compatible digital output and input pins.");
+      return;
+    }
+    const tankNumber = (label: string, raw: string, allowZero = false): number | null => {
+      if (!raw.trim()) return null;
+      const value = Number(raw);
+      if (!Number.isFinite(value) || (allowZero ? value < 0 : value <= 0)) throw new Error(`${label} must be ${allowZero ? "zero or a positive" : "a positive"} number.`);
+      return value;
+    };
+    let waterTank: SensorResourcesConfig["waterTank"] | undefined;
+    if (isHcSr04) {
+      try {
+        const capacityLiters = tankNumber("Tank capacity", tankForm.capacityLiters);
+        const internalHeightMm = tankNumber("Internal height", tankForm.internalHeightMm);
+        const diameterMm = tankNumber("Diameter", tankForm.diameterMm);
+        const internalLengthMm = tankNumber("Internal length", tankForm.internalLengthMm);
+        const internalWidthMm = tankNumber("Internal width", tankForm.internalWidthMm);
+        const mountingOffsetMm = tankNumber("Mounting offset", tankForm.mountingOffsetMm, true);
+        const lowWaterThresholdPct = tankForm.lowWaterThresholdPct.trim() ? Number(tankForm.lowWaterThresholdPct) : null;
+        const highWaterThresholdPct = tankForm.highWaterThresholdPct.trim() ? Number(tankForm.highWaterThresholdPct) : null;
+        if (tankForm.alertsEnabled && (lowWaterThresholdPct === null || highWaterThresholdPct === null || !Number.isFinite(lowWaterThresholdPct) || !Number.isFinite(highWaterThresholdPct) || lowWaterThresholdPct < 0 || highWaterThresholdPct > 100 || lowWaterThresholdPct >= highWaterThresholdPct)) {
+          throw new Error("Set valid alert thresholds from 0–100%, with low-water below high-water.");
+        }
+        waterTank = { automaticMode: tankForm.automaticMode, shape: tankForm.shape, capacityLiters, internalHeightMm, diameterMm, internalLengthMm, internalWidthMm, mountingOffsetMm, alertsEnabled: tankForm.alertsEnabled, lowWaterThresholdPct, highWaterThresholdPct };
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Check the tank measurements and thresholds.");
+        return;
+      }
+    }
     savingRef.current = true;
     setSaving(true);
     setError(null);
     try {
       const bindingPins: Record<string, number> = {};
       if (primaryRole && parsedPin !== null) bindingPins[primaryRole] = parsedPin;
+      if (isHcSr04 && echoPinField.pinNum !== null) bindingPins.gpio_in = echoPinField.pinNum;
       if (secondaryRole && auxPin !== null && Number.isInteger(auxPin)) {
         bindingPins[secondaryRole] = auxPin;
       }
@@ -888,6 +963,7 @@ export function SensorEditorModal({
             busId: null,
             pins: bindingPins,
             i2cAddress: isI2c ? (i2cAddress.trim() || null) : null,
+            ...(waterTank ? { waterTank } : {}),
           }
         : undefined;
 
@@ -1165,7 +1241,62 @@ export function SensorEditorModal({
             </div>
           )}
 
-          <GpioPinPicker
+          {isHcSr04 && (
+            <section className="space-y-3 rounded-xl border border-cyan-500/25 bg-cyan-500/[0.035] p-4" aria-label="Water Tank Configuration">
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">Water Tank Configuration</h3>
+                <p className="mt-1 text-xs text-muted-foreground">Tank measurements are optional. HomecoreOS learns the observed distance range and keeps estimates clearly marked until confidence improves.</p>
+              </div>
+              <label className="flex items-center gap-2 text-sm">
+                <Switch checked={tankForm.automaticMode} onCheckedChange={(checked) => setTankForm((v) => ({ ...v, automaticMode: checked }))} aria-label="Automatic Mode" />
+                <span><span className="font-medium">Automatic Mode</span><span className="block text-xs text-muted-foreground">Use adaptive calibration without requiring known tank dimensions.</span></span>
+              </label>
+              <FormField id="sen-tank-shape" label="Tank shape">
+                <Select value={tankForm.shape} onValueChange={(shape: TankFormShape) => setTankForm((v) => ({ ...v, shape }))}>
+                  <SelectTrigger id="sen-tank-shape" className="w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="vertical_cylinder">Vertical cylinder</SelectItem>
+                    <SelectItem value="rectangular">Rectangular / square</SelectItem>
+                    <SelectItem value="horizontal_cylinder">Horizontal cylinder</SelectItem>
+                    <SelectItem value="custom_unknown">Custom / unknown</SelectItem>
+                  </SelectContent>
+                </Select>
+              </FormField>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <FormField id="sen-tank-capacity" label="Tank capacity (liters, optional)">
+                  <Input id="sen-tank-capacity" type="number" min="0" step="any" value={tankForm.capacityLiters} onChange={(e) => setTankForm((v) => ({ ...v, capacityLiters: e.target.value }))} placeholder="Optional" />
+                </FormField>
+                {tankForm.shape === "vertical_cylinder" && <>
+                  <FormField id="sen-tank-height" label="Internal tank height (mm)"><Input id="sen-tank-height" type="number" min="1" step="any" value={tankForm.internalHeightMm} onChange={(e) => setTankForm((v) => ({ ...v, internalHeightMm: e.target.value }))} placeholder="Optional" /></FormField>
+                  <FormField id="sen-tank-diameter" label="Internal diameter (mm)"><Input id="sen-tank-diameter" type="number" min="1" step="any" value={tankForm.diameterMm} onChange={(e) => setTankForm((v) => ({ ...v, diameterMm: e.target.value }))} placeholder="Optional" /></FormField>
+                </>}
+                {tankForm.shape === "rectangular" && <>
+                  <FormField id="sen-tank-height" label="Internal tank height (mm)"><Input id="sen-tank-height" type="number" min="1" step="any" value={tankForm.internalHeightMm} onChange={(e) => setTankForm((v) => ({ ...v, internalHeightMm: e.target.value }))} placeholder="Optional" /></FormField>
+                  <FormField id="sen-tank-length" label="Internal length (mm)"><Input id="sen-tank-length" type="number" min="1" step="any" value={tankForm.internalLengthMm} onChange={(e) => setTankForm((v) => ({ ...v, internalLengthMm: e.target.value }))} placeholder="Optional" /></FormField>
+                  <FormField id="sen-tank-width" label="Internal width (mm)"><Input id="sen-tank-width" type="number" min="1" step="any" value={tankForm.internalWidthMm} onChange={(e) => setTankForm((v) => ({ ...v, internalWidthMm: e.target.value }))} placeholder="Optional" /></FormField>
+                </>}
+                {tankForm.shape === "horizontal_cylinder" && <>
+                  <FormField id="sen-tank-diameter" label="Internal diameter (mm)"><Input id="sen-tank-diameter" type="number" min="1" step="any" value={tankForm.diameterMm} onChange={(e) => setTankForm((v) => ({ ...v, diameterMm: e.target.value }))} placeholder="Optional" /></FormField>
+                  <FormField id="sen-tank-length" label="Internal length (mm)"><Input id="sen-tank-length" type="number" min="1" step="any" value={tankForm.internalLengthMm} onChange={(e) => setTankForm((v) => ({ ...v, internalLengthMm: e.target.value }))} placeholder="Optional" /></FormField>
+                </>}
+                <FormField id="sen-tank-offset" label="Sensor mounting offset (mm, optional)" hint="Distance from the sensor reference face to the tank's internal top, if applicable."><Input id="sen-tank-offset" type="number" step="any" value={tankForm.mountingOffsetMm} onChange={(e) => setTankForm((v) => ({ ...v, mountingOffsetMm: e.target.value }))} placeholder="Optional" /></FormField>
+              </div>
+              <div className="space-y-3 rounded-lg border bg-background/70 p-3">
+                <label className="flex items-center justify-between gap-3 text-sm"><span><span className="font-medium">Water-level alerts</span><span className="block text-xs text-muted-foreground">Alerts remain disabled until a usable calibration range exists.</span></span><Switch checked={tankForm.alertsEnabled} onCheckedChange={(checked) => setTankForm((v) => ({ ...v, alertsEnabled: checked }))} aria-label="Enable water-level alerts" /></label>
+                {tankForm.alertsEnabled && <div className="grid grid-cols-2 gap-3">
+                  <FormField id="sen-low-water" label="Low-water threshold (%)"><Input id="sen-low-water" type="number" min="0" max="100" step="1" value={tankForm.lowWaterThresholdPct} onChange={(e) => setTankForm((v) => ({ ...v, lowWaterThresholdPct: e.target.value }))} /></FormField>
+                  <FormField id="sen-high-water" label="High-water / overflow (%)"><Input id="sen-high-water" type="number" min="0" max="100" step="1" value={tankForm.highWaterThresholdPct} onChange={(e) => setTankForm((v) => ({ ...v, highWaterThresholdPct: e.target.value }))} /></FormField>
+                </div>}
+              </div>
+              <div className="rounded-lg border bg-background/70 p-3" data-testid="hc-sr04-wiring">
+                <p className="text-xs font-semibold">HC-SR04 wiring</p>
+                <p className="mt-1 text-[11px] text-muted-foreground">VCC → 5V · GND → GND · TRIG → selected output · ECHO → selected input through a voltage divider or suitable 3.3V level shifter.</p>
+                <StatusAlert tone="warning" title="Protect the ESP32 ECHO input">HC-SR04 ECHO can output 5V. ESP32 GPIO is not 5V tolerant; do not connect ECHO directly.</StatusAlert>
+              </div>
+            </section>
+          )}
+
+          {!isHcSr04 && <GpioPinPicker
             id="sen-gpio"
             label={isI2c ? "I2C SDA GPIO (Optional)" : "GPIO Pin"}
             value={pinField.text}
@@ -1180,7 +1311,12 @@ export function SensorEditorModal({
                   : "this sensor"
             }
             optional={isI2c}
-          />
+          />}
+          {isHcSr04 && <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <GpioPinPicker id="sen-trig-gpio" label="TRIG · Digital Output GPIO" value={trigPinField.text} onChange={trigPinField.setPin} selection={trigPinField.selection} requirement="digital_out" typeLabel="HC-SR04 trigger output" />
+            <GpioPinPicker id="sen-echo-gpio" label="ECHO · Digital Input GPIO" value={echoPinField.text} onChange={echoPinField.setPin} selection={echoPinField.selection} requirement="digital_in" typeLabel="HC-SR04 echo input" />
+            {pinsSame && <p className="text-xs text-destructive sm:col-span-2">TRIG and ECHO must use different GPIO pins.</p>}
+          </div>}
           {isI2c && (
             <FormField
               id="sen-i2c"
@@ -1225,7 +1361,7 @@ export function SensorEditorModal({
             </FormField>
           )}
 
-          <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
+          {!isHcSr04 && <div className="space-y-3 rounded-lg border bg-muted/20 p-3">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <p className="text-sm font-medium text-foreground">Threshold alert</p>
@@ -1258,7 +1394,7 @@ export function SensorEditorModal({
                 />
               </FormField>
             )}
-          </div>
+          </div>}
 
           <DialogFooter>
             <Button

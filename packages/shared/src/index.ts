@@ -453,6 +453,7 @@ export const SUPPORTED_SENSOR_TYPES = [
   "presence_ld2410",
   "motion_ld2410",
   "distance_ld2410",
+  "distance_hc_sr04",
   "presence_ld2450",
   "light_veml7700",
   "tvoc_sgp30",

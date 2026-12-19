@@ -102,6 +102,12 @@
 #else
 #define HC_EN_WATER_LEVEL 0
 #endif
+
+#if defined(CONFIG_HOMECORE_DRIVER_HC_SR04) && CONFIG_HOMECORE_DRIVER_HC_SR04
+#define HC_EN_HC_SR04 1
+#else
+#define HC_EN_HC_SR04 0
+#endif
 #if defined(CONFIG_HOMECORE_DRIVER_SOIL_MOISTURE) && CONFIG_HOMECORE_DRIVER_SOIL_MOISTURE
 #define HC_EN_SOIL_MOISTURE 1
 #else
@@ -212,6 +218,9 @@ uint32_t hc_sensor_drivers_compiled_mask(void) {
 #endif
 #if HC_EN_WATER_LEVEL
     mask |= HC_DRV_BIT_WATER_LEVEL;
+#endif
+#if HC_EN_HC_SR04
+    mask |= HC_DRV_BIT_HC_SR04;
 #endif
 #if HC_EN_SOIL_MOISTURE
     mask |= HC_DRV_BIT_SOIL_MOISTURE;
@@ -1372,6 +1381,87 @@ static hc_sensor_reading_t read_ld2410(
 }
 #endif /* LD2410 */
 
+#if HC_EN_HC_SR04
+#define HC_MAX_SR04_SENSORS 8
+#define HC_SR04_CACHE_MS 1200
+
+typedef struct {
+    bool in_use;
+    int16_t trig_pin;
+    int16_t echo_pin;
+    bool valid;
+    int64_t last_read_ms;
+    uint16_t distance_mm;
+} hc_sr04_cache_t;
+
+static hc_sr04_cache_t s_sr04_cache[HC_MAX_SR04_SENSORS];
+
+static hc_sr04_cache_t *find_sr04_cache(int16_t trig, int16_t echo) {
+    for (int i = 0; i < HC_MAX_SR04_SENSORS; i++) {
+        if (s_sr04_cache[i].in_use && s_sr04_cache[i].trig_pin == trig &&
+            s_sr04_cache[i].echo_pin == echo) return &s_sr04_cache[i];
+    }
+    for (int i = 0; i < HC_MAX_SR04_SENSORS; i++) {
+        if (!s_sr04_cache[i].in_use) {
+            memset(&s_sr04_cache[i], 0, sizeof(s_sr04_cache[i]));
+            s_sr04_cache[i].in_use = true;
+            s_sr04_cache[i].trig_pin = trig;
+            s_sr04_cache[i].echo_pin = echo;
+            return &s_sr04_cache[i];
+        }
+    }
+    return NULL;
+}
+
+static hc_sensor_reading_t read_hc_sr04(const hc_sensor_binding_t *binding, bool allow_cached) {
+    const int16_t trig = binding->gpio_pin;
+    const int16_t echo = binding->aux_pin_a;
+    if (trig < 0 || echo < 0 || trig == echo ||
+        !hc_io_is_safe_gpio((uint8_t)trig) || !hc_io_is_safe_gpio((uint8_t)echo) ||
+        !GPIO_IS_VALID_OUTPUT_GPIO((gpio_num_t)trig) ||
+        !GPIO_IS_VALID_GPIO((gpio_num_t)echo)) {
+        return make_error_reading(HC_DRV_HC_SR04, HC_MEAS_DISTANCE_HC_SR04, "invalid_gpio");
+    }
+    hc_sr04_cache_t *cache = find_sr04_cache(trig, echo);
+    const int64_t now = now_ms();
+    if (cache && cache->valid && now - cache->last_read_ms < HC_SR04_CACHE_MS) {
+        (void)allow_cached;
+        return make_ok_reading(HC_DRV_HC_SR04, HC_MEAS_DISTANCE_HC_SR04, cache->distance_mm);
+    }
+
+    gpio_set_level((gpio_num_t)trig, 0);
+    esp_rom_delay_us(2);
+    gpio_set_level((gpio_num_t)trig, 1);
+    esp_rom_delay_us(10);
+    gpio_set_level((gpio_num_t)trig, 0);
+
+    const gpio_num_t echo_gpio = (gpio_num_t)echo;
+    const int64_t rise_start = esp_timer_get_time();
+    while (gpio_get_level(echo_gpio) == 0) {
+        if (esp_timer_get_time() - rise_start > 30000) {
+            return make_error_reading(HC_DRV_HC_SR04, HC_MEAS_DISTANCE_HC_SR04, "echo_timeout");
+        }
+    }
+    const int64_t pulse_start = esp_timer_get_time();
+    while (gpio_get_level(echo_gpio) != 0) {
+        if (esp_timer_get_time() - pulse_start > 25000) {
+            return make_error_reading(HC_DRV_HC_SR04, HC_MEAS_DISTANCE_HC_SR04, "echo_pulse_timeout");
+        }
+    }
+    const uint32_t pulse_us = (uint32_t)(esp_timer_get_time() - pulse_start);
+    uint16_t distance_mm = 0;
+    if (!hc_sr04_echo_us_to_mm(pulse_us, &distance_mm)) {
+        return make_error_reading(HC_DRV_HC_SR04, HC_MEAS_DISTANCE_HC_SR04, "distance_out_of_range");
+    }
+    if (cache) {
+        cache->valid = true;
+        cache->distance_mm = distance_mm;
+        cache->last_read_ms = now_ms();
+    }
+    return make_ok_reading(HC_DRV_HC_SR04, HC_MEAS_DISTANCE_HC_SR04, distance_mm);
+}
+#endif
+
 /* ============================================================================
  * Public Driver Configuration, Dispatch & Cleanup
  * ============================================================================ */
@@ -1447,6 +1537,30 @@ esp_err_t hc_sensor_driver_configure(const hc_sensor_binding_t *binding) {
             };
             return gpio_config(&cfg);
         }
+#if HC_EN_HC_SR04
+        case HC_DRV_HC_SR04: {
+            if (binding->gpio_pin < 0 || binding->aux_pin_a < 0 ||
+                binding->gpio_pin == binding->aux_pin_a ||
+                !hc_io_is_safe_gpio((uint8_t)binding->gpio_pin) ||
+                !hc_io_is_safe_gpio((uint8_t)binding->aux_pin_a) ||
+                !GPIO_IS_VALID_OUTPUT_GPIO((gpio_num_t)binding->gpio_pin) ||
+                !GPIO_IS_VALID_GPIO((gpio_num_t)binding->aux_pin_a)) return ESP_ERR_INVALID_ARG;
+            gpio_config_t trig_cfg = {
+                .pin_bit_mask = (1ULL << (uint8_t)binding->gpio_pin),
+                .mode = GPIO_MODE_OUTPUT, .pull_up_en = GPIO_PULLUP_DISABLE,
+                .pull_down_en = GPIO_PULLDOWN_DISABLE, .intr_type = GPIO_INTR_DISABLE,
+            };
+            esp_err_t err = gpio_config(&trig_cfg);
+            if (err != ESP_OK) return err;
+            gpio_set_level((gpio_num_t)binding->gpio_pin, 0);
+            gpio_config_t echo_cfg = {
+                .pin_bit_mask = (1ULL << (uint8_t)binding->aux_pin_a),
+                .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_DISABLE,
+                .pull_down_en = GPIO_PULLDOWN_DISABLE, .intr_type = GPIO_INTR_DISABLE,
+            };
+            return gpio_config(&echo_cfg);
+        }
+#endif
         case HC_DRV_ADC_VOLTAGE:
         case HC_DRV_WATER_LEVEL:
         case HC_DRV_SOIL_MOISTURE:
@@ -1567,6 +1681,10 @@ hc_sensor_reading_t hc_sensor_driver_read(const hc_sensor_binding_t *binding, bo
         case HC_DRV_LD2410:
             return read_ld2410(binding, meas, allow_cached);
 #endif
+#if HC_EN_HC_SR04
+        case HC_DRV_HC_SR04:
+            return read_hc_sr04(binding, allow_cached);
+#endif
         default:
             return make_error_reading(drv, meas, "driver_not_compiled");
     }
@@ -1574,6 +1692,18 @@ hc_sensor_reading_t hc_sensor_driver_read(const hc_sensor_binding_t *binding, bo
 
 void hc_sensor_drivers_reset(void) {
     (void)TAG;
+#if HC_EN_HC_SR04
+    for (int i = 0; i < HC_MAX_SR04_SENSORS; i++) {
+        if (s_sr04_cache[i].in_use) {
+            if (s_sr04_cache[i].trig_pin >= 0) {
+                gpio_set_level((gpio_num_t)s_sr04_cache[i].trig_pin, 0);
+                gpio_reset_pin((gpio_num_t)s_sr04_cache[i].trig_pin);
+            }
+            if (s_sr04_cache[i].echo_pin >= 0) gpio_reset_pin((gpio_num_t)s_sr04_cache[i].echo_pin);
+        }
+    }
+    memset(s_sr04_cache, 0, sizeof(s_sr04_cache));
+#endif
 #if HC_EN_BME280 || HC_EN_BH1750 || HC_EN_SHT3X || HC_EN_AHT20 || HC_EN_TMP117 || \
     HC_EN_VEML7700 || HC_EN_SGP30 || HC_EN_INA219 || HC_EN_INA226
     reset_i2c_manager();

@@ -57,6 +57,7 @@ import {
   SWITCHES_HERO_ICONS,
 } from "@/components/shared/HeroDomainIcons";
 import { SensorSparkline, type SensorReadingPoint } from "@/components/sensors/SensorSparkline";
+import { WaterTankVisualization } from "@/components/sensors/WaterTankVisualization";
 import {
   isSensorThresholdExceeded,
   resolveSensorReadings,
@@ -1330,56 +1331,45 @@ export function SensorsPage({ canManage }: { canManage: boolean }) {
                 onMoveRoom={() => setMoveTarget(sen)}
                 onDelete={() => setDeleteTarget(sen)}
               >
-                <div className="flex items-start justify-between gap-2 border-t pt-3">
-                  <div className="min-w-0 flex-1">
-                    {readings.length > 1 ? (
-                      <div
-                        className="grid grid-cols-2 gap-x-3 gap-y-1.5"
-                        data-testid="multi-metric-readings"
-                      >
-                        {readings.map((r) => (
-                          <div key={r.measurement} className="min-w-0">
-                            <p className="truncate text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-                              {r.label}
-                            </p>
-                            <p className="truncate text-sm font-semibold tabular-nums text-foreground">
-                              {r.formatted}
-                            </p>
+                {sen.sensor_type === "distance_hc_sr04" ? (
+                  <>
+                    <WaterTankVisualization
+                      name={sen.name}
+                      isOnline={online}
+                      distanceMm={sen.last_value}
+                      lastReadingAt={sen.last_reading_at}
+                      tank={(sen.last_raw_payload?.water_tank as import("@/components/sensors/WaterTankVisualization").WaterTankViewData | undefined) ?? null}
+                      config={sen.resources?.waterTank}
+                      canManage={canManage}
+                      onRecalibrate={canManage ? async () => {
+                        await apiFetch(`/api/sensors/${sen.id}/water-tank/recalibrate`, { method: "POST" });
+                        await load(true);
+                      } : undefined}
+                    />
+                    <SensorSparkline sensorType={sen.sensor_type} points={historyById[sen.id]} className="mt-2" />
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-start justify-between gap-2 border-t pt-3">
+                      <div className="min-w-0 flex-1">
+                        {readings.length > 1 ? (
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-1.5" data-testid="multi-metric-readings">
+                            {readings.map((r) => <div key={r.measurement} className="min-w-0">
+                              <p className="truncate text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{r.label}</p>
+                              <p className="truncate text-sm font-semibold tabular-nums text-foreground">{r.formatted}</p>
+                            </div>)}
                           </div>
-                        ))}
+                        ) : <p className="text-sm font-semibold tabular-nums text-foreground">{sen.last_value !== null ? `${sen.last_value} ${sen.unit}` : "No reading"}</p>}
+                        {sen.last_reading_at && <p className="mt-1 truncate text-[11px] text-muted-foreground">{formatTimestamp(sen.last_reading_at, timezone)}</p>}
                       </div>
-                    ) : (
-                      <p className="text-sm font-semibold tabular-nums text-foreground">
-                        {sen.last_value !== null
-                          ? `${sen.last_value} ${sen.unit}`
-                          : "No reading"}
-                      </p>
-                    )}
-                    {sen.last_reading_at && (
-                      <p className="mt-1 truncate text-[11px] text-muted-foreground">
-                        {formatTimestamp(sen.last_reading_at, timezone)}
-                      </p>
-                    )}
-                  </div>
-                  <div className="flex shrink-0 flex-col items-end gap-1">
-                    <Badge
-                      variant={online ? "success-light" : "warning-light"}
-                      radius="full"
-                    >
-                      {online ? "Online" : "Offline"}
-                    </Badge>
-                    {thresholdAlert.exceeded && (
-                      <Badge variant="destructive" radius="full">
-                        Over threshold
-                      </Badge>
-                    )}
-                  </div>
-                </div>
-                <SensorSparkline
-                  sensorType={sen.sensor_type}
-                  points={historyById[sen.id]}
-                  className="mt-2"
-                />
+                      <div className="flex shrink-0 flex-col items-end gap-1">
+                        <Badge variant={online ? "success-light" : "warning-light"} radius="full">{online ? "Online" : "Offline"}</Badge>
+                        {thresholdAlert.exceeded && <Badge variant="destructive" radius="full">Over threshold</Badge>}
+                      </div>
+                    </div>
+                    <SensorSparkline sensorType={sen.sensor_type} points={historyById[sen.id]} className="mt-2" />
+                  </>
+                )}
               </HardwareEntityCard>
             );
           })}
