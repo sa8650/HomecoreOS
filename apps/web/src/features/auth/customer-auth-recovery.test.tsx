@@ -85,7 +85,6 @@ it("creates a customer account with the profile and home details", async () => {
 
   await user.type(screen.getByLabelText(/Full name/i), "Alex Rivera");
   await user.type(screen.getByLabelText(/Email address/i), "alex@example.com");
-  await user.type(screen.getByLabelText(/Account name/i), "Rivera Household");
   const homeNameField = screen.getByLabelText(/Primary home name/i);
   await user.clear(homeNameField);
   await user.type(homeNameField, "Rivera Home");
@@ -99,7 +98,6 @@ it("creates a customer account with the profile and home details", async () => {
       email: "alex@example.com",
       password: "Sup3rSecretPass",
       fullName: "Alex Rivera",
-      accountName: "Rivera Household",
       homeName: "Rivera Home",
     },
   });

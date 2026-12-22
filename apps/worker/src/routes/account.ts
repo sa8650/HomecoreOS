@@ -6,16 +6,17 @@ import {
   hashPassword,
   sha256Hex,
 } from "../lib/crypto";
-import { EmqxClient, isEmqxConfigured } from "../lib/emqx";
+import { purgeAccountCompletely } from "../lib/account-purge";
+import {
+  USER_SESSION_COOKIE,
+  isHttpsRequest,
+  serializeClearCookie,
+} from "../lib/cookies";
 import { requireStaffRole, requireUserSession } from "../middleware/auth";
 import type { AppEnv } from "../types/context";
 
 const updateAccountSchema = z.object({
   name: z.string().trim().min(2).max(120),
-});
-
-const requestDeletionSchema = z.object({
-  reason: z.string().trim().max(500).optional(),
 });
 
 const createInviteSchema = z.object({
@@ -118,63 +119,43 @@ export function createAccountRoutes() {
     requireUserSession(),
     requireStaffRole("owner"),
     async (c) => {
-      const body = await c.req.json().catch(() => ({}));
-      const parsed = requestDeletionSchema.safeParse(body);
       const auth = c.get("userAuth")!;
       const db = c.get("db");
       const deps = c.get("deps") ?? {};
 
-      // Revoke active MQTT credentials for account controllers
-      const { data: creds } = await db
-        .from("mqtt_credentials_metadata")
-        .select("id,mqtt_username,mqtt_client_id,status")
-        .eq("account_id", auth.accountId)
-        .eq("status", "active");
-
-      const emqxReady = isEmqxConfigured(c.env ?? {});
-      const emqx = emqxReady ? new EmqxClient(c.env!, deps.emqxFetch) : null;
-
-      for (const cred of (creds ?? []) as Array<{
-        id: string;
-        mqtt_username: string;
-        mqtt_client_id: string;
-      }>) {
-        if (emqx) {
-          try {
-            await emqx.revokeControllerCredentials(
-              cred.mqtt_username,
-              cred.mqtt_client_id
-            );
-          } catch {
-            // Continue revoking DB records cleanly even if broker is unreachable
-          }
-        }
-        await db
-          .from("mqtt_credentials_metadata")
-          .update({ status: "revoked", revoked_at: new Date().toISOString() })
-          .eq("id", cred.id);
-      }
-
-      await db
-        .from("accounts")
-        .update({
-          status: "pending_deletion",
-          deletion_requested_at: new Date().toISOString(),
-          deletion_reason: parsed.success ? (parsed.data.reason ?? null) : null,
-        })
-        .eq("id", auth.accountId);
-
-      await recordActivity(db, {
+      // One shared purge mechanism with Platform Admin deletion: broker
+      // credentials (controller MQTT + browser realtime) are revoked first —
+      // aborting the whole deletion if any revocation fails — then the
+      // account and every account-owned row are hard-deleted in a single
+      // transaction, together with the customer identity when this was the
+      // user's only account.
+      const outcome = await purgeAccountCompletely({
+        db,
+        env: c.env ?? {},
+        emqxFetch: deps.emqxFetch,
         accountId: auth.accountId,
-        actorUserId: auth.userId,
-        category: "account",
-        action: "account.deletion_requested",
-        summary: "Account deletion requested; MQTT credentials revoked",
       });
 
-      return c.json({ ok: true, status: "pending_deletion" });
+      if (!outcome.ok) {
+        return c.json({ error: outcome.error, code: outcome.code }, outcome.status);
+      }
+
+      // The session row is gone with the account: clear the cookie so the
+      // console lands on the sign-in screen instead of a dead session.
+      c.header(
+        "Set-Cookie",
+        serializeClearCookie(USER_SESSION_COOKIE, isHttpsRequest(c.req.raw))
+      );
+
+      return c.json({
+        ok: true,
+        purged: true,
+        deletedUsers: outcome.deletedUsers,
+        preservedUsers: outcome.preservedUsers,
+      });
     }
   );
+
 
   // Staff listing
   app.get("/staff", requireUserSession(), async (c) => {

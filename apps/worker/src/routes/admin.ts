@@ -54,8 +54,8 @@ import {
   serializeSessionCookie,
 } from "../lib/cookies";
 import {
+  Argon2BusyError,
   generateRandomToken,
-  generateSlugSuffix,
   hashPassword,
   sha256Hex,
   verifyPassword,
@@ -70,11 +70,16 @@ import {
   putFirmwareObject,
 } from "../lib/r2";
 import {
-  checkAttemptAllowed,
+  checkAuthAttemptAllowed,
   extractClientIp,
-  recordFailedAttempt,
-  resetAttempts,
+  recordAuthAttempt,
+  resetAuthAttempts,
 } from "../lib/rate-limit";
+import {
+  buildDefaultAccountName,
+  slugifyAccountName,
+} from "../lib/account-naming";
+import { purgeAccountCompletely } from "../lib/account-purge";
 import {
   loadBoardDetail,
   loadBoardEntities,
@@ -97,7 +102,8 @@ const adminLoginSchema = z.object({
 });
 
 const adminCreateAccountSchema = z.object({
-  accountName: z.string().trim().min(2).max(120),
+  /** Optional: when absent the account name is derived from the owner's name. */
+  accountName: z.string().trim().min(2).max(120).optional(),
   ownerEmail: z.string().trim().email().max(200),
   ownerFullName: z.string().trim().min(2).max(120),
   ownerPassword: z.string().min(8).max(256),
@@ -280,7 +286,53 @@ export function createAdminRoutes() {
     }
 
     const db = c.get("db");
-    const passwordHash = await hashPassword(parsed.data.password);
+    const ip = extractClientIp(c.req.raw);
+
+    // Throttle before the Argon2 hash: bootstrap is unauthenticated.
+    const throttle = await checkAuthAttemptAllowed(db, "bootstrap", "", ip);
+    if (!throttle.allowed) {
+      return c.json(
+        {
+          error: `Too many attempts. Try again in ${throttle.retryAfterSeconds ?? 900}s.`,
+          code: "BOOTSTRAP_RATE_LIMITED",
+        },
+        429
+      );
+    }
+
+    // Status is checked BEFORE hashing: once an administrator exists, no
+    // bootstrap request should ever cost an Argon2 evaluation. The RPC below
+    // remains the authoritative guard against simultaneous bootstraps.
+    const { count: staffCount } = await db
+      .from("platform_staff")
+      .select("id", { count: "exact", head: true });
+    if ((staffCount ?? 0) > 0) {
+      return c.json(
+        { error: "Initial platform administrator has already been created." },
+        409
+      );
+    }
+
+    const attempt = await recordAuthAttempt(db, "bootstrap", "", ip);
+    if (attempt.locked) {
+      return c.json(
+        {
+          error: `Too many attempts. Try again in ${attempt.retryAfterSeconds ?? 900}s.`,
+          code: "BOOTSTRAP_RATE_LIMITED",
+        },
+        429
+      );
+    }
+
+    let passwordHash: string;
+    try {
+      passwordHash = await hashPassword(parsed.data.password);
+    } catch (err) {
+      if (err instanceof Argon2BusyError) {
+        return c.json({ error: err.message, code: "AUTH_BUSY" }, 429);
+      }
+      throw err;
+    }
 
     const { data, error } = await db.rpc("bootstrap_platform_admin", {
       p_email: parsed.data.email.toLowerCase(),
@@ -295,7 +347,12 @@ export function createAdminRoutes() {
           409
         );
       }
-      return c.json({ error: error.message }, 400);
+      // Raw database/PostgREST messages stay in the server log only.
+      console.error(`[bootstrap] bootstrap_platform_admin failed: ${error.message}`);
+      return c.json(
+        { error: "The administrator could not be created. Please try again." },
+        500
+      );
     }
 
     const created = Array.isArray(data)
@@ -353,9 +410,9 @@ export function createAdminRoutes() {
     const db = c.get("db");
     const email = parsed.data.email.toLowerCase();
     const ip = extractClientIp(c.req.raw);
-    const rateKey = `admin:${email}`;
-
-    const attemptCheck = await checkAttemptAllowed(db, rateKey, ip);
+    // Administrator attempts are a separate scope from customer logins:
+    // locking a customer account never touches this budget and vice versa.
+    const attemptCheck = await checkAuthAttemptAllowed(db, "admin_login", email, ip);
     if (!attemptCheck.allowed) {
       return c.json(
         { error: `Too many failed admin logins. Retry in ${attemptCheck.retryAfterSeconds}s.` },
@@ -380,8 +437,20 @@ export function createAdminRoutes() {
       appearance_preference: string;
     } | null;
 
-    if (!user || !(await verifyPassword(user.password_hash, parsed.data.password))) {
-      const attempt = await recordFailedAttempt(db, rateKey, ip);
+    let passwordOk = false;
+    if (user) {
+      try {
+        passwordOk = await verifyPassword(user.password_hash, parsed.data.password);
+      } catch (err) {
+        if (err instanceof Argon2BusyError) {
+          return c.json({ error: err.message, code: "AUTH_BUSY" }, 429);
+        }
+        throw err;
+      }
+    }
+
+    if (!user || !passwordOk) {
+      const attempt = await recordAuthAttempt(db, "admin_login", email, ip);
       return c.json(
         {
           error: attempt.locked
@@ -407,7 +476,7 @@ export function createAdminRoutes() {
       return c.json({ error: "Administrator staff profile suspended or missing." }, 403);
     }
 
-    await resetAttempts(db, rateKey, ip);
+    await resetAuthAttempts(db, "admin_login", email, ip);
 
     const rawToken = generateRandomToken(32);
     const tokenHash = await sha256Hex(rawToken);
@@ -696,7 +765,11 @@ export function createAdminRoutes() {
       const db = c.get("db");
       const email = parsed.data.ownerEmail.toLowerCase();
 
-      let userId: string;
+      // Server-owned naming: the form no longer asks for an account name.
+      const accountName =
+        parsed.data.accountName ?? buildDefaultAccountName(parsed.data.ownerFullName);
+      const slug = slugifyAccountName(accountName);
+
       const { data: existingUser } = await db
         .from("users")
         .select("id")
@@ -706,57 +779,128 @@ export function createAdminRoutes() {
         .maybeSingle();
 
       if (existingUser) {
-        userId = (existingUser as { id: string }).id;
-      } else {
-        const hash = await hashPassword(parsed.data.ownerPassword);
-        const { data: u, error: uErr } = await db
-          .from("users")
+        // Attach a fresh account to an identity that already exists. The
+        // membership and home inserts are checked; a failure rolls the new
+        // account back so no unusable account is ever left behind.
+        const userId = (existingUser as { id: string }).id;
+        const { data: account, error: aErr } = await db
+          .from("accounts")
           .insert({
-            email,
-            user_kind: "customer",
-            password_hash: hash,
-            full_name: parsed.data.ownerFullName,
-            status: "active",
+            name: accountName,
+            slug,
+            owner_user_id: userId,
+            status: parsed.data.status,
+            paused_at: parsed.data.status === "paused" ? new Date().toISOString() : null,
           })
-          .select("id")
+          .select("*")
           .single();
-        if (uErr || !u) return c.json({ error: uErr?.message ?? "User creation failed." }, 400);
-        userId = (u as { id: string }).id;
+        if (aErr || !account) {
+          console.error(`[admin.accounts] account insert failed: ${aErr?.message ?? "no row"}`);
+          return c.json(
+            { error: "The account could not be created. Please try again." },
+            500
+          );
+        }
+        const accountId = (account as { id: string }).id;
+        const staffRes = await db.from("staff").insert({
+          account_id: accountId,
+          user_id: userId,
+          role: "owner",
+          status: "active",
+        });
+        const homeRes = await db.from("homes").insert({
+          account_id: accountId,
+          name: "Primary Home",
+        });
+        if (staffRes.error || homeRes.error) {
+          console.error(
+            `[admin.accounts] membership/home insert failed: ${staffRes.error?.message ?? ""} ${homeRes.error?.message ?? ""}`
+          );
+          await db.from("accounts").delete().eq("id", accountId);
+          return c.json(
+            { error: "The account could not be created. Please try again." },
+            500
+          );
+        }
+
+        await recordActivity(db, {
+          accountId,
+          actorUserId: admin.userId,
+          category: "admin",
+          action: "admin.account_created",
+          summary: `Platform admin created customer account "${accountName}"`,
+        });
+
+        return c.json({ account }, 201);
       }
 
-      const slug = `${parsed.data.accountName.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 28)}-${generateSlugSuffix(5)}`;
-      const { data: account, error: aErr } = await db
+      // New owner: one transaction for user + account + membership + home,
+      // exactly like customer self-registration (no session is created — the
+      // owner is not signed in by a provisioning action).
+      let passwordHash: string;
+      try {
+        passwordHash = await hashPassword(parsed.data.ownerPassword);
+      } catch (err) {
+        if (err instanceof Argon2BusyError) {
+          return c.json({ error: err.message, code: "AUTH_BUSY" }, 429);
+        }
+        throw err;
+      }
+
+      const { data, error } = await db.rpc("register_customer_account", {
+        p_email: email,
+        p_password_hash: passwordHash,
+        p_full_name: parsed.data.ownerFullName,
+        p_timezone: null,
+        p_default_timezone: "UTC",
+        p_home_name: null,
+        p_account_name: accountName,
+        p_account_slug: slug,
+        p_session_token_hash: null,
+        p_ip_address: extractClientIp(c.req.raw),
+        p_user_agent: c.req.header("user-agent") ?? null,
+        p_account_status: parsed.data.status,
+      });
+
+      if (error) {
+        const message = error.message ?? "";
+        if (message.includes("EMAIL_ALREADY_REGISTERED") || message.includes("EMAIL_IN_USE")) {
+          return c.json(
+            { error: "An account with this email already exists.", code: "EMAIL_EXISTS" },
+            409
+          );
+        }
+        console.error(`[admin.accounts] register_customer_account failed: ${message}`);
+        return c.json(
+          { error: "The account could not be created. Please try again." },
+          500
+        );
+      }
+
+      const rows = Array.isArray(data) ? data : [data];
+      const created = (
+        (rows[0] as { result?: Record<string, unknown> } | undefined)?.result ?? null
+      );
+      if (!created) {
+        return c.json(
+          { error: "The account could not be created. Please try again." },
+          500
+        );
+      }
+
+      const accountId = String(created.account_id);
+      const { data: account } = await db
         .from("accounts")
-        .insert({
-          name: parsed.data.accountName,
-          slug,
-          owner_user_id: userId,
-          status: parsed.data.status,
-          paused_at: parsed.data.status === "paused" ? new Date().toISOString() : null,
-        })
         .select("*")
-        .single();
-
-      if (aErr || !account) return c.json({ error: aErr?.message ?? "Account failed." }, 400);
-
-      const accountId = (account as { id: string }).id;
-      await db.from("staff").insert({
-        account_id: accountId,
-        user_id: userId,
-        role: "owner",
-        status: "active",
-      });
-      await db.from("homes").insert({
-        account_id: accountId,
-        name: "Primary Home",
-      });
+        .eq("id", accountId)
+        .maybeSingle();
 
       await recordActivity(db, {
         accountId,
         actorUserId: admin.userId,
         category: "admin",
         action: "admin.account_created",
-        summary: `Platform admin created customer account "${parsed.data.accountName}"`,
+        summary: `Platform admin created customer account "${accountName}"`,
       });
 
       return c.json({ account }, 201);
@@ -826,60 +970,49 @@ export function createAdminRoutes() {
       const deps = c.get("deps") ?? {};
       const accountId = c.req.param("id");
 
-      const { data: creds } = await db
-        .from("mqtt_credentials_metadata")
-        .select("id,mqtt_username,mqtt_client_id")
-        .eq("account_id", accountId)
-        .eq("status", "active");
+      // Same purge mechanism as customer-owned deletion: broker credentials
+      // are revoked first (aborting on failure), then the account and every
+      // account-owned row are hard-deleted in one transaction.
+      const outcome = await purgeAccountCompletely({
+        db,
+        env: c.env ?? {},
+        emqxFetch: deps.emqxFetch,
+        accountId,
+      });
 
-      const emqx = isEmqxConfigured(c.env ?? {})
-        ? new EmqxClient(c.env!, deps.emqxFetch)
-        : null;
-
-      for (const cred of (creds ?? []) as Array<{
-        id: string;
-        mqtt_username: string;
-        mqtt_client_id: string;
-      }>) {
-        if (emqx) {
-          try {
-            await emqx.revokeControllerCredentials(
-              cred.mqtt_username,
-              cred.mqtt_client_id
-            );
-          } catch {
-            // Continue deleting account cleanly
-          }
-        }
-        await db
-          .from("mqtt_credentials_metadata")
-          .update({ status: "revoked", revoked_at: new Date().toISOString() })
-          .eq("id", cred.id);
+      if (!outcome.ok) {
+        return c.json(
+          { error: outcome.error, code: outcome.code },
+          outcome.status
+        );
       }
 
-      const now = new Date().toISOString();
-      await db
-        .from("accounts")
-        .update({ deleted_at: now, status: "pending_deletion" })
-        .eq("id", accountId);
-
-      await db
-        .from("sessions")
-        .update({ revoked_at: now })
-        .eq("active_account_id", accountId)
-        .is("revoked_at", null);
-
+      // The account row is gone, so the audit trail records the actor with a
+      // null account and the deleted id in metadata.
       await recordActivity(db, {
-        accountId,
+        accountId: null,
         actorUserId: admin.userId,
         category: "admin",
         action: "admin.account_deleted",
-        summary: "Account soft-deleted and EMQX credentials revoked by super_admin",
+        summary: `Customer account ${accountId} permanently deleted by super_admin`,
+        metadata: {
+          accountId,
+          deletedUsers: outcome.deletedUsers,
+          preservedUsers: outcome.preservedUsers,
+          revokedBrokerIdentities: outcome.revokedBrokerIdentities,
+        },
       });
 
-      return c.json({ ok: true });
+      return c.json({
+        ok: true,
+        purged: true,
+        deletedUsers: outcome.deletedUsers,
+        preservedUsers: outcome.preservedUsers,
+        revokedBrokerIdentities: outcome.revokedBrokerIdentities,
+      });
     }
   );
+
 
   app.get("/accounts/:id/staff", async (c) => {
     const db = c.get("db");

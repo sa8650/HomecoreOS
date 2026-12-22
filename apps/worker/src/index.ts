@@ -37,6 +37,21 @@ export function createWorkerApp(defaultDeps?: WorkerRuntimeDeps) {
     await next();
   });
 
+  // Correlation id: accepted from the caller when well-formed, otherwise
+  // freshly generated. It is echoed as `x-request-id` on every response and
+  // included in error bodies so a client report can be matched to the exact
+  // server-side log line.
+  app.use("*", async (c, next) => {
+    const incoming = c.req.header("x-request-id");
+    const requestId =
+      incoming && /^[A-Za-z0-9._-]{1,64}$/.test(incoming)
+        ? incoming
+        : crypto.randomUUID();
+    c.set("requestId", requestId);
+    c.header("x-request-id", requestId);
+    await next();
+  });
+
   app.use("/api/*", dbMiddleware());
 
   app.get("/health", (c) => {
@@ -92,7 +107,13 @@ export function createWorkerApp(defaultDeps?: WorkerRuntimeDeps) {
   });
 
   app.onError((err, c) => {
-    console.error("HomecoreOS Worker error:", err.message);
+    const requestId = c.get("requestId") ?? "unknown";
+    // Full detail (message + stack) stays server-side, tagged with the
+    // correlation id. API clients only ever see a generic body.
+    console.error(
+      `[${requestId}] ${c.req.method} ${c.req.path}: ${err.message}`,
+      err.stack ?? ""
+    );
     try {
       const db = c.get("db");
       if (db && c.req.path.startsWith("/api/")) {
@@ -103,7 +124,7 @@ export function createWorkerApp(defaultDeps?: WorkerRuntimeDeps) {
           preferenceKey: "platform_errors",
           severity: "danger",
           title: `Worker Error on ${c.req.path}`,
-          message: err.message || "Unhandled Worker exception.",
+          message: `[${requestId}] ${err.message || "Unhandled Worker exception."}`,
           dedupKey: `err:${c.req.path}:${(err.message || "").slice(0, 40)}`,
           dedupWindowSeconds: 300,
         }).catch(() => null);
@@ -118,7 +139,11 @@ export function createWorkerApp(defaultDeps?: WorkerRuntimeDeps) {
     }
     if (c.req.path.startsWith("/api/")) {
       return c.json(
-        { error: err.message || "Internal server error." },
+        {
+          error: "An unexpected error occurred. Please try again.",
+          code: "INTERNAL_ERROR",
+          requestId,
+        },
         500
       );
     }
@@ -147,9 +172,20 @@ export default {
         : new Date();
     const db = createDbClient(env);
     ctx.waitUntil(
-      evaluateScheduledAutomations({ db, env, now }).catch((err) => {
-        console.error("HomecoreOS scheduled automation tick failed:", err);
-      })
+      Promise.all([
+        // Keep the auth rate-limit table bounded: expired windows and locks
+        // are pruned once a minute alongside the automation tick.
+        (async () => {
+          try {
+            await db.rpc("cleanup_auth_attempts", { p_max_age_seconds: 86_400 });
+          } catch {
+            // Cleanup is best-effort; a failed prune never breaks the tick.
+          }
+        })(),
+        evaluateScheduledAutomations({ db, env, now }).catch((err) => {
+          console.error("HomecoreOS scheduled automation tick failed:", err);
+        }),
+      ])
     );
   },
 };

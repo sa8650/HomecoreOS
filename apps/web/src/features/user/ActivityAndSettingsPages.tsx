@@ -454,15 +454,14 @@ export function UserSettingsPage({
   async function handleRequestDeletion() {
     setDeletingAccount(true);
     try {
-      await apiFetch("/api/account/request-deletion", {
-        method: "POST",
-        body: JSON.stringify({ reason: "Requested via User Settings" }),
-      });
-      toast.success("Account deletion requested.");
+      await apiFetch("/api/account/request-deletion", { method: "POST" });
+      toast.success("Account and all of its data were permanently deleted.");
       setConfirmDeleteAccount(false);
+      // The session is gone with the account: refreshing it drops the
+      // console back to the sign-in screen.
       await onSessionRefresh();
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "Failed to request deletion.");
+      toast.error(err instanceof ApiError ? err.message : "Failed to delete the account.");
     } finally {
       setDeletingAccount(false);
     }
@@ -915,21 +914,21 @@ export function UserSettingsPage({
                 size="xs"
                 onClick={() => setConfirmDeleteAccount(true)}
               >
-                Request Account Deletion
+                Delete Account
               </Button>
             </div>
           }
         >
-          Pausing suspends operational access without deleting data. Requesting deletion revokes controller MQTT access immediately.
+          Pausing suspends operational access without deleting data. Deleting permanently removes the account, all of its data and every broker credential, then signs you out.
         </StatusAlert>
       )}
 
       <ConfirmDeleteDialog
         open={confirmDeleteAccount}
         onOpenChange={setConfirmDeleteAccount}
-        title="Request account deletion?"
-        description="This immediately marks your customer account pending deletion and revokes all controller MQTT credentials."
-        confirmLabel="Request Deletion"
+        title="Permanently delete this account?"
+        description="This revokes every controller and realtime broker credential, then permanently deletes the account and all of its data. This cannot be undone."
+        confirmLabel="Delete Account"
         busy={deletingAccount}
         onConfirm={handleRequestDeletion}
       />
