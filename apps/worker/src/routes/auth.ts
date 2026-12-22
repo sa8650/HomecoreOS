@@ -23,18 +23,22 @@ import {
   serializeSessionCookie,
 } from "../lib/cookies";
 import {
+  Argon2BusyError,
   generateRandomToken,
   generateSixDigitPairingCode,
-  generateSlugSuffix,
   hashPassword,
   sha256Hex,
   verifyPassword,
 } from "../lib/crypto";
 import {
-  checkAttemptAllowed,
+  buildDefaultAccountName,
+  slugifyAccountName,
+} from "../lib/account-naming";
+import {
+  checkAuthAttemptAllowed,
   extractClientIp,
-  recordFailedAttempt,
-  resetAttempts,
+  recordAuthAttempt,
+  resetAuthAttempts,
 } from "../lib/rate-limit";
 import {
   requireUserSession,
@@ -50,7 +54,8 @@ const registerSchema = z.object({
   email: z.string().trim().email().max(200),
   password: z.string().min(8).max(256),
   fullName: z.string().trim().min(2).max(120),
-  accountName: z.string().trim().min(2).max(120).optional(),
+  // No accountName: the account name and slug are generated server-side
+  // from the owner's full name (see lib/account-naming.ts).
   homeName: z.string().trim().min(1).max(120).optional(),
   timezone: z.string().trim().min(1).max(64).optional().nullable(),
 });
@@ -112,13 +117,23 @@ const acceptInviteSchema = z.object({
   code: z.string().trim().min(6).max(64),
 });
 
-function slugifyAccountName(name: string): string {
-  const base = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 32);
-  return `${base || "home"}-${generateSlugSuffix(6)}`;
+/** Unwraps `{ result: … }` rows from `RETURNS TABLE(result jsonb)` RPCs. */
+function unwrapRpcResult(data: unknown): Record<string, unknown> | null {
+  if (Array.isArray(data)) {
+    const row = data[0];
+    if (row && typeof row === "object") {
+      const record = row as Record<string, unknown>;
+      const inner = ("result" in record ? record.result : record) as unknown;
+      return inner && typeof inner === "object"
+        ? (inner as Record<string, unknown>)
+        : null;
+    }
+    return null;
+  }
+  if (data && typeof data === "object") {
+    return data as Record<string, unknown>;
+  }
+  return null;
 }
 
 export function createAuthRoutes() {
@@ -136,6 +151,20 @@ export function createAuthRoutes() {
 
     const db = c.get("db");
     const email = parsed.data.email.toLowerCase();
+    const ip = extractClientIp(c.req.raw);
+
+    // Throttle before the expensive Argon2 hash: sign-up hashes a password
+    // on every call, so an unthrottled endpoint is a CPU-exhaustion vector.
+    const throttle = await checkAuthAttemptAllowed(db, "register", "", ip);
+    if (!throttle.allowed) {
+      return c.json(
+        {
+          error: `Too many sign-up attempts. Try again in ${throttle.retryAfterSeconds ?? 900}s.`,
+          code: "REGISTER_RATE_LIMITED",
+        },
+        429
+      );
+    }
 
     const { data: settings } = await db
       .from("platform_settings")
@@ -168,111 +197,85 @@ export function createAuthRoutes() {
       );
     }
 
-    const { data: existingUser } = await db
-      .from("users")
-      .select("id")
-      .eq("email", email)
-      .eq("user_kind", "customer")
-      .is("deleted_at", null)
-      .maybeSingle();
-
-    if (existingUser) {
-      return c.json({ error: "An account with this email already exists." }, 409);
-    }
-
-    const passwordHash = await hashPassword(parsed.data.password);
-
-    const { data: insertedUser, error: userErr } = await db
-      .from("users")
-      .insert({
-        email,
-        user_kind: "customer",
-        password_hash: passwordHash,
-        full_name: parsed.data.fullName,
-        timezone: parsed.data.timezone ?? null,
-        status: "active",
-      })
-      .select("id,email,full_name,appearance_preference,timezone")
-      .single();
-
-    if (userErr || !insertedUser) {
+    const attempt = await recordAuthAttempt(db, "register", "", ip);
+    if (attempt.locked) {
       return c.json(
-        { error: userErr?.message ?? "Failed to create customer user." },
-        400
+        {
+          error: `Too many sign-up attempts. Try again in ${attempt.retryAfterSeconds ?? 900}s.`,
+          code: "REGISTER_RATE_LIMITED",
+        },
+        429
       );
     }
 
-    const userRow = insertedUser as {
-      id: string;
-      email: string;
-      full_name: string;
-      appearance_preference: "light" | "dark" | "system";
-      timezone: string | null;
-    };
+    let passwordHash: string;
+    try {
+      passwordHash = await hashPassword(parsed.data.password);
+    } catch (err) {
+      if (err instanceof Argon2BusyError) {
+        return c.json({ error: err.message, code: "AUTH_BUSY" }, 429);
+      }
+      throw err;
+    }
 
-    const accountName =
-      parsed.data.accountName ?? `${parsed.data.fullName}'s Homecore`;
-    const accountStatus = cfg?.default_account_status ?? "active";
+    // The account name and slug are server-owned: derived from the owner's
+    // full name with the existing slug utility.
+    const accountName = buildDefaultAccountName(parsed.data.fullName);
+    const accountSlug = slugifyAccountName(accountName);
 
-    const { data: insertedAccount, error: acctErr } = await db
-      .from("accounts")
-      .insert({
-        name: accountName,
-        slug: slugifyAccountName(accountName),
-        owner_user_id: userRow.id,
-        status: accountStatus,
-        paused_at: accountStatus === "paused" ? new Date().toISOString() : null,
-      })
-      .select("id,name,slug,status")
-      .single();
+    const rawToken = generateRandomToken(32);
+    const tokenHash = await sha256Hex(rawToken);
 
-    if (acctErr || !insertedAccount) {
+    // One transaction for user + account + owner membership + primary home +
+    // session. Any failure rolls the whole signup back, so a partially
+    // created account can never reserve the email without being usable.
+    const { data, error } = await db.rpc("register_customer_account", {
+      p_email: email,
+      p_password_hash: passwordHash,
+      p_full_name: parsed.data.fullName,
+      p_timezone: parsed.data.timezone ?? null,
+      p_default_timezone: cfg?.default_timezone ?? "UTC",
+      p_home_name: parsed.data.homeName ?? null,
+      p_account_name: accountName,
+      p_account_slug: accountSlug,
+      p_session_token_hash: tokenHash,
+      p_ip_address: ip,
+      p_user_agent: c.req.header("user-agent") ?? null,
+      p_account_status: cfg?.default_account_status ?? "active",
+    });
+
+    if (error) {
+      const message = error.message ?? "";
+      if (message.includes("EMAIL_ALREADY_REGISTERED") || message.includes("EMAIL_IN_USE")) {
+        return c.json(
+          { error: "An account with this email already exists.", code: "EMAIL_EXISTS" },
+          409
+        );
+      }
+      console.error(`[register] register_customer_account failed: ${message}`);
       return c.json(
-        { error: acctErr?.message ?? "Failed to create customer account." },
+        { error: "The account could not be created. Please try again.", code: "REGISTRATION_FAILED" },
         500
       );
     }
 
-    const accountRow = insertedAccount as {
-      id: string;
-      name: string;
-      slug: string;
-      status: "active" | "paused" | "pending_deletion";
-    };
+    const created = unwrapRpcResult(data);
+    if (!created) {
+      return c.json(
+        { error: "The account could not be created. Please try again.", code: "REGISTRATION_FAILED" },
+        500
+      );
+    }
 
-    await db.from("staff").insert({
-      account_id: accountRow.id,
-      user_id: userRow.id,
-      role: "owner",
-      status: "active",
-    });
-
-    await db.from("homes").insert({
-      account_id: accountRow.id,
-      name: parsed.data.homeName ?? "Primary Home",
-      timezone: resolveEffectiveTimezone(userRow.timezone, cfg?.default_timezone),
-    });
-
-    const rawToken = generateRandomToken(32);
-    const tokenHash = await sha256Hex(rawToken);
-    const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
-
-    await db.from("sessions").insert({
-      user_id: userRow.id,
-      active_account_id: accountRow.id,
-      session_scope: "user_console",
-      token_hash: tokenHash,
-      ip_address: extractClientIp(c.req.raw),
-      user_agent: c.req.header("user-agent") ?? null,
-      expires_at: expiresAt,
-    });
+    const userId = String(created.user_id);
+    const accountId = String(created.account_id);
 
     await recordActivity(db, {
-      accountId: accountRow.id,
-      actorUserId: userRow.id,
+      accountId,
+      actorUserId: userId,
       category: "account",
       action: "account.registered",
-      summary: `Customer account "${accountRow.name}" registered by ${userRow.email}`,
+      summary: `Customer account "${String(created.account_name)}" registered by ${email}`,
     });
 
     await emitNotification(db, {
@@ -281,11 +284,12 @@ export function createAuthRoutes() {
       eventKey: "admin.user_registered",
       preferenceKey: "new_user_registrations",
       severity: "info",
-      title: `New Customer Account: ${accountRow.name}`,
-      message: `${userRow.full_name} (${userRow.email}) registered a new customer workspace.`,
-      metadata: { accountId: accountRow.id, email: userRow.email },
+      title: `New Customer Account: ${String(created.account_name)}`,
+      message: `${String(created.full_name)} (${email}) registered a new customer workspace.`,
+      metadata: { accountId, email },
     }).catch(() => null);
 
+    // The cookie is only set now: the database transaction succeeded.
     c.header(
       "Set-Cookie",
       serializeSessionCookie(
@@ -297,21 +301,22 @@ export function createAuthRoutes() {
     );
 
     const platformDefaultTimezone = cfg?.default_timezone ?? "UTC";
+    const timezone = (created.timezone as string | null) ?? null;
     return c.json(
       {
         user: {
-          id: userRow.id,
-          email: userRow.email,
-          fullName: userRow.full_name,
-          appearancePreference: userRow.appearance_preference,
-          timezone: userRow.timezone ?? null,
+          id: userId,
+          email: String(created.email),
+          fullName: String(created.full_name),
+          appearancePreference: String(created.appearance_preference ?? "system"),
+          timezone,
         },
         account: {
-          id: accountRow.id,
-          name: accountRow.name,
-          slug: accountRow.slug,
-          status: accountRow.status,
-          staffRole: "owner",
+          id: accountId,
+          name: String(created.account_name),
+          slug: String(created.account_slug),
+          status: String(created.account_status ?? "active"),
+          staffRole: String(created.staff_role ?? "owner"),
         },
         onboarding: resolveOnboardingState({
           onboarding_step: 1,
@@ -319,7 +324,7 @@ export function createAuthRoutes() {
           onboarding_completed_at: null,
         }),
         platformDefaultTimezone,
-        effectiveTimezone: resolveEffectiveTimezone(userRow.timezone, platformDefaultTimezone),
+        effectiveTimezone: resolveEffectiveTimezone(timezone, platformDefaultTimezone),
       },
       201
     );
@@ -335,9 +340,7 @@ export function createAuthRoutes() {
     const db = c.get("db");
     const email = parsed.data.email.toLowerCase();
     const ip = extractClientIp(c.req.raw);
-    const rateKey = `user:${email}`;
-
-    const attemptCheck = await checkAttemptAllowed(db, rateKey, ip);
+    const attemptCheck = await checkAuthAttemptAllowed(db, "user_login", email, ip);
     if (!attemptCheck.allowed) {
       return c.json(
         {
@@ -371,8 +374,20 @@ export function createAuthRoutes() {
       onboarding_completed_at: string | null;
     } | null;
 
-    if (!user || !(await verifyPassword(user.password_hash, parsed.data.password))) {
-      const attempt = await recordFailedAttempt(db, rateKey, ip);
+    let passwordOk = false;
+    if (user) {
+      try {
+        passwordOk = await verifyPassword(user.password_hash, parsed.data.password);
+      } catch (err) {
+        if (err instanceof Argon2BusyError) {
+          return c.json({ error: err.message, code: "AUTH_BUSY" }, 429);
+        }
+        throw err;
+      }
+    }
+
+    if (!user || !passwordOk) {
+      const attempt = await recordAuthAttempt(db, "user_login", email, ip);
       if (attempt.locked && user) {
         const { data: staffMembership } = await db
           .from("staff")
@@ -415,7 +430,7 @@ export function createAuthRoutes() {
       );
     }
 
-    await resetAttempts(db, rateKey, ip);
+    await resetAuthAttempts(db, "user_login", email, ip);
 
     const { data: staffRows } = await db
       .from("staff")
@@ -1028,6 +1043,30 @@ export function createAuthRoutes() {
 
     const db = c.get("db");
     const email = parsed.data.email.toLowerCase();
+    const ip = extractClientIp(c.req.raw);
+
+    // Per-IP throttle, independent of the per-code five-attempt cap: one
+    // host must not be able to grind through codes for many addresses.
+    const throttle = await checkAuthAttemptAllowed(db, "otp_verify", "", ip);
+    if (!throttle.allowed) {
+      return c.json(
+        {
+          error: `Too many verification attempts. Try again in ${throttle.retryAfterSeconds ?? 900}s.`,
+          code: "OTP_RATE_LIMITED",
+        },
+        429
+      );
+    }
+    const recorded = await recordAuthAttempt(db, "otp_verify", "", ip);
+    if (recorded.locked) {
+      return c.json(
+        {
+          error: `Too many verification attempts. Try again in ${recorded.retryAfterSeconds ?? 900}s.`,
+          code: "OTP_RATE_LIMITED",
+        },
+        429
+      );
+    }
 
     const { data: rowData } = await db
       .from("password_reset_otps")
@@ -1074,34 +1113,91 @@ export function createAuthRoutes() {
 
     const expected = await hashRecoveryCode(row.user_id, parsed.data.otp);
     if (expected !== row.otp_hash) {
-      await db
+      // Atomic conditional increment (0021): concurrent wrong guesses
+      // serialize on the row and cannot squeeze past the five-attempt cap.
+      const { data: bumpData } = await db.rpc("bump_password_otp_attempt", {
+        p_id: row.id,
+        p_max_attempts: PASSWORD_RESET_MAX_ATTEMPTS,
+      });
+      const bump = unwrapRpcResult(bumpData);
+      if (bump?.bumped === true) {
+        const attempts = Number(bump.attempts ?? row.attempts + 1);
+        const remaining = Math.max(0, PASSWORD_RESET_MAX_ATTEMPTS - attempts);
+        return c.json(
+          {
+            error:
+              remaining > 0
+                ? `That code is not correct. ${remaining} attempt${remaining === 1 ? "" : "s"} left.`
+                : "That code is not correct. Request a new one.",
+            code: "OTP_MISMATCH",
+            attemptsRemaining: remaining,
+          },
+          400
+        );
+      }
+      // The row changed under us (consumed, expired or already at the cap).
+      const { data: fresh } = await db
         .from("password_reset_otps")
-        .update({ attempts: row.attempts + 1 })
-        .eq("id", row.id);
-      const remaining = Math.max(0, PASSWORD_RESET_MAX_ATTEMPTS - (row.attempts + 1));
+        .select("attempts,expires_at,consumed_at")
+        .eq("id", row.id)
+        .maybeSingle();
+      const freshRow = fresh as
+        | { attempts: number; expires_at: string; consumed_at: string | null }
+        | null;
+      if (freshRow && new Date(freshRow.expires_at).getTime() <= Date.now()) {
+        return c.json(
+          { error: "That code has expired. Request a new one.", code: "OTP_EXPIRED" },
+          410
+        );
+      }
+      if (freshRow && freshRow.attempts >= PASSWORD_RESET_MAX_ATTEMPTS) {
+        return c.json(
+          {
+            error: "Too many incorrect codes. Request a new one.",
+            code: "OTP_ATTEMPTS_EXCEEDED",
+          },
+          429
+        );
+      }
       return c.json(
         {
-          error:
-            remaining > 0
-              ? `That code is not correct. ${remaining} attempt${remaining === 1 ? "" : "s"} left.`
-              : "That code is not correct. Request a new one.",
-          code: "OTP_MISMATCH",
-          attemptsRemaining: remaining,
+          error: "That code is no longer valid. Request a new one.",
+          code: "OTP_INVALID",
         },
         400
       );
     }
 
+    // Atomic single-use consume: the WHERE clause re-checks that the code is
+    // still live and still matches, so exactly one request can ever mint a
+    // reset token from a given code — even under concurrency.
     const resetToken = generateRandomToken(32);
     const tokenExpiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-    await db
+    const { data: consumed } = await db
       .from("password_reset_otps")
       .update({
         consumed_at: new Date().toISOString(),
         reset_token_hash: await sha256Hex(resetToken),
         reset_token_expires_at: tokenExpiresAt,
       })
-      .eq("id", row.id);
+      .eq("id", row.id)
+      .eq("otp_hash", expected)
+      .is("consumed_at", null)
+      .is("reset_token_hash", null)
+      .gt("expires_at", new Date().toISOString())
+      .lt("attempts", PASSWORD_RESET_MAX_ATTEMPTS)
+      .select("id")
+      .maybeSingle();
+
+    if (!consumed) {
+      return c.json(
+        {
+          error: "That code is no longer valid. Request a new one.",
+          code: "OTP_INVALID",
+        },
+        400
+      );
+    }
 
     return c.json({ resetToken, expiresAt: tokenExpiresAt });
   });

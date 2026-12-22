@@ -39,10 +39,10 @@ import {
   type RealtimeEvent,
 } from "../lib/realtime";
 import {
-  checkAttemptAllowed,
+  checkAuthAttemptAllowed,
   extractClientIp,
-  recordFailedAttempt,
-  resetAttempts,
+  recordAuthAttempt,
+  resetAuthAttempts,
 } from "../lib/rate-limit";
 import type { DbClient } from "../lib/db";
 import { requireDeviceBearerAuth } from "../middleware/auth";
@@ -2843,9 +2843,8 @@ async function handlePairOrRecover(
   const deps = c.get("deps") ?? {};
   const env = c.env ?? {};
   const ip = extractClientIp(c.req.raw);
-  const rateKey = `pair:${ip}`;
 
-  const attemptCheck = await checkAttemptAllowed(db, rateKey, ip);
+  const attemptCheck = await checkAuthAttemptAllowed(db, "device_pairing", "", ip);
   if (!attemptCheck.allowed) {
     return c.json(
       {
@@ -2888,7 +2887,7 @@ async function handlePairOrRecover(
 
   const claimFailure = claimRow?.failure_reason ?? null;
   if (!claimRow || claimFailure || !claimRow.pairing_code_id) {
-    const attempt = await recordFailedAttempt(db, rateKey, ip, 10);
+    const attempt = await recordAuthAttempt(db, "device_pairing", "", ip);
     if (attempt.locked) {
       return pairingError(
         c,
@@ -2937,7 +2936,7 @@ async function handlePairOrRecover(
     );
   }
 
-  await resetAttempts(db, rateKey, ip);
+  await resetAuthAttempts(db, "device_pairing", "", ip);
 
   const attempt: PairingAttempt = {
     codeId: claimRow.pairing_code_id,

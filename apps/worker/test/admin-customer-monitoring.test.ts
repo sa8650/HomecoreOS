@@ -162,7 +162,6 @@ describe("Admin Customer Monitoring API (read-only, isolated)", () => {
         email: "monitor-a@example.com",
         password: "MonitorAPassword123!",
         fullName: "Monitor A Owner",
-        accountName: "Monitor A Home",
       }),
     });
     expect(regA.status).toBe(201);
@@ -176,7 +175,6 @@ describe("Admin Customer Monitoring API (read-only, isolated)", () => {
         email: "monitor-b@example.com",
         password: "MonitorBPassword123!",
         fullName: "Monitor B Owner",
-        accountName: "Monitor B Home",
       }),
     });
     expect(regB.status).toBe(201);
@@ -296,7 +294,8 @@ describe("Admin Customer Monitoring API (read-only, isolated)", () => {
       pagination: { total: number; page: number };
     };
     expect(body.account.id).toBe(accountAId);
-    expect(body.account.name).toBe("Monitor A Home");
+    // Account names are server-generated from the owner's full name now.
+    expect(body.account.name).toBe("Monitor A Owner's Homecore");
     expect(body.owner?.email).toBe("monitor-a@example.com");
     expect(body.summary.totalBoards).toBe(1);
     expect(body.summary.totalDevices).toBe(2);

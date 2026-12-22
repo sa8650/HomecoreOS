@@ -87,7 +87,6 @@ export function AdminAccountsStaffPage({
   const [loading, setLoading] = useState(true);
 
   const [createAccountOpen, setCreateAccountOpen] = useState(false);
-  const [accountName, setAccountName] = useState("");
   const [ownerEmail, setOwnerEmail] = useState("");
   const [ownerFullName, setOwnerFullName] = useState("");
   const [ownerPassword, setOwnerPassword] = useState("");
@@ -130,13 +129,11 @@ export function AdminAccountsStaffPage({
       await apiFetch("/api/admin/accounts", {
         method: "POST",
         body: JSON.stringify({
-          accountName,
           ownerEmail,
           ownerFullName,
           ownerPassword,
         }),
       });
-      setAccountName("");
       setOwnerEmail("");
       setOwnerFullName("");
       setOwnerPassword("");
@@ -391,15 +388,6 @@ export function AdminAccountsStaffPage({
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateAccount} className="space-y-3">
-            <FormField id="adm-acc-name" label="Account Name">
-              <Input
-                id="adm-acc-name"
-                required
-                value={accountName}
-                onChange={(e) => setAccountName(e.target.value)}
-                placeholder="Rivera Residence"
-              />
-            </FormField>
             <FormField id="adm-owner-name" label="Owner Full Name">
               <Input
                 id="adm-owner-name"

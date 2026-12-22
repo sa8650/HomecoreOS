@@ -229,9 +229,11 @@ describe("HomecoreOS SPA routing & console isolation", () => {
     expect(screen.queryByText(/EMQX Management/i)).not.toBeInTheDocument();
   });
 
-  it("keeps the Smart Things Project console separate and switches consoles without signing out", async () => {
+  it("keeps the Project console separate and switches consoles without signing out", async () => {
+    const fetchCalls: string[] = [];
     globalThis.fetch = vi.fn(async (input) => {
       const url = typeof input === "string" ? input : input.toString();
+      fetchCalls.push(url);
       if (url.endsWith("/api/auth/me")) return jsonResponse(userSessionPayload());
       if (url.endsWith("/api/homes/overview")) {
         return jsonResponse({
@@ -253,18 +255,27 @@ describe("HomecoreOS SPA routing & console isolation", () => {
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Activity Log" })).toBeInTheDocument();
-      expect(screen.getByText("Smart Things Project")).toBeInTheDocument();
+      expect(screen.getByText("Project Console")).toBeInTheDocument();
     });
-    expect(screen.getByRole("navigation", { name: "Smart Things Project" })).toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: "Project Console" })).toBeInTheDocument();
     expect(screen.getByText("Board Firmware & Updates")).toBeInTheDocument();
     expect(screen.queryByText("Rooms")).not.toBeInTheDocument();
     expect(screen.queryByText("Smart Home Planner")).not.toBeInTheDocument();
+    // Badge labels are gone from both consoles.
+    expect(screen.queryByText("PROJECT CONSOLE")).not.toBeInTheDocument();
+    expect(screen.queryByText("SMART HOME")).not.toBeInTheDocument();
 
     await userEvent.setup().click(screen.getByRole("button", { name: "Switch to Smart Home" }));
     await waitFor(() => expect(window.location.pathname).toBe("/"));
-    expect(await screen.findByRole("button", { name: "Switch to Smart Things Project" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Switch to Project" })).toBeInTheDocument();
     expect(screen.getAllByText("Rooms").length).toBeGreaterThan(0);
     expect(screen.queryByText("Board Firmware & Updates")).not.toBeInTheDocument();
+    expect(screen.queryByText("SMART HOME")).not.toBeInTheDocument();
+    expect(screen.queryByText("PROJECT CONSOLE")).not.toBeInTheDocument();
+
+    // Switching consoles never touches the session: no sign-out happened.
+    expect(fetchCalls.some((url) => url.includes("/api/auth/logout"))).toBe(false);
+    expect(fetchCalls.some((url) => url.includes("/api/auth/login"))).toBe(false);
   });
 
   it("forces a new account into onboarding on any dashboard route", async () => {

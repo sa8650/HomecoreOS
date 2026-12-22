@@ -673,8 +673,7 @@ export function App() {
         <RealtimeProvider accountId={userSession.account.id}>
           <SensorThresholdAlertPopup />
         <ConsoleShell
-          consoleTitle={isProjectArea ? "Smart Things Project" : userSession.account.name}
-          consoleBadge={isProjectArea ? "PROJECT CONSOLE" : "SMART HOME"}
+          consoleTitle={isProjectArea ? "Project Console" : userSession.account.name}
           navItems={isProjectArea ? PROJECT_ROUTES : USER_ROUTES}
           activeNav={isProjectArea ? activeProjectRoute.id : activeUserRoute.id}
           onSelectNav={(id) => {
@@ -683,7 +682,7 @@ export function App() {
             if (target) navigate(target.path);
           }}
           switchConsole={{
-            label: isProjectArea ? "Switch to Smart Home" : "Switch to Smart Things Project",
+            label: isProjectArea ? "Switch to Smart Home" : "Switch to Project",
             onSwitch: () => navigate(isProjectArea ? "/" : "/projects"),
           }}
           floatingBar={({ openMobileNav, sidebarHidden, toggleSidebar }) => (

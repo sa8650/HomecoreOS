@@ -49,6 +49,8 @@ export interface WorkerRuntimeDeps {
 export interface AppVariables {
   db: DbClient;
   deps: WorkerRuntimeDeps;
+  /** Correlation id echoed on every response (`x-request-id`) and in error bodies. */
+  requestId?: string;
   userAuth?: AuthenticatedUserContext;
   adminAuth?: AuthenticatedAdminContext;
   deviceAuth?: AuthenticatedDeviceContext;

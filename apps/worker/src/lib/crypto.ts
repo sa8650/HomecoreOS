@@ -26,6 +26,23 @@ type Argon2idFn = (params: {
 let argon2InstancePromise: Promise<Argon2idFn> | null = null;
 let argon2Queue: Promise<unknown> = Promise.resolve();
 
+/**
+ * All Argon2 work shares one serialized queue (the WASM hasher is not
+ * re-entrant inside an isolate). Without a bound, a flood of login/register
+ * requests would queue unboundedly and every legitimate password check would
+ * wait behind them. When the queue is full the caller gets this error and
+ * answers 429 instead of adding more work.
+ */
+export class Argon2BusyError extends Error {
+  constructor(message = "Authentication is temporarily busy. Please try again.") {
+    super(message);
+    this.name = "Argon2BusyError";
+  }
+}
+
+const MAX_PENDING_ARGON2 = 64;
+let pendingArgon2 = 0;
+
 async function getArgon2id(): Promise<Argon2idFn> {
   if (!argon2InstancePromise) {
     argon2InstancePromise = setupWasm(
@@ -44,11 +61,22 @@ async function getArgon2id(): Promise<Argon2idFn> {
 }
 
 function enqueueArgon2<T>(fn: (hasher: Argon2idFn) => T): Promise<T> {
+  if (pendingArgon2 >= MAX_PENDING_ARGON2) {
+    return Promise.reject(new Argon2BusyError());
+  }
+  pendingArgon2 += 1;
   const next = argon2Queue.then(async () => {
     const hasher = await getArgon2id();
     return fn(hasher);
   });
-  argon2Queue = next.catch(() => {});
+  argon2Queue = next.then(
+    () => {
+      pendingArgon2 -= 1;
+    },
+    () => {
+      pendingArgon2 -= 1;
+    }
+  );
   return next;
 }
 

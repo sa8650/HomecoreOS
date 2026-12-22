@@ -35,7 +35,6 @@ export function CustomerAuthPage({
 
   const [regEmail, setRegEmail] = useState("");
   const [regFullName, setRegFullName] = useState("");
-  const [regAccountName, setRegAccountName] = useState("");
   const [regHomeName, setRegHomeName] = useState("Primary Home");
   const [regTimezone, setRegTimezone] = useState(() => getBrowserTimezoneFallback());
   const [regPassword, setRegPassword] = useState("");
@@ -196,7 +195,6 @@ export function CustomerAuthPage({
           email: regEmail,
           password: regPassword,
           fullName: regFullName,
-          accountName: regAccountName || undefined,
           homeName: regHomeName || undefined,
           timezone: regTimezone || undefined,
         }),
@@ -447,24 +445,14 @@ export function CustomerAuthPage({
                         placeholder="alex@example.com"
                       />
                     </FormField>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <FormField id="reg-acc" label="Account name">
-                        <Input
-                          id="reg-acc"
-                          value={regAccountName}
-                          onChange={(e) => setRegAccountName(e.target.value)}
-                          placeholder="Rivera Household"
-                        />
-                      </FormField>
-                      <FormField id="reg-home" label="Primary home name">
-                        <Input
-                          id="reg-home"
-                          value={regHomeName}
-                          onChange={(e) => setRegHomeName(e.target.value)}
-                          placeholder="Primary Home"
-                        />
-                      </FormField>
-                    </div>
+                    <FormField id="reg-home" label="Primary home name">
+                      <Input
+                        id="reg-home"
+                        value={regHomeName}
+                        onChange={(e) => setRegHomeName(e.target.value)}
+                        placeholder="Primary Home"
+                      />
+                    </FormField>
                     <FormField id="reg-tz" label="Regional timezone">
                       <TimezoneSelect
                         id="reg-tz"

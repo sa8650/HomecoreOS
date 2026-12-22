@@ -53,7 +53,6 @@ describe("Mandatory four-step onboarding", () => {
         email,
         password: PASSWORD,
         fullName: "New Home Owner",
-        accountName: `Home of ${email.split("@")[0]}`,
       }),
     });
     expect(res.status).toBe(201);
@@ -247,7 +246,8 @@ describe("Mandatory four-step onboarding", () => {
       await req("/api/auth/me", { headers: { Cookie: cookie } })
     ).json()) as OnboardingPayload & { account: { name: string } };
     expect(meAfterRegister.onboarding.required).toBe(true);
-    expect(meAfterRegister.account.name).toContain("journey");
+    // The account name is server-generated from the owner's full name.
+    expect(meAfterRegister.account.name).toBe("New Home Owner's Homecore");
 
     // 2. Next through steps 2, 3 and 4, each persisted server-side.
     for (const step of [2, 3, 4]) {
