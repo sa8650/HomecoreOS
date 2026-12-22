@@ -10,7 +10,7 @@ import {
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 interface RealtimeEnvelopeLike {
   v: number;
@@ -86,7 +86,7 @@ describe("Global real-time synchronization channel", () => {
       }),
     });
     expect(regRes.status).toBe(201);
-    userCookie = extractCookie(regRes, "hc_user_session");
+    userCookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     const meRes = await req("/api/auth/me", { headers: { Cookie: userCookie } });
     const me = (await meRes.json()) as { account: { id: string }; user: { id: string } };
@@ -616,7 +616,7 @@ describe("Global real-time synchronization channel", () => {
         accountName: "Other Lab",
       }),
     });
-    const otherCookie = extractCookie(otherReg, "hc_user_session");
+    const otherCookie = await sessionAfterRegister(otherReg, dbHarness.pg);
     const otherRes = await req("/api/realtime/snapshot", {
       headers: { Cookie: otherCookie },
     });

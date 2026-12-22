@@ -7,7 +7,7 @@ import {
 } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 describe("Official Board Catalog Sync, XIAO ESP32-S3, and Visual Flow Graph Execution", () => {
   let dbHarness: PgliteHarness;
@@ -141,7 +141,7 @@ describe("Official Board Catalog Sync, XIAO ESP32-S3, and Visual Flow Graph Exec
         accountName: "Flow Home",
       }),
     });
-    const userCookie = extractCookie(regRes, "hc_user_session");
+    const userCookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     const catRes = await req("/api/board-library/catalog", {
       headers: { Cookie: userCookie },

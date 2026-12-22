@@ -27,6 +27,20 @@ function installFetchMock() {
         headers: { "content-type": "application/json" },
       });
 
+    if (url.includes("/api/auth/register")) {
+      return json(
+        {
+          verificationRequired: true,
+          email: "alex@example.com",
+          expiresInSeconds: 600,
+          resendCooldownSeconds: 60,
+        },
+        201
+      );
+    }
+    if (url.includes("/api/auth/email-verification/verify")) {
+      return json({ user: {}, account: {}, onboarding: {} });
+    }
     if (url.includes("/api/auth/password-reset/request")) return json({ ok: true });
     if (url.includes("/api/auth/password-reset/verify")) {
       return json({ resetToken: "token-abcdefghijklmnop", expiresAt: "2026-11-19T12:00:00Z" });
@@ -90,6 +104,16 @@ it("creates a customer account with the profile and home details", async () => {
   await user.type(homeNameField, "Rivera Home");
   await user.type(screen.getByLabelText(/^Password$/i), "Sup3rSecretPass");
   await user.click(screen.getByRole("button", { name: /Create Customer Account/i }));
+
+  // The account is created, but the session waits for the emailed code.
+  const verification = await screen.findByTestId("email-verification");
+  expect(within(verification).getByText(/alex@example\.com/)).toBeInTheDocument();
+  expect(onAuthenticated).not.toHaveBeenCalled();
+
+  await user.type(within(verification).getByLabelText(/Six-digit code/i), "654321");
+  await user.click(
+    within(verification).getByRole("button", { name: /Verify & Sign In/i })
+  );
 
   await waitFor(() => expect(onAuthenticated).toHaveBeenCalledTimes(1));
   expect(calls.find((call) => call.url.includes("/api/auth/register"))).toMatchObject({

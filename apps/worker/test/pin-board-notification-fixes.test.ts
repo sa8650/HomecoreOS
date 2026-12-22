@@ -6,7 +6,7 @@ import { emitNotification } from "../src/lib/notifications";
 import { createDbClient } from "../src/lib/db";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, registeredAccount, sessionAfterRegister } from "./helpers/http";
 
 function makePin(pin: number, overrides: Partial<GpioPinDefinition> = {}): GpioPinDefinition {
   return {
@@ -136,12 +136,9 @@ describe("Pin Management, Board Import, Board Update, and Notification Fixes", (
       }),
     });
     expect(regOwnerRes.status).toBe(201);
-    const ownerCookie = extractCookie(regOwnerRes, "hc_user_session");
-    const ownerData = (await regOwnerRes.json()) as {
-      account: { id: string };
-      user: { id: string };
-    };
-    const accountId = ownerData.account.id;
+    const ownerCookie = await sessionAfterRegister(regOwnerRes, dbHarness.pg);
+    const owner = await registeredAccount(dbHarness.pg, "owner@homecoreos.local");
+    const accountId = owner.accountId;
 
     const addMemberRes = await jsonReq("/api/account/staff", "POST", ownerCookie, {
       email: "member@homecoreos.local",

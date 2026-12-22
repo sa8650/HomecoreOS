@@ -3,6 +3,7 @@ import { createWorkerApp } from "../src/index";
 import type { WorkerBindings } from "../src/config/env";
 import type { CustomFetch } from "../src/lib/db";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
+import { registeredAccount, sessionAfterRegister } from "./helpers/http";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 
 /**
@@ -91,10 +92,15 @@ describe("Complete account purge and email reuse", () => {
       body: JSON.stringify({ email, password: PASSWORD, fullName, homeName: `${fullName} Home` }),
     });
     expect(res.status).toBe(201);
-    const body = (await res.json()) as {
-      account: { id: string; name: string; slug: string };
-    };
-    return { cookie: cookieOf(res), account: body.account };
+    // No session until the address is verified; these suites are about
+    // deletion, so verify + sign in directly.
+    const cookie = await sessionAfterRegister(res, dbHarness.pg);
+    const { accountId } = await registeredAccount(dbHarness.pg, email);
+    const { rows } = await dbHarness.pg.query<{ id: string; name: string; slug: string }>(
+      "SELECT id, name, slug FROM public.accounts WHERE id = $1",
+      [accountId]
+    );
+    return { cookie, account: rows[0]! };
   }
 
   /** Representative account-owned data, including the no-FK orphan table. */
@@ -331,21 +337,28 @@ describe("Complete account purge and email reuse", () => {
       }),
     });
     expect(again.status).toBe(201);
-    const body = (await again.json()) as { account: { id: string; name: string } };
+    const { accountId: rebornId } = await registeredAccount(
+      dbHarness.pg,
+      "alice@purge.local"
+    );
+    const { rows: rebornRows } = await dbHarness.pg.query<{ name: string }>(
+      "SELECT name FROM public.accounts WHERE id = $1",
+      [rebornId]
+    );
     // Auto-generated name from the owner's full name, not the old account's.
-    expect(body.account.name).toBe("Alice Reborn's Homecore");
+    expect(rebornRows[0]!.name).toBe("Alice Reborn's Homecore");
 
     // The old account's data did not resurrect with the new identity.
     expect(
       await count(
         `SELECT count(*)::text AS n FROM public.rooms r JOIN public.accounts a ON a.id = r.account_id
           WHERE a.id = $1`,
-        [body.account.id]
+        [rebornId]
       )
     ).toBe(0);
     expect(
       await count(`SELECT count(*)::text AS n FROM public.homes WHERE account_id = $1`, [
-        body.account.id,
+        rebornId,
       ])
     ).toBe(1);
   });

@@ -7,7 +7,7 @@ import {
 } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
-import { extractCookie } from "./helpers/http";
+import { sessionAfterRegister } from "./helpers/http";
 
 describe("Action Button (Dynamic Island custom action button)", () => {
   let dbHarness: PgliteHarness;
@@ -49,7 +49,7 @@ describe("Action Button (Dynamic Island custom action button)", () => {
       }),
     });
     expect(regRes.status).toBe(201);
-    cookie = extractCookie(regRes, "hc_user_session");
+    cookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     const catRes = await req("/api/board-library/catalog", { headers: { Cookie: cookie } });
     const firstBoard = ((await catRes.json()) as {

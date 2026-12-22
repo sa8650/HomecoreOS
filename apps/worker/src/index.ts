@@ -181,6 +181,18 @@ export default {
           } catch {
             // Cleanup is best-effort; a failed prune never breaks the tick.
           }
+          try {
+            // Expired one-time codes are worthless; drop them once they are
+            // safely past every window (both verification and recovery).
+            const cutoff = new Date(Date.now() - 86_400_000).toISOString();
+            await db
+              .from("email_verification_otps")
+              .delete()
+              .lt("expires_at", cutoff);
+            await db.from("password_reset_otps").delete().lt("expires_at", cutoff);
+          } catch {
+            // Best-effort, same as the attempt prune above.
+          }
         })(),
         evaluateScheduledAutomations({ db, env, now }).catch((err) => {
           console.error("HomecoreOS scheduled automation tick failed:", err);

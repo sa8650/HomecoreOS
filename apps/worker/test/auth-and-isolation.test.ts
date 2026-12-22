@@ -3,7 +3,7 @@ import { createWorkerApp } from "../src/index";
 import type { WorkerBindings } from "../src/config/env";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, registeredAccount, sessionAfterRegister } from "./helpers/http";
 
 describe("Authentication, RBAC, Paused Account, and Cross-Account Tenant Isolation", () => {
   let dbHarness: PgliteHarness;
@@ -96,8 +96,8 @@ describe("Authentication, RBAC, Paused Account, and Cross-Account Tenant Isolati
       }),
     });
     expect(regA.status).toBe(201);
-    const cookieA = extractCookie(regA, "hc_user_session");
-    const bodyA = (await regA.json()) as { account: { id: string } };
+    const cookieA = await sessionAfterRegister(regA, dbHarness.pg);
+    const accountA = await registeredAccount(dbHarness.pg, "alice@example.com");
 
     // Customer cookie MUST NOT access Admin Console API
     const adminWithCustomerCookie = await req("/api/admin/accounts", {
@@ -129,7 +129,7 @@ describe("Authentication, RBAC, Paused Account, and Cross-Account Tenant Isolati
       }),
     });
     expect(regB.status).toBe(201);
-    const cookieB = extractCookie(regB, "hc_user_session");
+    const cookieB = await sessionAfterRegister(regB, dbHarness.pg);
 
     // Cross-account isolation checks: Bob MUST NOT see or mutate Alice's room/home/account
     const bobOverview = await req("/api/homes/overview", {
@@ -247,7 +247,7 @@ describe("Authentication, RBAC, Paused Account, and Cross-Account Tenant Isolati
     });
     expect(lockedRes.status).toBe(429);
 
-    expect(bodyA.account.id).toBeTruthy();
+    expect(accountA.accountId).toBeTruthy();
   });
 
   it("revokes all other sessions on password change", async () => {

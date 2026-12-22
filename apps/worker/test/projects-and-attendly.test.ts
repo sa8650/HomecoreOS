@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { WorkerBindings } from "../src/config/env";
 import { createWorkerApp } from "../src/index";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 
@@ -56,7 +56,7 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
       env
     );
     expect(regRes.status).toBe(201);
-    ownerCookie = extractCookie(regRes, "hc_user_session");
+    ownerCookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     const meRes = await app.fetch(
       new Request("https://homecore.local/api/auth/me", {
@@ -960,7 +960,7 @@ describe("Projects Platform & Attendly (HomecoreOS-Access) End-to-End", () => {
         accountName: "Other Company",
       }),
     });
-    const outsiderCookie = extractCookie(otherReg, "hc_user_session");
+    const outsiderCookie = await sessionAfterRegister(otherReg, dbHarness.pg);
 
     const listOther = await req("/api/projects", {
       headers: { Cookie: outsiderCookie },

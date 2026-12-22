@@ -3,7 +3,7 @@ import { createWorkerApp } from "../src/index";
 import type { WorkerBindings } from "../src/config/env";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 const OLD_PASSWORD = "ForgottenPassw0rd!";
 const NEW_PASSWORD = "BrandNewPassw0rd!";
@@ -78,7 +78,10 @@ describe("Password recovery with an emailed six-digit code", () => {
       accountName: "Recovery Home",
     });
     expect(res.status).toBe(201);
-    return extractCookie(res, "hc_user_session");
+    // Registration withholds the session until the emailed code confirms the
+    // address; these suites are about password reset, so skip straight to a
+    // verified identity + session.
+    return sessionAfterRegister(res, dbHarness.pg);
   }
 
   async function login(email: string, password: string) {
@@ -97,17 +100,20 @@ describe("Password recovery with an emailed six-digit code", () => {
     const email = "recover.one@homecoreos.local";
     const cookie = await register(email);
 
+    // The register call above already sent its own verification email; an
+    // unknown address must not add another message.
+    const sentBeforeUnknown = mail.sent.length;
     const unknown = await post("/api/auth/password-reset/request", {
       email: "nobody@homecoreos.local",
     });
     expect(unknown.status).toBe(200);
     expect(await unknown.json()).toMatchObject({ ok: true, expiresInMinutes: 10 });
-    expect(mail.sent).toHaveLength(0);
+    expect(mail.sent).toHaveLength(sentBeforeUnknown);
 
     const res = await post("/api/auth/password-reset/request", { email });
     expect(res.status).toBe(200);
 
-    const payload = mail.sent[0]!;
+    const payload = mail.sent[mail.sent.length - 1]!;
     expect(payload).toMatchObject({
       sender: { name: "HomecoreOS Test", email: FROM_EMAIL },
       replyTo: { email: "support@homecoreos.test" },

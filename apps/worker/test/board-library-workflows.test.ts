@@ -18,7 +18,7 @@ import {
 } from "../src/lib/official-board-import";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 // ---------------------------------------------------------------------------
 // Fixtures: the official sources, in the exact markup the live sites serve.
@@ -275,7 +275,7 @@ describe("Board Library workflows: official import, removal, pin policy, USB aud
         accountName: "Maker Home",
       }),
     });
-    userCookie = extractCookie(reg, "hc_user_session");
+    userCookie = await sessionAfterRegister(reg, dbHarness.pg);
   });
 
   afterAll(async () => {

@@ -4,7 +4,7 @@ import { createWorkerApp } from "../src/index";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
-import { extractCookie } from "./helpers/http";
+import { sessionAfterRegister } from "./helpers/http";
 
 describe("HC-SR04 water tank authenticated sensor lifecycle", () => {
   let db: PgliteHarness;
@@ -31,7 +31,7 @@ describe("HC-SR04 water tank authenticated sensor lifecycle", () => {
       body: JSON.stringify({ email: "tank-owner@example.com", password: "Password123!", fullName: "Tank Owner", accountName: "Tank Home" }),
     });
     expect(register.status).toBe(201);
-    const cookie = extractCookie(register, "hc_user_session");
+    const cookie = await sessionAfterRegister(register, db.pg);
     const homeResult = await req("/api/homes", { headers: { Cookie: cookie } });
     const home = ((await homeResult.json()) as { homes: Array<{ id: string }> }).homes[0]!;
     const catalog = await req("/api/board-library/catalog", { headers: { Cookie: cookie } });

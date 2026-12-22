@@ -8,7 +8,7 @@ import {
 } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
-import { extractCookie } from "./helpers/http";
+import { sessionAfterRegister } from "./helpers/http";
 
 describe("Automations Engine (Switch OFF, Device Telemetry, Chaining Loop Guard, Regional Schedule, PATCH)", () => {
   let dbHarness: PgliteHarness;
@@ -55,7 +55,7 @@ describe("Automations Engine (Switch OFF, Device Telemetry, Chaining Loop Guard,
       }),
     });
     expect(regRes.status).toBe(201);
-    const cookie = extractCookie(regRes, "hc_user_session");
+    const cookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     // Pick catalog board & create + pair controller
     const catRes = await req("/api/board-library/catalog", { headers: { Cookie: cookie } });
