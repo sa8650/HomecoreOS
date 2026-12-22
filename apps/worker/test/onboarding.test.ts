@@ -3,7 +3,7 @@ import { createWorkerApp } from "../src/index";
 import type { WorkerBindings } from "../src/config/env";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 const PASSWORD = "OnboardingPassw0rd!";
 
@@ -56,8 +56,13 @@ describe("Mandatory four-step onboarding", () => {
       }),
     });
     expect(res.status).toBe(201);
-    const body = (await res.json()) as OnboardingPayload;
-    return { cookie: extractCookie(res, "hc_user_session"), onboarding: body.onboarding };
+    // Registration no longer returns a session; confirm the address, sign in,
+    // and read the initial onboarding state from /me like a real client.
+    const cookie = await sessionAfterRegister(res, dbHarness.pg);
+    const me = (await (
+      await req("/api/auth/me", { headers: { Cookie: cookie } })
+    ).json()) as OnboardingPayload;
+    return { cookie, onboarding: me.onboarding };
   }
 
   async function onboardingOf(cookie: string) {

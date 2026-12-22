@@ -3,7 +3,7 @@ import type { WorkerBindings } from "../src/config/env";
 import { createWorkerApp } from "../src/index";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { sessionAfterRegister } from "./helpers/http";
 
 describe("Unified Repair & Recovery API", () => {
   let dbHarness: PgliteHarness;
@@ -42,7 +42,7 @@ describe("Unified Repair & Recovery API", () => {
       }),
     });
     expect(reg.status).toBe(201);
-    userCookie = extractCookie(reg, "hc_user_session");
+    userCookie = await sessionAfterRegister(reg, dbHarness.pg);
 
     const other = await req("/api/auth/register", {
       method: "POST",
@@ -55,7 +55,7 @@ describe("Unified Repair & Recovery API", () => {
       }),
     });
     expect(other.status).toBe(201);
-    otherUserCookie = extractCookie(other, "hc_user_session");
+    otherUserCookie = await sessionAfterRegister(other, dbHarness.pg);
 
     const homesRes = await req("/api/homes", { headers: { Cookie: userCookie } });
     expect(homesRes.status).toBe(200);

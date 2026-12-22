@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { WorkerBindings } from "../src/config/env";
 import { createWorkerApp } from "../src/index";
-import { extractCookie } from "./helpers/http";
+import { sessionAfterRegister } from "./helpers/http";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 
@@ -57,7 +57,7 @@ describe("Board pairing integrity (project boards, claim release, verification)"
       env
     );
     expect(regRes.status).toBe(201);
-    ownerCookie = extractCookie(regRes, "hc_user_session");
+    ownerCookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     const boardsRes = await req("/api/board-library/catalog");
     const boards = (await boardsRes.json()) as {

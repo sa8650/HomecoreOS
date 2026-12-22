@@ -4,7 +4,7 @@ import { createWorkerApp } from "../src/index";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
-import { extractCookie } from "./helpers/http";
+import { sessionAfterRegister } from "./helpers/http";
 
 describe("Validated Entity PATCH updates (Switches, Devices, Sensors, Rooms) with GPIO & Tenant Guards", () => {
   let dbHarness: PgliteHarness;
@@ -51,7 +51,7 @@ describe("Validated Entity PATCH updates (Switches, Devices, Sensors, Rooms) wit
       }),
     });
     expect(regA.status).toBe(201);
-    const cookieA = extractCookie(regA, "hc_user_session");
+    const cookieA = await sessionAfterRegister(regA, dbHarness.pg);
 
     const regB = await req("/api/auth/register", {
       method: "POST",
@@ -64,7 +64,7 @@ describe("Validated Entity PATCH updates (Switches, Devices, Sensors, Rooms) wit
       }),
     });
     expect(regB.status).toBe(201);
-    const cookieB = extractCookie(regB, "hc_user_session");
+    const cookieB = await sessionAfterRegister(regB, dbHarness.pg);
 
     // 2. Fetch home & catalog board for A
     const homesRes = await req("/api/homes", { headers: { Cookie: cookieA } });

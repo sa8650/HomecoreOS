@@ -5,7 +5,7 @@ import { createWorkerApp } from "../src/index";
 import { sha256Hex } from "../src/lib/crypto";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 function makeFakeEspIdfImage(byteLength = 512): Uint8Array {
   const buf = new Uint8Array(byteLength);
@@ -70,7 +70,7 @@ describe("Multi-Board Firmware Compatibility, Release Lifecycle, Verification, R
       }),
     });
     expect(regRes.status).toBe(201);
-    const userCookie = extractCookie(regRes, "hc_user_session");
+    const userCookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     // 1. Validate migration 0009 compatibility metadata across all 10 cataloged boards
     const boardsRes = await req("/api/admin/boards", {

@@ -4,7 +4,7 @@ import { createWorkerApp } from "../src/index";
 import type { ImportPreview, ImportRunResult } from "../src/lib/official-board-import";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 describe("Waveshare import, NodeMCU ESP8266 seeding, Update Board endpoint, and Manual Scene automations", () => {
   let dbHarness: PgliteHarness;
@@ -63,7 +63,7 @@ describe("Waveshare import, NodeMCU ESP8266 seeding, Update Board endpoint, and 
       }),
     });
     expect(reg.status).toBe(201);
-    userCookie = extractCookie(reg, "hc_user_session");
+    userCookie = await sessionAfterRegister(reg, dbHarness.pg);
   });
 
   afterAll(async () => {

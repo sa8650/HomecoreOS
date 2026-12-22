@@ -8,7 +8,7 @@ import {
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, registeredAccount, sessionAfterRegister } from "./helpers/http";
 
 describe("Board health rules (pure)", () => {
   const now = Date.parse("2026-11-21T12:00:00.000Z");
@@ -165,8 +165,8 @@ describe("Admin Customer Monitoring API (read-only, isolated)", () => {
       }),
     });
     expect(regA.status).toBe(201);
-    const cookieA = extractCookie(regA, "hc_user_session");
-    accountAId = ((await regA.json()) as { account: { id: string } }).account.id;
+    const cookieA = await sessionAfterRegister(regA, dbHarness.pg);
+    accountAId = (await registeredAccount(dbHarness.pg, "monitor-a@example.com")).accountId;
 
     const regB = await req("/api/auth/register", {
       method: "POST",
@@ -178,8 +178,8 @@ describe("Admin Customer Monitoring API (read-only, isolated)", () => {
       }),
     });
     expect(regB.status).toBe(201);
-    const cookieB = extractCookie(regB, "hc_user_session");
-    accountBId = ((await regB.json()) as { account: { id: string } }).account.id;
+    const cookieB = await sessionAfterRegister(regB, dbHarness.pg);
+    accountBId = (await registeredAccount(dbHarness.pg, "monitor-b@example.com")).accountId;
 
     const cat = await req("/api/board-library/catalog", {
       headers: { Cookie: cookieA },
@@ -480,6 +480,7 @@ describe("Admin Customer Monitoring API (read-only, isolated)", () => {
     // must still be rejected by admin routes. If login itself fails in this
     // harness, the unauthenticated case above already covers the guard.
     if (reg.status === 200) {
+      // monitor-a was verified during setup, so this is a plain password login.
       const customerCookie = extractCookie(reg, "hc_user_session");
       const res = await req(`/api/admin/accounts/${accountAId}/monitoring`, {
         headers: { Cookie: customerCookie },

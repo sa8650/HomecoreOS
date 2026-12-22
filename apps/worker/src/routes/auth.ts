@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import type { Context } from "hono";
 import { z } from "zod";
 import {
   isValidIanaTimezone,
@@ -7,7 +8,11 @@ import {
   resolveOnboardingState,
 } from "@homecoreos/shared";
 import { recordActivity } from "../lib/audit";
-import { loadBrevoSender, sendPasswordRecoveryEmail } from "../lib/brevo";
+import {
+  loadBrevoSender,
+  sendEmailVerificationEmail,
+  sendPasswordRecoveryEmail,
+} from "../lib/brevo";
 import {
   ONBOARDING_COLUMNS,
   completeOnboarding,
@@ -48,6 +53,8 @@ import {
   revokeRealtimeCredential,
   revokeRealtimeCredentialsForSessions,
 } from "../lib/realtime";
+import type { CustomFetch, DbClient } from "../lib/db";
+import type { WorkerBindings } from "../config/env";
 import type { AppEnv } from "../types/context";
 
 const registerSchema = z.object({
@@ -98,11 +105,30 @@ const passwordResetConfirmSchema = z.object({
   newPassword: z.string().min(8).max(256),
 });
 
+const emailVerificationPurpose = z.enum(["registration", "login"]);
+
+const emailVerificationRequestSchema = z.object({
+  email: z.string().trim().email().max(200),
+  purpose: emailVerificationPurpose,
+});
+
+const emailVerificationVerifySchema = z.object({
+  email: z.string().trim().email().max(200),
+  otp: z.string().trim().regex(/^\d{6}$/, "Enter the six-digit code."),
+  purpose: emailVerificationPurpose,
+});
+
 /** A recovery code lives for ten minutes and tolerates five wrong guesses. */
 const PASSWORD_RESET_TTL_MINUTES = 10;
 const PASSWORD_RESET_MAX_ATTEMPTS = 5;
 const PASSWORD_RESET_RESEND_SECONDS = 60;
 const PASSWORD_RESET_MAX_PER_HOUR = 5;
+
+/** An email-verification code mirrors the recovery-code policy. */
+const EMAIL_VERIFY_TTL_MINUTES = 10;
+const EMAIL_VERIFY_MAX_ATTEMPTS = 5;
+const EMAIL_VERIFY_RESEND_SECONDS = 60;
+const EMAIL_VERIFY_MAX_PER_HOUR = 5;
 
 /** Salts the stored code hash with the user id, so a hash is worthless alone. */
 function hashRecoveryCode(userId: string, code: string): Promise<string> {
@@ -134,6 +160,265 @@ function unwrapRpcResult(data: unknown): Record<string, unknown> | null {
     return data as Record<string, unknown>;
   }
   return null;
+}
+
+type VerificationPurpose = "registration" | "login";
+
+type IssueVerificationResult =
+  | { status: "sent"; cooldownSeconds: number }
+  | { status: "cooldown"; cooldownSeconds: number }
+  | { status: "hourly_capped"; retryAfterSeconds: number }
+  | { status: "storage_failed" }
+  | { status: "send_failed"; reason: "not_configured" | "rejected" | "unreachable" };
+
+/**
+ * Issues (or deliberately reuses) the one-time email-verification challenge
+ * for one user and purpose: cooldown first, hourly cap second, then a fresh
+ * hashed code. A code that could not be emailed is deleted again so a failed
+ * delivery never leaves a usable code behind. Never throws.
+ */
+async function issueEmailVerification(params: {
+  db: DbClient;
+  env: WorkerBindings;
+  deps: { mailFetch?: CustomFetch };
+  userId: string;
+  email: string;
+  fullName: string | null;
+  purpose: VerificationPurpose;
+  ip: string;
+}): Promise<IssueVerificationResult> {
+  const { db, env, deps, userId, email, fullName, purpose, ip } = params;
+
+  const { data: recentData } = await db
+    .from("email_verification_otps")
+    .select("id,created_at")
+    .eq("user_id", userId)
+    .eq("purpose", purpose)
+    .order("created_at", { ascending: false })
+    .limit(1);
+  const recentRows = (recentData ?? []) as Array<{ id: string; created_at: string }>;
+  const last = recentRows[0];
+  if (last) {
+    const elapsedSeconds = Math.floor(
+      (Date.now() - new Date(last.created_at).getTime()) / 1000
+    );
+    if (elapsedSeconds < EMAIL_VERIFY_RESEND_SECONDS) {
+      return {
+        status: "cooldown",
+        cooldownSeconds: EMAIL_VERIFY_RESEND_SECONDS - elapsedSeconds,
+      };
+    }
+  }
+
+  const hourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const { data: hourlyRows } = await db
+    .from("email_verification_otps")
+    .select("id,created_at")
+    .eq("user_id", userId)
+    .eq("purpose", purpose)
+    .gte("created_at", hourAgo);
+  const hourly = (hourlyRows ?? []) as Array<{ id: string; created_at: string }>;
+  if (hourly.length >= EMAIL_VERIFY_MAX_PER_HOUR) {
+    const oldest = hourly
+      .map((r) => new Date(r.created_at).getTime())
+      .sort((a, b) => a - b)[0]!;
+    const retryAfterSeconds = Math.max(
+      60,
+      Math.ceil((oldest + 60 * 60 * 1000 - Date.now()) / 1000)
+    );
+    return { status: "hourly_capped", retryAfterSeconds };
+  }
+
+  // Only the newest code is ever accepted.
+  await db
+    .from("email_verification_otps")
+    .update({ consumed_at: new Date().toISOString() })
+    .eq("user_id", userId)
+    .eq("purpose", purpose)
+    .is("consumed_at", null);
+
+  const code = generateSixDigitPairingCode();
+  const expiresAt = new Date(
+    Date.now() + EMAIL_VERIFY_TTL_MINUTES * 60 * 1000
+  ).toISOString();
+
+  const { data: inserted, error: insertError } = await db
+    .from("email_verification_otps")
+    .insert({
+      user_id: userId,
+      email,
+      purpose,
+      otp_hash: await hashRecoveryCode(userId, code),
+      expires_at: expiresAt,
+      request_ip: ip,
+    })
+    .select("id")
+    .single();
+
+  if (insertError || !inserted) {
+    console.error(
+      `[email-verify] challenge insert failed for ${email} (${purpose}): ` +
+        `${insertError?.code ?? ""} ${insertError?.message ?? "no row returned"}`
+    );
+    return { status: "storage_failed" };
+  }
+
+  const sender = await loadBrevoSender(db);
+  const sent = await sendEmailVerificationEmail({
+    apiKey: env.BREVO_API_KEY,
+    sender,
+    input: {
+      to: email,
+      code,
+      expiresInMinutes: EMAIL_VERIFY_TTL_MINUTES,
+      recipientName: fullName,
+    },
+    mailFetch: deps.mailFetch,
+  });
+
+  if (!sent.ok) {
+    // A code that never reached the customer must not linger.
+    await db
+      .from("email_verification_otps")
+      .delete()
+      .eq("id", (inserted as { id: string }).id);
+    console.error(
+      `[email-verify] delivery failed for ${email} (${purpose}): ` +
+        `${sent.reason} — ${sent.detail}`
+    );
+    return { status: "send_failed", reason: sent.reason };
+  }
+
+  return { status: "sent", cooldownSeconds: EMAIL_VERIFY_RESEND_SECONDS };
+}
+
+interface LoginUserRow {
+  id: string;
+  email: string;
+  full_name: string;
+  appearance_preference: "light" | "dark" | "system";
+  timezone: string | null;
+  onboarding_step: number | string | null;
+  onboarding_started_at: string | null;
+  onboarding_completed_at: string | null;
+}
+
+/**
+ * The shared second half of a successful customer authentication: look up
+ * the primary membership, mint the session, record the sign-in and return
+ * the canonical login payload. Used by password login and by completed
+ * email verification so both paths behave identically.
+ */
+async function completeCustomerLogin(
+  c: Context<AppEnv>,
+  user: LoginUserRow,
+  ip: string
+): Promise<Response> {
+  const db = c.get("db");
+
+  const { data: staffRows } = await db
+    .from("staff")
+    .select("account_id,role,status")
+    .eq("user_id", user.id)
+    .eq("status", "active")
+    .order("created_at", { ascending: true });
+
+  const memberships = (staffRows ?? []) as Array<{
+    account_id: string;
+    role: string;
+    status: string;
+  }>;
+
+  if (memberships.length === 0) {
+    return c.json(
+      { error: "No active account membership found for this user.", code: "NO_ACTIVE_MEMBERSHIP" },
+      403
+    );
+  }
+
+  const primaryMembership = memberships[0]!;
+  const { data: accountData } = await db
+    .from("accounts")
+    .select("id,name,slug,status")
+    .eq("id", primaryMembership.account_id)
+    .is("deleted_at", null)
+    .maybeSingle();
+
+  if (!accountData) {
+    return c.json({ error: "Associated account no longer exists." }, 403);
+  }
+
+  const account = accountData as {
+    id: string;
+    name: string;
+    slug: string;
+    status: "active" | "paused" | "pending_deletion";
+  };
+
+  const rawToken = generateRandomToken(32);
+  const tokenHash = await sha256Hex(rawToken);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
+
+  await db.from("sessions").insert({
+    user_id: user.id,
+    active_account_id: account.id,
+    session_scope: "user_console",
+    token_hash: tokenHash,
+    ip_address: ip,
+    user_agent: c.req.header("user-agent") ?? null,
+    expires_at: expiresAt,
+  });
+
+  await db
+    .from("users")
+    .update({ last_login_at: new Date().toISOString() })
+    .eq("id", user.id);
+
+  await recordActivity(db, {
+    accountId: account.id,
+    actorUserId: user.id,
+    category: "security",
+    action: "auth.login",
+    summary: `${user.email} signed in to User Console`,
+  });
+
+  c.header(
+    "Set-Cookie",
+    serializeSessionCookie(
+      USER_SESSION_COOKIE,
+      rawToken,
+      SESSION_TTL_SECONDS,
+      isHttpsRequest(c.req.raw)
+    )
+  );
+
+  const { data: pCfg } = await db
+    .from("platform_settings")
+    .select("default_timezone")
+    .eq("id", 1)
+    .maybeSingle();
+  const platformDefaultTimezone =
+    (pCfg as { default_timezone?: string } | null)?.default_timezone ?? "UTC";
+
+  return c.json({
+    user: {
+      id: user.id,
+      email: user.email,
+      fullName: user.full_name,
+      appearancePreference: user.appearance_preference,
+      timezone: user.timezone ?? null,
+    },
+    account: {
+      id: account.id,
+      name: account.name,
+      slug: account.slug,
+      status: account.status,
+      staffRole: primaryMembership.role,
+    },
+    onboarding: resolveOnboardingState(user),
+    platformDefaultTimezone,
+    effectiveTimezone: resolveEffectiveTimezone(user.timezone, platformDefaultTimezone),
+  });
 }
 
 export function createAuthRoutes() {
@@ -223,10 +508,9 @@ export function createAuthRoutes() {
     const accountName = buildDefaultAccountName(parsed.data.fullName);
     const accountSlug = slugifyAccountName(accountName);
 
-    const rawToken = generateRandomToken(32);
-    const tokenHash = await sha256Hex(rawToken);
-
-    // One transaction for user + account + owner membership + primary home +
+    // One transaction for user + account + owner membership + primary home.
+    // No session is created here: the identity starts unverified and only
+    // the verification step below (after the code is confirmed) can mint a
     // session. Any failure rolls the whole signup back, so a partially
     // created account can never reserve the email without being usable.
     const { data, error } = await db.rpc("register_customer_account", {
@@ -238,10 +522,11 @@ export function createAuthRoutes() {
       p_home_name: parsed.data.homeName ?? null,
       p_account_name: accountName,
       p_account_slug: accountSlug,
-      p_session_token_hash: tokenHash,
+      p_session_token_hash: null,
       p_ip_address: ip,
       p_user_agent: c.req.header("user-agent") ?? null,
       p_account_status: cfg?.default_account_status ?? "active",
+      p_email_verified_at: null,
     });
 
     if (error) {
@@ -289,42 +574,32 @@ export function createAuthRoutes() {
       metadata: { accountId, email },
     }).catch(() => null);
 
-    // The cookie is only set now: the database transaction succeeded.
-    c.header(
-      "Set-Cookie",
-      serializeSessionCookie(
-        USER_SESSION_COOKIE,
-        rawToken,
-        SESSION_TTL_SECONDS,
-        isHttpsRequest(c.req.raw)
-      )
-    );
+    // The account exists but the address is unverified: issue the one-time
+    // code now. The response never carries a session cookie — the customer
+    // proves control of the address on the verification screen first.
+    const issued = await issueEmailVerification({
+      db,
+      env: c.env ?? {},
+      deps: c.get("deps") ?? {},
+      userId,
+      email,
+      fullName: parsed.data.fullName,
+      purpose: "registration",
+      ip,
+    });
+    if (issued.status === "storage_failed" || issued.status === "hourly_capped") {
+      // The account was created; the resend control retries issuance.
+      console.error(
+        `[register] verification challenge not issued for ${email}: ${issued.status}`
+      );
+    }
 
-    const platformDefaultTimezone = cfg?.default_timezone ?? "UTC";
-    const timezone = (created.timezone as string | null) ?? null;
     return c.json(
       {
-        user: {
-          id: userId,
-          email: String(created.email),
-          fullName: String(created.full_name),
-          appearancePreference: String(created.appearance_preference ?? "system"),
-          timezone,
-        },
-        account: {
-          id: accountId,
-          name: String(created.account_name),
-          slug: String(created.account_slug),
-          status: String(created.account_status ?? "active"),
-          staffRole: String(created.staff_role ?? "owner"),
-        },
-        onboarding: resolveOnboardingState({
-          onboarding_step: 1,
-          onboarding_started_at: null,
-          onboarding_completed_at: null,
-        }),
-        platformDefaultTimezone,
-        effectiveTimezone: resolveEffectiveTimezone(timezone, platformDefaultTimezone),
+        verificationRequired: true,
+        email,
+        expiresInSeconds: EMAIL_VERIFY_TTL_MINUTES * 60,
+        resendCooldownSeconds: EMAIL_VERIFY_RESEND_SECONDS,
       },
       201
     );
@@ -354,7 +629,7 @@ export function createAuthRoutes() {
     const { data: userData } = await db
       .from("users")
       .select(
-        `id,email,password_hash,full_name,status,appearance_preference,timezone,deleted_at,${ONBOARDING_COLUMNS}`
+        `id,email,password_hash,full_name,status,appearance_preference,timezone,deleted_at,email_verified_at,${ONBOARDING_COLUMNS}`
       )
       .eq("email", email)
       .eq("user_kind", "customer")
@@ -369,6 +644,7 @@ export function createAuthRoutes() {
       status: "active" | "disabled";
       appearance_preference: "light" | "dark" | "system";
       timezone: string | null;
+      email_verified_at: string | null;
       onboarding_step: number | string | null;
       onboarding_started_at: string | null;
       onboarding_completed_at: string | null;
@@ -432,109 +708,373 @@ export function createAuthRoutes() {
 
     await resetAuthAttempts(db, "user_login", email, ip);
 
-    const { data: staffRows } = await db
-      .from("staff")
-      .select("account_id,role,status")
-      .eq("user_id", user.id)
-      .eq("status", "active")
-      .order("created_at", { ascending: true });
+    // One-time email verification: an identity that never confirmed its
+    // address gets a challenge instead of a session cookie. The password was
+    // correct, so the failed-attempt counters reset before we step aside.
+    if (user.email_verified_at == null) {
+      const issued = await issueEmailVerification({
+        db,
+        env: c.env ?? {},
+        deps: c.get("deps") ?? {},
+        userId: user.id,
+        email: user.email,
+        fullName: user.full_name,
+        purpose: "login",
+        ip,
+      });
+      if (issued.status === "hourly_capped") {
+        return c.json(
+          {
+            error: "Too many verification codes requested. Try again in an hour.",
+            code: "EMAIL_VERIFY_RATE_LIMITED",
+            retryAfterSeconds: issued.retryAfterSeconds,
+          },
+          429
+        );
+      }
+      if (issued.status === "storage_failed") {
+        return c.json(
+          {
+            error: "Your verification code could not be created. Please try again.",
+            code: "EMAIL_VERIFY_FAILED",
+          },
+          500
+        );
+      }
+      // send_failed is logged inside the helper; the resend control on the
+      // verification screen retries delivery.
+      return c.json({
+        verificationRequired: true,
+        email: user.email,
+        expiresInSeconds: EMAIL_VERIFY_TTL_MINUTES * 60,
+        resendCooldownSeconds:
+          issued.status === "cooldown"
+            ? issued.cooldownSeconds
+            : EMAIL_VERIFY_RESEND_SECONDS,
+      });
+    }
 
-    const memberships = (staffRows ?? []) as Array<{
-      account_id: string;
-      role: string;
-      status: string;
-    }>;
+    return completeCustomerLogin(c, user, ip);
+  });
 
-    if (memberships.length === 0) {
+  // ---------------- EMAIL VERIFICATION (one-time six-digit code) ----------------
+  // Issues a challenge for an already-created, unverified identity. The
+  // response is deliberately generic for unknown or already-verified
+  // addresses so this endpoint is not an account-existence oracle.
+  app.post("/email-verification/request", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = emailVerificationRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: "Enter a valid email address." }, 400);
+    }
+
+    const db = c.get("db");
+    const email = parsed.data.email.toLowerCase();
+    const ip = extractClientIp(c.req.raw);
+
+    const throttle = await checkAuthAttemptAllowed(db, "email_verify_request", "", ip);
+    if (!throttle.allowed) {
       return c.json(
-        { error: "No active account membership found for this user.", code: "NO_ACTIVE_MEMBERSHIP" },
-        403
+        {
+          error: `Too many verification code requests. Try again in ${
+            throttle.retryAfterSeconds ?? 900
+          }s.`,
+          code: "EMAIL_VERIFY_RATE_LIMITED",
+          retryAfterSeconds: throttle.retryAfterSeconds,
+        },
+        429
       );
     }
 
-    const primaryMembership = memberships[0]!;
-    const { data: accountData } = await db
-      .from("accounts")
-      .select("id,name,slug,status")
-      .eq("id", primaryMembership.account_id)
+    const { data: userData } = await db
+      .from("users")
+      .select("id,full_name,email_verified_at,status")
+      .eq("email", email)
+      .eq("user_kind", "customer")
       .is("deleted_at", null)
       .maybeSingle();
+    const user = userData as
+      | {
+          id: string;
+          full_name: string;
+          email_verified_at: string | null;
+          status: "active" | "disabled";
+        }
+      | null;
 
-    if (!accountData) {
-      return c.json({ error: "Associated account no longer exists." }, 403);
+    if (!user || user.email_verified_at != null || user.status !== "active") {
+      return c.json({ ok: true, cooldownSeconds: 0 });
     }
 
-    const account = accountData as {
-      id: string;
-      name: string;
-      slug: string;
-      status: "active" | "paused" | "pending_deletion";
-    };
+    const attempt = await recordAuthAttempt(db, "email_verify_request", "", ip);
+    if (attempt.locked) {
+      return c.json(
+        {
+          error: `Too many verification code requests. Try again in ${
+            attempt.retryAfterSeconds ?? 900
+          }s.`,
+          code: "EMAIL_VERIFY_RATE_LIMITED",
+          retryAfterSeconds: attempt.retryAfterSeconds,
+        },
+        429
+      );
+    }
 
-    const rawToken = generateRandomToken(32);
-    const tokenHash = await sha256Hex(rawToken);
-    const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
-
-    await db.from("sessions").insert({
-      user_id: user.id,
-      active_account_id: account.id,
-      session_scope: "user_console",
-      token_hash: tokenHash,
-      ip_address: ip,
-      user_agent: c.req.header("user-agent") ?? null,
-      expires_at: expiresAt,
+    const issued = await issueEmailVerification({
+      db,
+      env: c.env ?? {},
+      deps: c.get("deps") ?? {},
+      userId: user.id,
+      email,
+      fullName: user.full_name,
+      purpose: parsed.data.purpose,
+      ip,
     });
 
+    if (issued.status === "cooldown") {
+      return c.json({ ok: true, cooldownSeconds: issued.cooldownSeconds });
+    }
+    if (issued.status === "hourly_capped") {
+      return c.json(
+        {
+          error: "Too many verification codes requested. Try again in an hour.",
+          code: "EMAIL_VERIFY_RATE_LIMITED",
+          retryAfterSeconds: issued.retryAfterSeconds,
+        },
+        429
+      );
+    }
+    if (issued.status === "storage_failed") {
+      return c.json(
+        {
+          error: "Your verification code could not be created. Please try again.",
+          code: "EMAIL_VERIFY_FAILED",
+        },
+        500
+      );
+    }
+    if (issued.status === "send_failed") {
+      return c.json(
+        {
+          error:
+            issued.reason === "not_configured"
+              ? "Verification email is not configured yet. Ask your administrator to set the Brevo sender and BREVO_API_KEY."
+              : "The verification email could not be sent. Please try again.",
+          code: issued.reason === "not_configured" ? "EMAIL_NOT_CONFIGURED" : "EMAIL_SEND_FAILED",
+        },
+        issued.reason === "not_configured" ? 503 : 502
+      );
+    }
+
+    return c.json({ ok: true, cooldownSeconds: issued.cooldownSeconds });
+  });
+
+  // Verifies the code, marks the address confirmed and completes the login
+  // in the same request — this is the only place an unverified identity can
+  // ever obtain a session.
+  app.post("/email-verification/verify", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = emailVerificationVerifySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: "Enter the six-digit code from the email." }, 400);
+    }
+
+    const db = c.get("db");
+    const email = parsed.data.email.toLowerCase();
+    const ip = extractClientIp(c.req.raw);
+
+    const throttle = await checkAuthAttemptAllowed(db, "email_verify", "", ip);
+    if (!throttle.allowed) {
+      return c.json(
+        {
+          error: `Too many verification attempts. Try again in ${
+            throttle.retryAfterSeconds ?? 900
+          }s.`,
+          code: "EMAIL_VERIFY_RATE_LIMITED",
+          retryAfterSeconds: throttle.retryAfterSeconds,
+        },
+        429
+      );
+    }
+    const recorded = await recordAuthAttempt(db, "email_verify", "", ip);
+    if (recorded.locked) {
+      return c.json(
+        {
+          error: `Too many verification attempts. Try again in ${
+            recorded.retryAfterSeconds ?? 900
+          }s.`,
+          code: "EMAIL_VERIFY_RATE_LIMITED",
+          retryAfterSeconds: recorded.retryAfterSeconds,
+        },
+        429
+      );
+    }
+
+    const invalid = c.json(
+      { error: "That code is no longer valid. Request a new one.", code: "EMAIL_OTP_INVALID" },
+      400
+    );
+    const expired = () =>
+      c.json(
+        { error: "That code has expired. Request a new one.", code: "EMAIL_OTP_EXPIRED" },
+        410
+      );
+
+    const { data: userData } = await db
+      .from("users")
+      .select(
+        `id,email,full_name,status,appearance_preference,timezone,email_verified_at,${ONBOARDING_COLUMNS}`
+      )
+      .eq("email", email)
+      .eq("user_kind", "customer")
+      .is("deleted_at", null)
+      .maybeSingle();
+    const user = userData as
+      | (LoginUserRow & { email_verified_at: string | null; status: "active" | "disabled" })
+      | null;
+    if (!user) return invalid;
+    if (user.status !== "active") {
+      return c.json({ error: "This user profile is disabled.", code: "USER_DISABLED" }, 403);
+    }
+
+    // Newest live challenge for this user + purpose.
+    const nowIso = new Date().toISOString();
+    const { data: rowData } = await db
+      .from("email_verification_otps")
+      .select("id,user_id,purpose,otp_hash,attempts,expires_at,consumed_at")
+      .eq("user_id", user.id)
+      .eq("purpose", parsed.data.purpose)
+      .is("consumed_at", null)
+      .gt("expires_at", nowIso)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    const row = rowData as
+      | {
+          id: string;
+          user_id: string;
+          purpose: string;
+          otp_hash: string;
+          attempts: number;
+          expires_at: string;
+          consumed_at: string | null;
+        }
+      | null;
+
+    if (!row) {
+      // Distinguish an expired code from no code at all.
+      const { data: latestData } = await db
+        .from("email_verification_otps")
+        .select("id,expires_at,consumed_at")
+        .eq("user_id", user.id)
+        .eq("purpose", parsed.data.purpose)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      const latest = latestData as { expires_at: string; consumed_at: string | null } | null;
+      if (latest && !latest.consumed_at && new Date(latest.expires_at).getTime() <= Date.now()) {
+        return expired();
+      }
+      return invalid;
+    }
+
+    if (row.attempts >= EMAIL_VERIFY_MAX_ATTEMPTS) {
+      return c.json(
+        {
+          error: "Too many incorrect codes. Request a new one.",
+          code: "EMAIL_OTP_ATTEMPTS_EXCEEDED",
+        },
+        429
+      );
+    }
+
+    const expected = await hashRecoveryCode(row.user_id, parsed.data.otp);
+    if (expected !== row.otp_hash) {
+      // Atomic conditional increment (0023): concurrent wrong guesses
+      // serialize on the row and cannot squeeze past the five-attempt cap.
+      const { data: bumpData } = await db.rpc("bump_email_otp_attempt", {
+        p_id: row.id,
+        p_max_attempts: EMAIL_VERIFY_MAX_ATTEMPTS,
+      });
+      const bump = unwrapRpcResult(bumpData);
+      if (bump?.bumped === true) {
+        const attempts = Number(bump.attempts ?? row.attempts + 1);
+        const remaining = Math.max(0, EMAIL_VERIFY_MAX_ATTEMPTS - attempts);
+        return c.json(
+          {
+            error:
+              remaining > 0
+                ? `That code is not correct. ${remaining} attempt${remaining === 1 ? "" : "s"} left.`
+                : "That code is not correct. Request a new one.",
+            code: "EMAIL_OTP_MISMATCH",
+            attemptsRemaining: remaining,
+          },
+          400
+        );
+      }
+      const { data: fresh } = await db
+        .from("email_verification_otps")
+        .select("attempts,expires_at,consumed_at")
+        .eq("id", row.id)
+        .maybeSingle();
+      const freshRow = fresh as
+        | { attempts: number; expires_at: string; consumed_at: string | null }
+        | null;
+      if (freshRow && new Date(freshRow.expires_at).getTime() <= Date.now()) {
+        return expired();
+      }
+      if (freshRow && freshRow.attempts >= EMAIL_VERIFY_MAX_ATTEMPTS) {
+        return c.json(
+          {
+            error: "Too many incorrect codes. Request a new one.",
+            code: "EMAIL_OTP_ATTEMPTS_EXCEEDED",
+          },
+          429
+        );
+      }
+      return invalid;
+    }
+
+    // Atomic single-use consume: the WHERE clause re-checks the code is still
+    // live, unmatched and within the attempt cap, so exactly one request can
+    // ever verify a given code — even under concurrency.
+    const { data: consumed } = await db
+      .from("email_verification_otps")
+      .update({ consumed_at: new Date().toISOString() })
+      .eq("id", row.id)
+      .eq("otp_hash", expected)
+      .eq("purpose", parsed.data.purpose)
+      .is("consumed_at", null)
+      .gt("expires_at", new Date().toISOString())
+      .lt("attempts", EMAIL_VERIFY_MAX_ATTEMPTS)
+      .select("id")
+      .maybeSingle();
+
+    if (!consumed) {
+      const { data: latest } = await db
+        .from("email_verification_otps")
+        .select("expires_at,consumed_at")
+        .eq("id", row.id)
+        .maybeSingle();
+      const latestRow = latest as { expires_at: string; consumed_at: string | null } | null;
+      if (latestRow && !latestRow.consumed_at && new Date(latestRow.expires_at).getTime() <= Date.now()) {
+        return expired();
+      }
+      return invalid;
+    }
+
+    // Mark the address confirmed (guarded: a concurrent winner is fine).
     await db
       .from("users")
-      .update({ last_login_at: new Date().toISOString() })
-      .eq("id", user.id);
+      .update({
+        email_verified_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", user.id)
+      .is("email_verified_at", null);
 
-    await recordActivity(db, {
-      accountId: account.id,
-      actorUserId: user.id,
-      category: "security",
-      action: "auth.login",
-      summary: `${user.email} signed in to User Console`,
-    });
-
-    c.header(
-      "Set-Cookie",
-      serializeSessionCookie(
-        USER_SESSION_COOKIE,
-        rawToken,
-        SESSION_TTL_SECONDS,
-        isHttpsRequest(c.req.raw)
-      )
-    );
-
-    const { data: pCfg } = await db
-      .from("platform_settings")
-      .select("default_timezone")
-      .eq("id", 1)
-      .maybeSingle();
-    const platformDefaultTimezone =
-      (pCfg as { default_timezone?: string } | null)?.default_timezone ?? "UTC";
-
-    return c.json({
-      user: {
-        id: user.id,
-        email: user.email,
-        fullName: user.full_name,
-        appearancePreference: user.appearance_preference,
-        timezone: user.timezone ?? null,
-      },
-      account: {
-        id: account.id,
-        name: account.name,
-        slug: account.slug,
-        status: account.status,
-        staffRole: primaryMembership.role,
-      },
-      onboarding: resolveOnboardingState(user),
-      platformDefaultTimezone,
-      effectiveTimezone: resolveEffectiveTimezone(user.timezone, platformDefaultTimezone),
-    });
+    return completeCustomerLogin(c, user, ip);
   });
 
   app.post("/logout", async (c) => {
@@ -1001,6 +1541,12 @@ export function createAuthRoutes() {
       .single();
 
     if (insertError || !inserted) {
+      // Server-side diagnosis only: the client gets the generic message, the
+      // log gets the driver's code/message (never shown to customers).
+      console.error(
+        `[password-reset] OTP insert failed for ${email}: ` +
+          `${insertError?.code ?? ""} ${insertError?.message ?? "no row returned"}`
+      );
       return c.json({ error: "The recovery code could not be created." }, 500);
     }
 

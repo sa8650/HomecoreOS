@@ -4,10 +4,11 @@ import { createWorkerApp } from "../src/index";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
-import { extractCookie } from "./helpers/http";
+import { sessionAfterRegister } from "./helpers/http";
 
 async function registerUser(
   req: (path: string, init?: RequestInit) => Promise<Response>,
+  pg: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
   email: string,
   accountName: string
 ) {
@@ -22,7 +23,7 @@ async function registerUser(
     }),
   });
   expect(res.status).toBe(201);
-  return extractCookie(res, "hc_user_session");
+  return sessionAfterRegister(res, pg);
 }
 
 describe("Sensor reading history & controller room assignment", () => {
@@ -59,7 +60,7 @@ describe("Sensor reading history & controller room assignment", () => {
   }
 
   it("records rolling history from telemetry and scopes reads per account", async () => {
-    const userCookie = await registerUser(req, "history-owner@example.com", "History Lab");
+    const userCookie = await registerUser(req, dbHarness.pg, "history-owner@example.com", "History Lab");
 
     // Home + board
     const homesRes = await req("/api/homes", { headers: { Cookie: userCookie } });
@@ -168,7 +169,7 @@ describe("Sensor reading history & controller room assignment", () => {
     expect(points.map((p) => p.value)).toEqual([20.1, 21.5]);
 
     // Another account must not read this history (even with the sensor id)
-    const otherCookie = await registerUser(req, "history-outsider@example.com", "Outsider Lab");
+    const otherCookie = await registerUser(req, dbHarness.pg, "history-outsider@example.com", "Outsider Lab");
     const foreignRes = await req(`/api/sensors/history?ids=${sensor.id}`, {
       headers: { Cookie: otherCookie },
     });
@@ -185,7 +186,7 @@ describe("Sensor reading history & controller room assignment", () => {
   });
 
   it("assigns, changes, and removes a controller room with strict account scoping", async () => {
-    const userCookie = await registerUser(req, "room-owner@example.com", "Room Lab");
+    const userCookie = await registerUser(req, dbHarness.pg, "room-owner@example.com", "Room Lab");
     const homesRes = await req("/api/homes", { headers: { Cookie: userCookie } });
     const { homes } = (await homesRes.json()) as { homes: Array<{ id: string }> };
     const home = homes[0]!;
@@ -245,7 +246,7 @@ describe("Sensor reading history & controller room assignment", () => {
     expect(controllers.find((c) => c.id === controller.id)?.room_id).toBe(roomB);
 
     // Cross-account room is rejected
-    const otherCookie = await registerUser(req, "room-outsider@example.com", "Other Lab");
+    const otherCookie = await registerUser(req, dbHarness.pg, "room-outsider@example.com", "Other Lab");
     const otherHomesRes = await req("/api/homes", { headers: { Cookie: otherCookie } });
     const { homes: otherHomes } = (await otherHomesRes.json()) as {
       homes: Array<{ id: string }>;

@@ -54,6 +54,119 @@ export function CustomerAuthPage({
   const [resetError, setResetError] = useState<string | null>(null);
   const [resetNotice, setResetNotice] = useState<string | null>(null);
 
+  // Email verification: a six-digit code must confirm the address before any
+  // session exists (registration) or before login completes (unverified user).
+  const [challenge, setChallenge] = useState<{
+    email: string;
+    purpose: "registration" | "login";
+    inviteCode: string;
+  } | null>(null);
+  const [challengeOtp, setChallengeOtp] = useState("");
+  const [challengeError, setChallengeError] = useState<string | null>(null);
+  const [challengeNotice, setChallengeNotice] = useState<string | null>(null);
+  const [challengeBusy, setChallengeBusy] = useState(false);
+  const [resendIn, setResendIn] = useState(0);
+
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendIn((seconds) => (seconds > 0 ? seconds - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendIn]);
+
+  function openChallenge(
+    email: string,
+    purpose: "registration" | "login",
+    cooldownSeconds: number
+  ) {
+    setErrorMsg(null);
+    setChallenge({ email, purpose, inviteCode: inviteCode.trim() });
+    setChallengeOtp("");
+    setChallengeError(null);
+    setChallengeNotice(null);
+    setResendIn(Math.max(0, cooldownSeconds));
+  }
+
+  function closeChallenge() {
+    setChallenge(null);
+    setChallengeOtp("");
+    setChallengeError(null);
+    setChallengeNotice(null);
+    setResendIn(0);
+  }
+
+  function challengeErrorMessage(err: unknown): string {
+    if (!(err instanceof ApiError)) return "That code could not be verified.";
+    switch (err.code) {
+      case "EMAIL_OTP_MISMATCH":
+        return "That code is incorrect. Check the email and try again.";
+      case "EMAIL_OTP_EXPIRED":
+        return "That code has expired. Request a new one below.";
+      case "EMAIL_OTP_ATTEMPTS_EXCEEDED":
+        return "Too many incorrect attempts. Request a new code to continue.";
+      case "EMAIL_VERIFY_RATE_LIMITED":
+        return "Too many verification attempts from this network. Try again in a few minutes.";
+      default:
+        return err.message;
+    }
+  }
+
+  async function handleChallengeVerify(e: FormEvent) {
+    e.preventDefault();
+    if (!challenge) return;
+    setChallengeError(null);
+    setChallengeBusy(true);
+    try {
+      await apiFetch("/api/auth/email-verification/verify", {
+        method: "POST",
+        body: JSON.stringify({
+          email: challenge.email,
+          otp: challengeOtp,
+          purpose: challenge.purpose,
+        }),
+      });
+      const pendingInvite = challenge.inviteCode;
+      closeChallenge();
+      if (pendingInvite) {
+        await apiFetch("/api/auth/invitations/accept", {
+          method: "POST",
+          body: JSON.stringify({ code: pendingInvite }),
+        });
+      }
+      await onAuthenticated();
+    } catch (err) {
+      setChallengeError(challengeErrorMessage(err));
+    } finally {
+      setChallengeBusy(false);
+    }
+  }
+
+  async function handleChallengeResend() {
+    if (!challenge || resendIn > 0) return;
+    setChallengeError(null);
+    setChallengeBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; cooldownSeconds: number }>(
+        "/api/auth/email-verification/request",
+        {
+          method: "POST",
+          body: JSON.stringify({ email: challenge.email, purpose: challenge.purpose }),
+        }
+      );
+      setResendIn(Math.max(1, res.cooldownSeconds ?? 60));
+      setChallengeNotice(`A new code is on its way to ${challenge.email}.`);
+    } catch (err) {
+      setChallengeError(
+        err instanceof ApiError
+          ? err.message
+          : "A new code could not be sent right now."
+      );
+    } finally {
+      setChallengeBusy(false);
+    }
+  }
+
   function openPasswordRecovery() {
     setResetEmail(loginEmail);
     setResetCode("");
@@ -158,24 +271,42 @@ export function CustomerAuthPage({
     }
   }, [initialInviteCode]);
 
+  async function acceptPendingInvite() {
+    if (tab === "invite" && inviteCode.trim()) {
+      await apiFetch("/api/auth/invitations/accept", {
+        method: "POST",
+        body: JSON.stringify({ code: inviteCode.trim() }),
+      });
+    }
+  }
+
   async function handleLogin(e: FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
     setLoading(true);
     try {
-      await apiFetch("/api/auth/login", {
+      const res = await apiFetch<{
+        verificationRequired?: boolean;
+        email?: string;
+        resendCooldownSeconds?: number;
+      }>("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({
           email: loginEmail,
           password: loginPassword,
         }),
       });
-      if (tab === "invite" && inviteCode.trim()) {
-        await apiFetch("/api/auth/invitations/accept", {
-          method: "POST",
-          body: JSON.stringify({ code: inviteCode.trim() }),
-        });
+      if (res.verificationRequired) {
+        // Unverified address: the password is fine, the email still needs
+        // its one-time code. No session exists yet.
+        openChallenge(
+          (res.email ?? loginEmail).trim(),
+          "login",
+          res.resendCooldownSeconds ?? 0
+        );
+        return;
       }
+      await acceptPendingInvite();
       await onAuthenticated();
     } catch (err) {
       setErrorMsg(err instanceof ApiError ? err.message : "Sign in failed.");
@@ -189,7 +320,11 @@ export function CustomerAuthPage({
     setErrorMsg(null);
     setLoading(true);
     try {
-      await apiFetch("/api/auth/register", {
+      const res = await apiFetch<{
+        verificationRequired?: boolean;
+        email?: string;
+        resendCooldownSeconds?: number;
+      }>("/api/auth/register", {
         method: "POST",
         body: JSON.stringify({
           email: regEmail,
@@ -199,12 +334,17 @@ export function CustomerAuthPage({
           timezone: regTimezone || undefined,
         }),
       });
-      if (tab === "invite" && inviteCode.trim()) {
-        await apiFetch("/api/auth/invitations/accept", {
-          method: "POST",
-          body: JSON.stringify({ code: inviteCode.trim() }),
-        });
+      if (res.verificationRequired) {
+        // The account exists; the email address must be confirmed before the
+        // first session is created.
+        openChallenge(
+          (res.email ?? regEmail).trim(),
+          "registration",
+          res.resendCooldownSeconds ?? 0
+        );
+        return;
       }
+      await acceptPendingInvite();
       await onAuthenticated();
     } catch (err) {
       setErrorMsg(err instanceof ApiError ? err.message : "Registration failed.");
@@ -243,7 +383,75 @@ export function CustomerAuthPage({
                 </StatusAlert>
               )}
 
-              {resetStep !== "idle" ? (
+              {challenge ? (
+                <div className="space-y-4" data-testid="email-verification">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h2 className="text-sm font-semibold text-foreground">
+                        Verify your email
+                      </h2>
+                      <p className="mt-0.5 text-[11px] text-muted-foreground">
+                        Enter the six-digit code sent to{" "}
+                        <span className="font-medium text-foreground">
+                          {challenge.email}
+                        </span>
+                        . It expires in 10 minutes and works once.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={closeChallenge}
+                      className="shrink-0 text-[11px] font-medium text-primary hover:underline cursor-pointer"
+                    >
+                      Back
+                    </button>
+                  </div>
+
+                  {challengeNotice && <StatusAlert tone="info">{challengeNotice}</StatusAlert>}
+                  {challengeError && <StatusAlert tone="danger">{challengeError}</StatusAlert>}
+
+                  <form onSubmit={handleChallengeVerify} className="space-y-4">
+                    <FormField
+                      id="challenge-code"
+                      label="Six-digit code"
+                      hint="Paste or type the code exactly as it appears in the email."
+                    >
+                      <Input
+                        id="challenge-code"
+                        required
+                        autoFocus
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={6}
+                        pattern="\d{6}"
+                        value={challengeOtp}
+                        onChange={(e) =>
+                          setChallengeOtp(e.target.value.replace(/\D/g, "").slice(0, 6))
+                        }
+                        placeholder="123456"
+                        className="text-center text-lg tracking-[0.4em] tabular-nums"
+                      />
+                    </FormField>
+                    <Button
+                      type="submit"
+                      disabled={challengeBusy || challengeOtp.length !== 6}
+                      className="w-full"
+                    >
+                      {challengeBusy ? "Verifying..." : "Verify & Sign In"}
+                    </Button>
+                    <button
+                      type="button"
+                      onClick={handleChallengeResend}
+                      disabled={challengeBusy || resendIn > 0}
+                      className="w-full text-center text-[11px] font-medium text-primary hover:underline cursor-pointer disabled:opacity-50 disabled:no-underline"
+                    >
+                      {resendIn > 0
+                        ? `Send a new code in ${resendIn}s`
+                        : "Send a new code"}
+                    </button>
+                  </form>
+                </div>
+              ) : resetStep !== "idle" ? (
                 <div className="space-y-4" data-testid="password-recovery">
                   <div className="flex items-start justify-between gap-3">
                     <div>

@@ -10,7 +10,7 @@ import {
 } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 function makeFakeEspIdfImage(byteLength = 512): Uint8Array {
   const buf = new Uint8Array(byteLength);
@@ -76,7 +76,7 @@ describe("Controller Pairing, GPIO Validation, EMQX Publish, Automation, and R2 
         accountName: "Maker Lab",
       }),
     });
-    const userCookie = extractCookie(regRes, "hc_user_session");
+    const userCookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     // 2. Fetch catalog board (esp32-s3-devkitc-1-n16r8)
     const catRes = await req("/api/board-library/catalog", {

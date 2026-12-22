@@ -3,7 +3,7 @@ import type { WorkerBindings } from "../src/config/env";
 import { createWorkerApp } from "../src/index";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -76,7 +76,7 @@ describe("HomecoreOS Performance Benchmark", () => {
         accountName: "Bench Home",
       }),
     });
-    userCookie = extractCookie(regRes, "hc_user_session");
+    userCookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     const homesRes = await req("/api/homes", { headers: { Cookie: userCookie } });
     const { homes } = (await homesRes.json()) as { homes: Array<{ id: string }> };

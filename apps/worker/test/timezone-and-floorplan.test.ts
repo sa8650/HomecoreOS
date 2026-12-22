@@ -3,7 +3,7 @@ import { createWorkerApp } from "../src/index";
 import type { WorkerBindings } from "../src/config/env";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 describe("Regional Timezone Inheritance, 2D Floor Plan Geometry, and Hardware Room Reassignment", () => {
   let dbHarness: PgliteHarness;
@@ -83,7 +83,12 @@ describe("Regional Timezone Inheritance, 2D Floor Plan Geometry, and Hardware Ro
       }),
     });
     expect(regUser.status).toBe(201);
-    const regJson = (await regUser.json()) as {
+    const userCookie = await sessionAfterRegister(regUser, dbHarness.pg);
+    // The register response is just the verification challenge now; read the
+    // resolved timezone from /me like any signed-in client would.
+    const regJson = (await (
+      await req("/api/auth/me", { headers: { Cookie: userCookie } })
+    ).json()) as {
       user: { timezone: string | null };
       platformDefaultTimezone: string;
       effectiveTimezone: string;
@@ -91,7 +96,6 @@ describe("Regional Timezone Inheritance, 2D Floor Plan Geometry, and Hardware Ro
     expect(regJson.user.timezone).toBeNull();
     expect(regJson.platformDefaultTimezone).toBe("Asia/Dhaka");
     expect(regJson.effectiveTimezone).toBe("Asia/Dhaka");
-    const userCookie = extractCookie(regUser, "hc_user_session");
 
     // Built-in avatars persist on the user profile and arbitrary uploads/values are rejected.
     const avatarPatch = await req("/api/auth/profile", {

@@ -9,7 +9,7 @@ import {
   type MockEmqxState,
 } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 function makeFakeEspIdfImage(byteLength = 512): Uint8Array {
   const buf = new Uint8Array(byteLength);
@@ -135,7 +135,7 @@ describe("Controller Trash/Restore, Secure Recovery Re-Pairing, Config Sync, and
         accountName: "Alpha Home",
       }),
     });
-    const cookieA = extractCookie(regA, "hc_user_session");
+    const cookieA = await sessionAfterRegister(regA, dbHarness.pg);
 
     const regB = await req("/api/auth/register", {
       method: "POST",
@@ -147,7 +147,7 @@ describe("Controller Trash/Restore, Secure Recovery Re-Pairing, Config Sync, and
         accountName: "Beta Home",
       }),
     });
-    const cookieB = extractCookie(regB, "hc_user_session");
+    const cookieB = await sessionAfterRegister(regB, dbHarness.pg);
 
     // Look up ESP32-S3 board and room
     const catRes = await req("/api/board-library/catalog", { headers: { Cookie: cookieA } });

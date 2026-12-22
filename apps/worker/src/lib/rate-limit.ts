@@ -23,6 +23,8 @@ export type AuthAttemptScope =
   | "register"
   | "bootstrap"
   | "otp_verify"
+  | "email_verify_request"
+  | "email_verify"
   | "device_pairing";
 
 interface AttemptLimits {
@@ -42,6 +44,11 @@ const LIMITS: Record<AuthAttemptScope, AttemptLimits> = {
   register: { identifier: 0, ip: 10, windowSeconds: 900, lockSeconds: 900 },
   bootstrap: { identifier: 0, ip: 5, windowSeconds: 900, lockSeconds: 900 },
   otp_verify: { identifier: 0, ip: 20, windowSeconds: 900, lockSeconds: 900 },
+  // Email-verification challenges: issuing one is a Brevo API call, so the
+  // request budget is half of verify's; per-account cooldowns and hourly caps
+  // live on the challenge rows themselves.
+  email_verify_request: { identifier: 0, ip: 10, windowSeconds: 900, lockSeconds: 900 },
+  email_verify: { identifier: 0, ip: 20, windowSeconds: 900, lockSeconds: 900 },
   // Boards claiming pairing codes: ten invalid claims per IP, matching the
   // previous per-IP counter in handlePairOrRecover.
   device_pairing: { identifier: 0, ip: 10, windowSeconds: 900, lockSeconds: 900 },

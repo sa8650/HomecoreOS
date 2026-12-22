@@ -37,7 +37,18 @@ function installFetchMock() {
     if (url.includes("/api/admin/accounts")) return jsonResponse({ accounts: [] });
     if (url.includes("/api/admin/platform-staff")) return jsonResponse({ platformStaff: [] });
     if (url.includes("/api/auth/register")) {
-      return jsonResponse({ user: {}, account: {}, onboarding: {} }, 201);
+      return jsonResponse(
+        {
+          verificationRequired: true,
+          email: "sam@rivera.local",
+          expiresInSeconds: 600,
+          resendCooldownSeconds: 60,
+        },
+        201
+      );
+    }
+    if (url.includes("/api/auth/email-verification/verify")) {
+      return jsonResponse({ user: {}, account: {}, onboarding: {} });
     }
     return jsonResponse({});
   }) as typeof fetch;
@@ -63,7 +74,24 @@ describe("Create Account forms without an Account Name field", () => {
     await user.type(screen.getByLabelText(/^Password$/i), "Sup3rSecret!pw");
     await user.click(screen.getByRole("button", { name: /Create Customer Account/i }));
 
+    // Registration stops at the email-verification step: no session yet, the
+    // destination address is shown, and the code must be entered first.
+    const verification = await screen.findByTestId("email-verification");
+    expect(within(verification).getByText(/sam@rivera\.local/)).toBeInTheDocument();
+    expect(onAuthenticated).not.toHaveBeenCalled();
+
+    await user.type(within(verification).getByLabelText(/Six-digit code/i), "123456");
+    await user.click(
+      within(verification).getByRole("button", { name: /Verify & Sign In/i })
+    );
+
     await waitFor(() => expect(onAuthenticated).toHaveBeenCalledTimes(1));
+    expect(
+      calls.find((c) => c.url.includes("/api/auth/email-verification/verify"))
+    ).toMatchObject({
+      method: "POST",
+      body: { email: "sam@rivera.local", otp: "123456", purpose: "registration" },
+    });
     const register = calls.find((c) => c.url.includes("/api/auth/register"))!;
     expect(register.body).not.toHaveProperty("accountName");
     expect(register.body).toMatchObject({

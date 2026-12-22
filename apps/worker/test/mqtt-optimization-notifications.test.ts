@@ -7,7 +7,7 @@ import {
   type MockEmqxState,
 } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 function makeFakeEspIdfImage(byteLength = 512): Uint8Array {
   const buf = new Uint8Array(byteLength);
@@ -75,7 +75,7 @@ describe("MQTT Optimization, Consolidated Config Sync, Multi-Board Firmware, and
       }),
     });
     expect(regARes.status).toBe(201);
-    const cookieA = extractCookie(regARes, "hc_user_session");
+    const cookieA = await sessionAfterRegister(regARes, dbHarness.pg);
 
     const regBRes = await req("/api/auth/register", {
       method: "POST",
@@ -88,7 +88,7 @@ describe("MQTT Optimization, Consolidated Config Sync, Multi-Board Firmware, and
       }),
     });
     expect(regBRes.status).toBe(201);
-    const cookieB = extractCookie(regBRes, "hc_user_session");
+    const cookieB = await sessionAfterRegister(regBRes, dbHarness.pg);
 
     // Admin received new_user_registrations notifications
     const adminNotifRes = await req("/api/admin/notifications", {

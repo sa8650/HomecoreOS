@@ -3,7 +3,7 @@ import type { WorkerBindings } from "../src/config/env";
 import { createWorkerApp } from "../src/index";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
 import { sha256Hex } from "../src/lib/crypto";
 
@@ -69,7 +69,7 @@ describe("End-to-End Platform User & Admin Workflows (12 Scenarios)", () => {
       }),
     });
     expect(reg.status).toBe(201);
-    userCookie = extractCookie(reg, "hc_user_session");
+    userCookie = await sessionAfterRegister(reg, dbHarness.pg);
     expect(userCookie).toContain("hc_user_session=");
 
     const me = await req("/api/auth/me", { headers: { Cookie: userCookie } });

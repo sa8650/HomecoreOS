@@ -12,7 +12,7 @@ import { createWorkerApp } from "../src/index";
 import { MAX_SAVED_PLANS_PER_ACCOUNT } from "../src/routes/planner";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 const S3_N16R8 = "esp32-s3-devkitc-1-n16r8";
 
@@ -246,7 +246,7 @@ describe("Smart Home Planner API", () => {
         body: JSON.stringify({ email, password: "UserPassword123!", fullName: "Planner User", accountName }),
       });
       expect(res.status).toBe(201);
-      return extractCookie(res, "hc_user_session");
+      return sessionAfterRegister(res, dbHarness.pg);
     };
     ownerCookie = await register("owner-planner@homecoreos.local", "Planner Home");
     otherCookie = await register("other-planner@homecoreos.local", "Other Home");

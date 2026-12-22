@@ -5,7 +5,7 @@ import { zipSync, strToU8 } from "fflate";
 import { sha256Hex } from "../src/lib/crypto";
 import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2";
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 
 function makeFakeEspIdfImage(byteLength = 512): Uint8Array {
@@ -60,7 +60,7 @@ describe("Unified Controller & Node roles", () => {
       }),
     });
     expect(regRes.status).toBe(201);
-    cookie = extractCookie(regRes, "hc_user_session");
+    cookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     const catRes = await req("/api/board-library/catalog", { headers: { Cookie: cookie } });
     const boards = ((await catRes.json()) as {

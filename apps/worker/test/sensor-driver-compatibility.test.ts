@@ -5,7 +5,7 @@ import { createMockEmqxFetch, createMockR2Bucket } from "./helpers/mock-emqx-r2"
 import { createPglitePostgrest, type PgliteHarness } from "./helpers/pglite-postgrest";
 import { seedInstalledFirmwareWithDrivers } from "./helpers/firmware-fixture";
 import { buildFirmwareDriverManifest } from "@homecoreos/shared";
-import { extractCookie } from "./helpers/http";
+import { extractCookie, sessionAfterRegister } from "./helpers/http";
 
 function makeFakeEspOtaBinary(version: string, chipId = 9): Uint8Array {
   const buf = new Uint8Array(0x100);
@@ -70,7 +70,7 @@ describe("Board-Aware Sensor Drivers & Authoritative Firmware Manifest Enforceme
       }),
     });
     expect(regRes.status).toBe(201);
-    const userCookie = extractCookie(regRes, "hc_user_session");
+    const userCookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     // 2. Lookup Home & ESP32-S3 DevKitC N16R8 board
     const homesRes = await req("/api/homes", { headers: { Cookie: userCookie } });
@@ -480,7 +480,7 @@ describe("Board-Aware Sensor Drivers & Authoritative Firmware Manifest Enforceme
       }),
     });
     expect(regRes.status).toBe(201);
-    const cookie = extractCookie(regRes, "hc_user_session");
+    const cookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     const homesRes = await req("/api/homes", { headers: { Cookie: cookie } });
     const { homes } = (await homesRes.json()) as { homes: Array<{ id: string }> };
@@ -801,7 +801,7 @@ describe("Board-Aware Sensor Drivers & Authoritative Firmware Manifest Enforceme
       }),
     });
     expect(regRes.status).toBe(201);
-    const cookie = extractCookie(regRes, "hc_user_session");
+    const cookie = await sessionAfterRegister(regRes, dbHarness.pg);
 
     const homesRes = await req("/api/homes", { headers: { Cookie: cookie } });
     const { homes } = (await homesRes.json()) as { homes: Array<{ id: string }> };
