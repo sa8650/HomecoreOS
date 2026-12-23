@@ -733,6 +733,64 @@
   }
 }
 
+/* Onboarding illustration micro-motion: LED glow, flowing signal dashes,
+ * drifting float and a soft ping ring. Decorative only — declared inside
+ * no-preference so reduced-motion users get static artwork with no
+ * animation frames at all. */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes hc-art-glow {
+    0%,
+    100% {
+      opacity: 0.5;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+  .hc-art-glow {
+    animation: hc-art-glow 2.6s ease-in-out infinite;
+  }
+
+  @keyframes hc-art-flow {
+    to {
+      stroke-dashoffset: -24;
+    }
+  }
+  .hc-art-flow {
+    animation: hc-art-flow 1.6s linear infinite;
+  }
+
+  @keyframes hc-art-float {
+    0%,
+    100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(-4px);
+    }
+  }
+  .hc-art-float {
+    animation: hc-art-float 4.5s ease-in-out infinite;
+  }
+
+  @keyframes hc-art-ping {
+    0% {
+      transform: scale(0.55);
+      opacity: 0.75;
+    }
+    80%,
+    100% {
+      transform: scale(1.6);
+      opacity: 0;
+    }
+  }
+  .hc-art-ping {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: hc-art-ping 2.4s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+}
+
 /* ─────────────────────────────────────────────────────────────────────────
  * Board flow surface (Board Actions modal).
  *
